@@ -16,7 +16,8 @@
 //!     pt   = (score[i]  - target_offset) / target_scaling
 //!     pmt  = (-score[i] - target_offset) / target_scaling
 //!     target_wrm = 0.5 * (1 + sigmoid(pt) - sigmoid(pmt))
-//!     target = lambda * wdl[i] + (1 - lambda) * target_wrm
+//!     lam  = ((ignore_draws && wdl[i] == 0.5) || wdl[i] < 0) ? 0 : lambda
+//!     target = lam * wdl[i] + (1 - lam) * target_wrm
 //!     # --- prediction (scorenet = out * nnue2score) ---
 //!     scorenet = out[i] * nnue2score
 //!     q   = sigmoid((scorenet  - in_offset) / in_scaling)
@@ -37,10 +38,10 @@
 //! `scale = 1/scale_param` を掛けるため net_output は **cp 単位** (`out ≈ cp`) で
 //! 収束する。一方 WRM loss は `scorenet = out * nnue2score` (= `out * 600`) を
 //! cp 単位とみなすため、net_output は **`out ≈ cp / nnue2score` (O(1))** で収束する。
-//! `crates/nnue-format` の量子化 (`QA=127 / QB=64 / FV_SCALE=28`) は `out ≈ cp/600`
-//! スケールを前提とするので、その量子化フォーマット向けの net を学習するには
-//! WRM loss を使う (sigmoid-MSE で学習した net は byte レイアウトは互換だが
-//! 数値スケールが ~600× ずれて量子化後に破綻する)。
+//! 量子化 net の `fv_scale` は `QA * QB / (net 出力 1 単位が表す cp)` で決まる。
+//! WRM では、この分母の cp/output 比を主に `nnue2score` が定める。その量子化
+//! フォーマット向けの net を学習するには WRM loss を使う (sigmoid-MSE で学習した net
+//! は byte レイアウトは互換だが数値スケールが大きくずれて量子化後に破綻する)。
 //!
 //! ## 定数
 //!
@@ -56,7 +57,7 @@
 //! ## 実装メモ
 //!
 //! WRM target + WDL blend を kernel 内に畳み込み、`score` (raw cp) と `wdl`
-//! ({0, 0.5, 1}) を 2 buffer で渡す (`loss_wdl` と同じ trade-off)。
+//! ({-1 = score only, 0, 0.5, 1}) を 2 buffer で渡す (`loss_wdl` と同じ trade-off)。
 //!
 //! ## NaN / Inf 挙動
 //!
@@ -67,6 +68,8 @@
 //!   飽和する。`exp(±84)` は f32 範囲内 (`exp(88.7) ≈ 3.4e38`) なので overflow せず、
 //!   target_wrm は 0 か 1 に張り付くだけで NaN にならない。`q*(1-q)` も飽和時は 0 に
 //!   なり grad が消える
+
+use super::wdl_jitter::WdlBlend;
 
 /// Reference CPU 実装。`extended == false` で二乗誤差 (GPU `loss_wrm` の `extended==0`
 /// 経路)、`true` で nnue-pytorch `calculate_sf_loss` 一般化 loss (`extended==1` 経路)。
@@ -81,8 +84,8 @@
 /// - `nnue2score > 0` / `in_scaling > 0` / `target_scaling > 0` (CLI
 ///   `--wrm-nnue2score` / `--wrm-in-scaling` / `--wrm-target-scaling` は正値、
 ///   host 側で保証)、`in_offset` / `target_offset` は任意の有限値
-/// - `lambda ∈ [0, 1]` (1.0 で純 WDL ターゲット、0.0 で純 WRM ターゲット)
-/// - `wdl[i] ∈ {0.0, 0.5, 1.0}` (loss / draw / win)
+/// - jitter 無効時の `lambda ∈ [0, 1]` (1.0 で純 WDL ターゲット、0.0 で純 WRM ターゲット)
+/// - `wdl[i] ∈ {-1.0, 0.0, 0.5, 1.0}` (-1 = score only) (loss / draw / win)
 /// - extended では `pow_exp` / `weight_boost_w2` は weight base ≥ 0 への powf として
 ///   評価する (base = `(pf-0.5)^2 * pf*(1-pf)` は pf∈[0,1] で常に ≥ 0)
 ///
@@ -93,7 +96,7 @@
 /// 本 CPU 実装は同値に、1 周目で `Σw` を f32 weight の f64 和として求め、2 周目で
 /// grad を `w_i / Σw`、loss 寄与を `L_i * w_i * n / Σw` とする。
 ///
-/// 引数 18 個は host invariant を漏れなく渡すため。`clippy::too_many_arguments`
+/// 引数 19 個は host invariant を漏れなく渡すため。`clippy::too_many_arguments`
 /// を allow する。
 #[allow(clippy::too_many_arguments)]
 pub fn loss_wrm_cpu(
@@ -103,7 +106,7 @@ pub fn loss_wrm_cpu(
     per_pos_norm: &[f32],
     dl_dout: &mut [f32],
     loss_acc: &mut f64,
-    lambda: f32,
+    lambda: impl Into<WdlBlend>,
     nnue2score: f32,
     in_scaling: f32,
     in_offset: f32,
@@ -114,6 +117,7 @@ pub fn loss_wrm_cpu(
     weight_boost_w1: f32,
     weight_boost_w2: f32,
     extended: bool,
+    ignore_draws: bool,
     n: usize,
 ) {
     // extended のときだけ先に Σw を確定させる (GPU の wrm_weight_sum 相当)。
@@ -133,13 +137,15 @@ pub fn loss_wrm_cpu(
         0.0_f32
     };
 
+    let lambda = lambda.into();
     for i in 0..n {
         // target: WRM applied to raw cp score
         let s = score[i];
         let pt = (s - target_offset) / target_scaling;
         let pmt = (-s - target_offset) / target_scaling;
         let target_wrm = 0.5_f32 * (1.0_f32 + sigmoid_f32(pt) - sigmoid_f32(pmt));
-        let target = lambda * wdl[i] + (1.0_f32 - lambda) * target_wrm;
+        let lam = lambda.row_lambda(wdl[i], ignore_draws, i as u32);
+        let target = lam * wdl[i] + (1.0_f32 - lam) * target_wrm;
 
         // prediction: WRM applied to net output (scorenet = out * nnue2score)
         let scorenet = out[i] * nnue2score;
@@ -244,6 +250,7 @@ mod tests {
             0.0,
             0.5,
             false,
+            false,
             n,
         );
     }
@@ -316,7 +323,7 @@ mod tests {
         let score = vec![150.0_f32, -1200.0, 30.0, 5000.0];
         let wdl = vec![1.0_f32, 0.0, 0.5, 1.0];
         let per_pos_norm = vec![1.0_f32; 4];
-        let lambda = 0.0_f32;
+        let lambda = 0.35_f32;
         let nnue2score = 600.0_f32;
         let in_scaling = 340.0_f32;
 
@@ -353,17 +360,9 @@ mod tests {
             let err = qf - target;
             exp_loss += (err as f64) * (err as f64);
             let exp_grad = err * (nnue2score / in_scaling) * (q * (1.0 - q) + qm * (1.0 - qm));
-            let diff = ((dl_dout[i] as f64) - (exp_grad as f64)).abs();
-            assert!(
-                diff < 1e-7,
-                "i={i}: got {} exp {exp_grad} diff {diff}",
-                dl_dout[i]
-            );
+            assert_eq!(dl_dout[i].to_bits(), exp_grad.to_bits(), "i={i}");
         }
-        assert!(
-            approx_eq_f64(loss_acc, exp_loss, 1e-10),
-            "loss: got {loss_acc} exp {exp_loss}"
-        );
+        assert_eq!(loss_acc.to_bits(), exp_loss.to_bits());
     }
 
     /// 解析勾配が数値微分 (中心差分) と一致することを確認する。`per_pos_norm = 1`
@@ -676,6 +675,7 @@ mod tests {
             w1,
             w2,
             true,
+            false,
             n,
         );
 
@@ -784,6 +784,7 @@ mod tests {
             0.0, // w1 → weights ≡ 1
             0.5, // w2 (w1=0 なので無関係)
             true,
+            false,
             n,
         );
 
@@ -833,6 +834,7 @@ mod tests {
                 w1,
                 0.5,
                 true,
+                false,
                 n,
             );
             (acc, dl)
@@ -882,6 +884,7 @@ mod tests {
                 0.0,
                 0.5,
                 true,
+                false,
                 1,
             );
             acc
@@ -937,6 +940,7 @@ mod tests {
             w1,
             w2,
             true,
+            false,
             n,
         );
 
@@ -963,6 +967,7 @@ mod tests {
                 w1,
                 w2,
                 true,
+                false,
                 n,
             );
             a
@@ -982,6 +987,83 @@ mod tests {
                 dl[k],
                 diff / scale
             );
+        }
+    }
+
+    #[test]
+    fn ignore_draws_uses_score_target_for_draws_only() {
+        let out = [0.4_f32, -0.7, 0.2];
+        let score = [200.0_f32, -300.0, 100.0];
+        let wdl = [0.5_f32, 0.0, 1.0];
+        let run = |i: usize, lambda: f32, ignore_draws: bool| {
+            let mut grad = [0.0_f32];
+            let mut loss = 0.0_f64;
+            loss_wrm_cpu(
+                &out[i..=i],
+                &score[i..=i],
+                &wdl[i..=i],
+                &[1.0],
+                &mut grad,
+                &mut loss,
+                lambda,
+                600.0,
+                340.0,
+                270.0,
+                270.0,
+                380.0,
+                2.0,
+                0.0,
+                0.0,
+                0.5,
+                false,
+                ignore_draws,
+                1,
+            );
+            (loss, grad[0])
+        };
+        assert_eq!(run(0, 0.8, true), run(0, 0.0, false));
+        assert_eq!(run(1, 0.8, true), run(1, 0.8, false));
+        assert_eq!(run(2, 0.8, true), run(2, 0.8, false));
+    }
+    #[test]
+    fn eval_only_rows_ignore_lambda() {
+        for extended in [false, true] {
+            let out = [0.4_f32, -0.7, 0.2];
+            let score = [200.0_f32, -300.0, 100.0];
+            let wdl = [super::super::EVAL_ONLY_WDL, 0.0, 1.0];
+            let run = |i: usize, lambda: f32, ignore_draws: bool| {
+                let mut grad = [0.0_f32];
+                let mut loss = 0.0_f64;
+                loss_wrm_cpu(
+                    &out[i..=i],
+                    &score[i..=i],
+                    &wdl[i..=i],
+                    &[1.0],
+                    &mut grad,
+                    &mut loss,
+                    lambda,
+                    600.0,
+                    340.0,
+                    270.0,
+                    270.0,
+                    380.0,
+                    2.0,
+                    0.0,
+                    0.0,
+                    0.5,
+                    extended,
+                    ignore_draws,
+                    1,
+                );
+                (loss, grad[0])
+            };
+            for lambda in [0.0, 0.3, 0.8, 1.0] {
+                for ignore_draws in [false, true] {
+                    assert_eq!(run(0, lambda, ignore_draws), run(0, 0.0, false));
+                }
+            }
+            assert_eq!(run(1, 0.8, true), run(1, 0.8, false));
+            assert_eq!(run(2, 0.8, true), run(2, 0.8, false));
         }
     }
 }

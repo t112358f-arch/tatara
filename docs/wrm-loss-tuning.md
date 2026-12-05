@@ -53,9 +53,30 @@ side take independent offset / scaling values.
 | `--wrm-target-offset` | 270 | target | Centre offset of the target one-sided win-rate sigmoid |
 | `--wrm-target-scaling` | 380 | target | Input scale of the target one-sided win-rate sigmoid |
 
+On the `simple` trainer, omitting `simple --fv-scale` requires
+`--scale = --wrm-nnue2score` whether or not weights are loaded. To tune
+`--wrm-nnue2score` independently of `--scale`, set the measured export scale
+with `simple --fv-scale <N>`. A v9+ raw checkpoint saves that value, so it needs
+no respecification; when resuming v8 or earlier, repeat the option or the value
+falls back to the `--scale`-derived value.
+
 `--wdl` (the `lambda` above) blends the target between the WRM win-rate and the
 WDL label ({0, 0.5, 1}). At the default 0 the target is `target_wrm` only; at 1
 it is pure WDL.
+
+With `--wdl-ignore-draws`, positions whose WDL label is `0.5` use the teacher-score target.
+
+The WRM loss supports the same [training-only WDL lambda jitter](training-schedule.md#training-jitter).
+
+`--tree-sample-eval-only` trains PSV positions marked by padding bit 1 (byte 39)
+on the score term only (WDL weight 0), regardless of the WDL schedule. It requires
+`--data` in PSV format. Bit 0 retains its independent dual-label gate meaning.
+Records with padding bits other than bit 0 and bit 1 are rejected. Marked positions
+are rejected in external `--test-data` and `--test-tail-positions`.
+With this flag, `--tree-sample-accept F` keeps marked positions from any teacher
+with probability F (from 0 to 1, default 1). Marked positions bypass
+`--keep-rate`, `--min-ply`, `--ply-keep-curve`, `--bucket-keep-rates`, and
+`--mix-keep-rate`.
 
 ## Generalized loss form (pow_exp / asymmetry / weight boost)
 
@@ -112,4 +133,4 @@ value, so its effect on playing strength must likewise be validated with SPRT.
 ## Related
 
 - [training Quickstart](training-quickstart.md) — the main options, including `--win-rate-model`
-- [experiment.json schema](decisions/2026-05-17-experiment-json.md) — how the WRM parameters are recorded
+- The experiment.json format is defined by the types in `crates/nnue-train/src/experiment.rs` (rustdoc) — how the WRM parameters are recorded

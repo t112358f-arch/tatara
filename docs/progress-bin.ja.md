@@ -24,17 +24,21 @@
 > (`nnue-train`) はシャッフル済み PSV が望ましいが、進行度学習は逆で、シャッフル
 > すると正しく学習できない。同じファイルを両方に使い回さないこと。
 
-`--epochs` で総 epoch 数を指定する。epoch ごとに `<run-name>.e<N>.bin` の
+`--epochs` で総 epoch 数を指定する。epoch ごとに `progress.e<N>.bin` の
 checkpoint が出力され、最終 epoch は `--output` の path にも書き出される。
+この例では [学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先) の共有データの構成を使う。
 
 ```bash
+progress_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/my-progress-run"
+mkdir -p -- "$progress_dir"
+
 target/release/progress-kpabs-train \
   --data <path/to/consecutive-psv.bin> \
-  --output output/progress/<run-name>.bin \
+  --output "${progress_dir:?}/progress.bin" \
   --games-per-step 1024 --epochs 5
 ```
 
-どの epoch の出力 (`<run-name>.e<N>.bin`) を使うかは試行錯誤になる
+どの epoch の出力 (`progress.e<N>.bin`) を使うかは試行錯誤になる
 (progress.bin は bucket 割当を決める係数で、NNUE 学習の収束とは独立なため
 何 epoch 必要かはデータ依存)。
 
@@ -53,21 +57,26 @@ target/release/progress-kpabs-train \
 
 ## bucket 分布の確認
 
-`progress-bucket-survey` は `progress.bin` が局面を進行度 bucket にどう割り当てる
-かを集計する。分布がおおむね均等なら健全で、特定の bucket に偏っていると
-LayerStack の出力 bucket ごとの学習データ量が大きく不均衡になる。
+`progress-bucket-survey` は、PSV の局面が各 bucket に入る割合を集計する。
+第 1 の定義は `--progress` と任意の `--num-buckets`（既定 8）、または
+`--bucket-spec` で指定する。クロス集計には `--compare-bucket-spec`、
+または `--compare-progress` と任意の `--compare-num-buckets` を追加する。
 
 ```bash
 cargo build --release -p progress-bucket-survey
 target/release/progress-bucket-survey \
-  --data <path/to/consecutive-psv.bin> \
-  --progress output/progress/<run-name>.e5.bin \
-  --samples 200000
+  --data teacher.psv --progress "${progress_dir:?}/progress.bin" --num-buckets 8 \
+  --compare-bucket-spec 'ownking:2/3/7+oppking:2/3/7' --samples 200000
 ```
 
-bucket ごとの件数・割合と top bucket の占有率を表示する。1 回の実行で読み込める
-`progress.bin` は 1 つなので、epoch を比較するときは `<run-name>.e<N>.bin` ごとに
-1 回ずつ実行して出力を比べる。
+既定では各ファイルに等間隔で配置した最大 32 個の窓から局面を読む。
+割り当てが 1 局面なら、抽出対象範囲の中央から読む。
+指定したオフセットから読み始めるには `--chunks 1` を使う。
+複数の教師は `--data` を繰り返し、教師ごとの表が必要なら `--per-pack` を指定する。
+全体のサンプル数はファイルサイズに比例して配分する。クロス集計の各セルは、
+サンプル全体に対する割合を表す。`--tsv` を指定すると件数と割合を出力し、
+行・列の合計および全体の合計は `all` で示す。`scope` 列はファイル別の行に
+`pack`、全ファイルの集計行に `aggregate` を出力する。
 
 満足のいく `progress.bin` が得られたら、`layerstack` net の学習時に `nnue-train`
 へ `--progress-coeff` で渡す([docs/training-quickstart.ja.md](training-quickstart.ja.md) 参照)。

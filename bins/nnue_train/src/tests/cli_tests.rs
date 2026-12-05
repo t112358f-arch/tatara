@@ -3,12 +3,139 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+
+#[test]
+fn new_layerstack_training_requires_an_explicit_head() {
+    use nnue_format::LayerStackHead::{DenseConcat, SplitSkip};
+
+    let argv = ["nnue-train", "--data", "input.psv", "layerstack"];
+    let error = Cli::try_parse_from(argv)
+        .unwrap()
+        .resolve_layerstack_head()
+        .unwrap_err();
+    assert!(error.contains("--layerstack-head split-skip"));
+    assert!(error.contains("--layerstack-head dense-concat"));
+    for (value, head) in [("split-skip", SplitSkip), ("dense-concat", DenseConcat)] {
+        let cli =
+            Cli::try_parse_from(argv.into_iter().chain(["--layerstack-head", value])).unwrap();
+        assert_eq!(cli.resolve_layerstack_head().unwrap(), Some(head));
+    }
+}
+
+#[test]
+fn precision_cli_scope_and_bounds() {
+    let default = Cli::try_parse_from([
+        "nnue-train",
+        "layerstack",
+        "--layerstack-head",
+        "split-skip",
+    ])
+    .unwrap();
+    assert!(default.precision_steps.is_empty());
+    assert!(default.validate_score_sources().is_ok());
+    for tail in [
+        vec!["--precision-steps", "0"],
+        vec!["--precision-steps", "1", "--precision-samples", "0"],
+        vec!["--precision-steps", "1", "--precision-samples", "65537"],
+        vec!["--precision-steps", "1", "--eval-only"],
+        vec!["--precision-steps", "1", "--threat-norm-dump"],
+    ] {
+        let mut args = vec![
+            "nnue-train",
+            "--data",
+            "input.psv",
+            "layerstack",
+            "--layerstack-head",
+            "split-skip",
+        ];
+        args.extend(tail);
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(cli.validate_score_sources().is_err());
+    }
+    for args in [
+        vec!["nnue-train", "--precision-steps", "1", "layerstack"],
+        vec![
+            "nnue-train",
+            "--data",
+            "input.psv",
+            "--precision-steps",
+            "1",
+            "simple",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(args)
+                .unwrap()
+                .validate_score_sources()
+                .is_err()
+        );
+    }
+    for option in ["--precision-samples", "--precision-seed"] {
+        assert!(Cli::try_parse_from(["nnue-train", option, "1", "layerstack"]).is_err());
+    }
+    for args in [
+        vec![
+            "nnue-train",
+            "--data",
+            "input.psv",
+            "--precision-steps",
+            "1,6",
+            "layerstack",
+        ],
+        vec![
+            "nnue-train",
+            "--data",
+            "input.psv",
+            "layerstack",
+            "--precision-steps",
+            "1,6",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(cli.precision_steps, vec![1, 6]);
+        assert_eq!(
+            cli.validate_score_sources().is_ok(),
+            cfg!(feature = "native")
+        );
+    }
+}
+#[test]
+fn precision_steps_conflict_with_freeze_ft() {
+    for args in [
+        [
+            "nnue-train",
+            "layerstack",
+            "--precision-steps",
+            "1",
+            "--freeze-ft",
+        ],
+        [
+            "nnue-train",
+            "--freeze-ft",
+            "layerstack",
+            "--precision-steps",
+            "1",
+        ],
+        [
+            "nnue-train",
+            "--precision-steps",
+            "1",
+            "layerstack",
+            "--freeze-ft",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let err = cli.validate_score_sources().unwrap_err();
+        assert_eq!(err, "--freeze-ft cannot be combined with --precision-steps");
+    }
+}
+
 use nnue_format::{ArchKind, SimpleActivation};
 
 use crate::cli::*;
 use crate::training::{
     per_group_optim_flags, reject_simple_unsupported_flags, require_simple_win_rate_model,
-    validate_bucket_mode, validate_output_format,
+    simple_fv_scale_warning, validate_bucket_mode, validate_output_format,
 };
 
 use clap::CommandFactory;
@@ -22,9 +149,323 @@ fn simple_cli(argv: &[&str]) -> Cli {
 }
 
 #[test]
+fn control_file_defaults_and_override_parse() {
+    assert_eq!(simple_cli(&[]).control_file, None);
+    assert_eq!(
+        simple_cli(&["--control-file", "live.json"]).control_file,
+        Some(std::path::PathBuf::from("live.json"))
+    );
+}
+
+#[test]
 fn cli_definition_is_valid() {
     // clap derive の構成 (global 引数 + 必須サブコマンド) が破綻していないこと。
     Cli::command().debug_assert();
+}
+
+#[test]
+fn teacher_shuffle_window_defaults_and_overrides_parse() {
+    let defaults = simple_cli(&[]);
+    assert_eq!(
+        defaults.teacher_shuffle_buffer_mib,
+        TeacherShuffleBufferMib::Explicit(0)
+    );
+    assert!(!defaults.no_teacher_shuffle);
+    assert_eq!(defaults.teacher_shuffle_seed, 0);
+
+    let auto = simple_cli(&["--teacher-shuffle-buffer-mib", "auto"]);
+    assert_eq!(
+        auto.teacher_shuffle_buffer_mib,
+        TeacherShuffleBufferMib::Auto
+    );
+
+    let configured = simple_cli(&[
+        "--teacher-shuffle-buffer-mib",
+        "512",
+        "--no-teacher-shuffle",
+        "--teacher-shuffle-seed",
+        "42",
+    ]);
+    assert_eq!(
+        configured.teacher_shuffle_buffer_mib,
+        TeacherShuffleBufferMib::Explicit(512)
+    );
+    assert!(configured.no_teacher_shuffle);
+    assert_eq!(configured.teacher_shuffle_seed, 42);
+}
+
+#[test]
+fn teacher_shuffle_auto_uses_one_sixteenth_capped() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(1), 0);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(GIB / 2), 32);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(2 * GIB), 128);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(4 * GIB), 256);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(8 * GIB), 512);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(16 * GIB), 1024);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(32 * GIB), 2048);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(64 * GIB), 4096);
+    assert_eq!(auto_teacher_shuffle_buffer_mib_for_bytes(128 * GIB), 4096);
+}
+
+#[test]
+fn cgroup_v2_self_dir_resolves_mountpoint_and_mount_root() {
+    let mountinfo = "\
+23 20 0:21 / /proc rw - proc proc rw\n\
+36 20 0:30 / /run/cgroup2 rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(
+        cgroup_v2_self_dir(mountinfo, "0::/tenant/job\n"),
+        Some((
+            PathBuf::from("/run/cgroup2"),
+            PathBuf::from("/run/cgroup2/tenant/job")
+        ))
+    );
+
+    let bind_rooted = "36 20 0:30 /tenant /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(
+        cgroup_v2_self_dir(bind_rooted, "0::/tenant/job\n"),
+        Some((
+            PathBuf::from("/sys/fs/cgroup"),
+            PathBuf::from("/sys/fs/cgroup/job")
+        ))
+    );
+
+    // 自 cgroup を包含しない mount (/other, component 境界違いの /ten) は skip し、
+    // 包含する mount のうち root が最浅のものを選ぶ。
+    let multi = "\
+35 20 0:30 /other /run/other rw - cgroup2 cgroup2 rw\n\
+36 20 0:30 /ten /run/ten rw - cgroup2 cgroup2 rw\n\
+37 20 0:30 /tenant /run/scoped rw - cgroup2 cgroup2 rw\n\
+38 20 0:30 / /run/full rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(
+        cgroup_v2_self_dir(multi, "0::/tenant/job\n"),
+        Some((
+            PathBuf::from("/run/full"),
+            PathBuf::from("/run/full/tenant/job")
+        ))
+    );
+    let non_containing = "35 20 0:30 /other /run/other rw - cgroup2 cgroup2 rw\n";
+    assert_eq!(cgroup_v2_self_dir(non_containing, "0::/tenant/job\n"), None);
+
+    assert_eq!(cgroup_v2_self_dir(mountinfo, "4:memory:/foo\n"), None);
+    assert_eq!(
+        cgroup_v2_self_dir("23 20 0:21 / /proc rw - proc proc rw\n", "0::/a\n"),
+        None
+    );
+}
+
+#[test]
+fn cgroup_v2_nested_memory_max_takes_tightest_ancestor() {
+    let root = std::env::temp_dir().join(format!("cgroup-v2-test-{}", std::process::id()));
+    let nested = root.join("user.slice/app.scope");
+    std::fs::create_dir_all(&nested).unwrap();
+    let write = |dir: &std::path::Path, value: &str| {
+        std::fs::write(dir.join("memory.max"), value).unwrap();
+    };
+
+    write(&root, "max\n");
+    write(&nested, "max\n");
+    assert_eq!(cgroup_v2_nested_memory_max(&root, &nested), None);
+    write(&root.join("user.slice"), "1073741824\n");
+    assert_eq!(
+        cgroup_v2_nested_memory_max(&root, &nested),
+        Some(1_073_741_824)
+    );
+    write(&nested, "536870912\n");
+    assert_eq!(
+        cgroup_v2_nested_memory_max(&root, &nested),
+        Some(536_870_912)
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn score_override_flags_require_training_data_and_sidecar() {
+    let parsed = Cli::try_parse_from([
+        "nnue-train",
+        "--data",
+        "base.psv",
+        "--score-override",
+        "scores.bin",
+        "--score-override-mask",
+        "preserve.mask",
+        "simple",
+    ])
+    .unwrap();
+    assert_eq!(parsed.score_override, Some(PathBuf::from("scores.bin")));
+    assert_eq!(
+        parsed.score_override_mask,
+        Some(PathBuf::from("preserve.mask"))
+    );
+    let Some(nnue_train::dataloader::ScoreSource::Sidecar { scores, mask }) = parsed.score_source()
+    else {
+        panic!("expected sidecar score source");
+    };
+    assert_eq!(scores, std::path::Path::new("scores.bin"));
+    assert_eq!(mask, Some(std::path::Path::new("preserve.mask")));
+    assert!(
+        Cli::try_parse_from(["nnue-train", "--score-override", "scores.bin", "simple"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "nnue-train",
+            "--data",
+            "base.psv",
+            "--score-override-mask",
+            "preserve.mask",
+            "simple"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn dual_label_psv_requires_data_and_conflicts_with_sidecars() {
+    let parsed = Cli::try_parse_from([
+        "nnue-train",
+        "--data",
+        "dual.psv",
+        "--dual-label-psv",
+        "gated",
+        "simple",
+    ])
+    .unwrap();
+    assert_eq!(parsed.dual_label_psv, Some(DualLabelPsvArg::Gated));
+    assert_eq!(
+        parsed.score_source(),
+        Some(nnue_train::dataloader::ScoreSource::DualLabel(
+            nnue_train::dataloader::DualLabelMode::Gated
+        ))
+    );
+
+    assert!(Cli::try_parse_from(["nnue-train", "--dual-label-psv", "all", "simple"]).is_err());
+    for sidecar_args in [
+        vec!["--score-override", "scores.bin"],
+        vec![
+            "--score-override",
+            "scores.bin",
+            "--score-override-mask",
+            "entered.bits",
+        ],
+    ] {
+        let mut args = vec![
+            "nnue-train",
+            "--data",
+            "dual.psv",
+            "--dual-label-psv",
+            "gated",
+        ];
+        args.extend(sidecar_args);
+        args.push("simple");
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[test]
+fn hcpe_data_accepts_a_score_sidecar_but_not_dual_label() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["nnue-train", "--data", "teacher.HCPE"];
+        argv.extend_from_slice(extra);
+        argv.push("simple");
+        Cli::try_parse_from(argv).unwrap()
+    };
+    assert!(parse(&[]).validate_score_sources().is_ok());
+    assert!(
+        parse(&["--score-override", "scores.bin"])
+            .validate_score_sources()
+            .is_ok()
+    );
+    let error = parse(&["--dual-label-psv", "all"])
+        .validate_score_sources()
+        .unwrap_err();
+    assert!(error.contains("--dual-label-psv requires PSV"), "{error}");
+}
+
+#[test]
+fn loader_digest_uses_global_loader_arguments() {
+    let cli = Cli::try_parse_from([
+        "nnue-train",
+        "loader-digest",
+        "--data",
+        "teacher.psv",
+        "--batch-size",
+        "32",
+        "--batches",
+        "3",
+        "--dual-label-psv",
+        "all",
+    ])
+    .unwrap();
+    assert_eq!(cli.batch_size, 32);
+    assert_eq!(cli.dual_label_psv, Some(DualLabelPsvArg::All));
+    let ArchCommand::LoaderDigest(args) = cli.arch else {
+        panic!("expected loader-digest");
+    };
+    assert_eq!(args.batches, 3);
+}
+
+#[test]
+fn loader_digest_rejects_heldout_sources() {
+    for (flag, value) in [
+        ("--test-tail-positions", "16"),
+        ("--test-data", "heldout.psv"),
+    ] {
+        let cli = Cli::try_parse_from([
+            "nnue-train",
+            "loader-digest",
+            "--data",
+            "teacher.psv",
+            flag,
+            value,
+            "--batches",
+            "1",
+        ])
+        .unwrap();
+        let ArchCommand::LoaderDigest(args) = &cli.arch else {
+            panic!("expected loader-digest");
+        };
+        let err = crate::loader_digest::run(&cli, args)
+            .expect_err("loader-digest must reject held-out source flags");
+        assert!(err.to_string().contains(flag), "got: {err}");
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn gpu_free_dispatch_runs_loader_digest() {
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/shogi-format/tests/data/sample.psv");
+    let cli = Cli::try_parse_from([
+        "nnue-train".into(),
+        "loader-digest".into(),
+        "--data".into(),
+        data.into_os_string(),
+        "--batch-size".into(),
+        "8".into(),
+        "--batches".into(),
+        "1".into(),
+    ])
+    .expect("loader-digest CLI should parse without GPU features");
+    crate::dispatch(&cli, None).expect("loader-digest should run without GPU features");
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn gpu_free_dispatch_rejects_training_commands() {
+    const EXPECTED: &str = "nnue-train training commands require the default `gpu` feature";
+
+    for args in [
+        ["bench-pos"].as_slice(),
+        &["layerstack", "--layerstack-head", "split-skip"],
+    ] {
+        let cli = Cli::try_parse_from(std::iter::once("nnue-train").chain(args.iter().copied()))
+            .expect("training command CLI should parse without GPU features");
+        let err = crate::dispatch(&cli, cli.resolve_layerstack_head().unwrap())
+            .expect_err("training command must be rejected without GPU features");
+        assert!(err.to_string().contains(EXPECTED), "{args:?}: got: {err}");
+    }
 }
 
 /// `--ft-factorize` / `--no-ft-factorize` は global flag。任意 subcommand の後ろに
@@ -38,7 +479,8 @@ fn cli_with_factorize(argv: &[&str]) -> Cli {
 /// simple が reject すべき layerstack 専用 per-group optimizer フラグの期待セット。
 /// production テーブル ([`per_group_optim_flags`]) から独立に固定し、テーブル側の
 /// 追加・脱落を検出する。
-const SIMPLE_REJECTED_PER_GROUP: [&str; 6] = [
+const SIMPLE_REJECTED_PER_GROUP: [&str; 7] = [
+    "--l1-shared-weight-decay",
     "--ft-weight-decay",
     "--dense-weight-decay",
     "--bias-weight-decay",
@@ -51,9 +493,10 @@ const SIMPLE_REJECTED_PER_GROUP: [&str; 6] = [
 fn simple_rejects_layerstack_only_global_flags() {
     // eval / threat 系は layerstack の eval・threat 経路専用 → simple では reject。
     assert!(reject_simple_unsupported_flags(&simple_cli(&["--eval-only"])).is_err());
+    assert!(reject_simple_unsupported_flags(&simple_cli(&["--rescore-input", "x.psv"])).is_err());
     assert!(reject_simple_unsupported_flags(&simple_cli(&["--threat-ablate", "all"])).is_err());
     assert!(reject_simple_unsupported_flags(&simple_cli(&["--threat-norm-dump"])).is_err());
-    // per-group optimizer override 6 種すべて reject (独立の期待リストで固定)。
+    // per-group optimizer override をすべて reject (独立の期待リストで固定)。
     for name in SIMPLE_REJECTED_PER_GROUP {
         assert!(
             reject_simple_unsupported_flags(&simple_cli(&[name, "0.1"])).is_err(),
@@ -70,6 +513,18 @@ fn simple_rejects_layerstack_only_global_flags() {
         table, SIMPLE_REJECTED_PER_GROUP,
         "per_group_optim_flags table drifted from the rejected set"
     );
+}
+
+#[test]
+fn simple_rejects_ft_row_learning_rate_multipliers() {
+    for name in ["--ft-piece-lr-mult", "--threat-lr-mult"] {
+        let error = reject_simple_unsupported_flags(&simple_cli(&[name, "1"]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!(
+            "{name} is only supported with the layerstack subcommand"
+        )));
+    }
 }
 
 #[test]
@@ -90,14 +545,50 @@ fn simple_accepts_consumed_global_flags() {
 }
 
 #[test]
+fn simple_accepts_l1_learning_rate_multiplier() {
+    let shared = simple_cli(&["--l1-shared-weight-decay", "0.1"]);
+    assert!(
+        reject_simple_unsupported_flags(&shared)
+            .unwrap_err()
+            .to_string()
+            .contains("--l1-shared-weight-decay")
+    );
+    let cli = simple_cli(&["--l1-lr-mult", "0.25"]);
+    assert_eq!(cli.l1_lr_mult, Some(0.25));
+    assert!(reject_simple_unsupported_flags(&cli).is_ok());
+}
+
+#[test]
 fn simple_rejects_loss_wdl_requires_win_rate_model() {
     // --win-rate-model 無し = loss_wdl 経路。dense int8 clamp と非整合なので reject。
-    assert!(require_simple_win_rate_model(&simple_cli(&[])).is_err());
+    let err = require_simple_win_rate_model(&simple_cli(&[]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(
+            "when --fv-scale is omitted, --scale must equal --wrm-nnue2score even with \
+             --init-from or --resume"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains("--init-from and v9+ resume checkpoints retain their loaded values"),
+        "{err}"
+    );
+    assert!(
+        err.contains("Setting --fv-scale explicitly waives the equality requirement"),
+        "{err}"
+    );
     // WRM の出力 scale と export の scale が不一致なら reject。
     let err = require_simple_win_rate_model(&simple_cli(&["--win-rate-model"]))
         .unwrap_err()
         .to_string();
     assert!(err.contains("--scale (290) must equal --wrm-nnue2score (600)"));
+    assert!(err.contains("when --fv-scale is omitted"), "{err}");
+    assert!(
+        err.contains("set --fv-scale explicitly to waive this equality requirement"),
+        "{err}"
+    );
     // 一致する WRM は accept (identity 退化の設定でも受理される)。
     assert!(
         require_simple_win_rate_model(&simple_cli(&["--win-rate-model", "--scale", "600"])).is_ok()
@@ -120,6 +611,576 @@ fn simple_rejects_loss_wdl_requires_win_rate_model() {
         ]))
         .is_ok()
     );
+
+    // 明示 fv_scale が export scale を決める場合、未使用の --scale は WRM と不一致でもよい。
+    let with_override = Cli::try_parse_from([
+        "nnue-train",
+        "simple",
+        "--win-rate-model",
+        "--scale",
+        "290",
+        "--fv-scale",
+        "14",
+    ])
+    .expect("simple cli with fv_scale should parse");
+    assert!(require_simple_win_rate_model(&with_override).is_ok());
+
+    // --init-from は fv_scale を引き継ぐが、override 無しの等値要件は維持する。
+    assert!(
+        require_simple_win_rate_model(&simple_cli(&[
+            "--win-rate-model",
+            "--init-from",
+            "input.bin",
+        ]))
+        .is_err()
+    );
+}
+
+#[test]
+fn simple_fv_scale_override_still_requires_positive_finite_scale() {
+    for invalid in ["0", "-1", "NaN", "inf"] {
+        let scale_arg = format!("--scale={invalid}");
+        let cli = Cli::try_parse_from([
+            "nnue-train",
+            "simple",
+            "--win-rate-model",
+            &scale_arg,
+            "--fv-scale",
+            "14",
+        ])
+        .expect("simple cli with fv_scale should parse");
+        let err = require_simple_win_rate_model(&cli)
+            .expect_err("invalid --scale must be rejected even with --fv-scale")
+            .to_string();
+        assert!(err.contains("--scale must be finite and > 0"), "{err}");
+    }
+}
+
+#[test]
+fn simple_fv_scale_warning_accepts_equal_offset_magnitudes() {
+    let mut parameters = simple_cli(&[
+        "--win-rate-model",
+        "--scale",
+        "600",
+        "--wrm-in-scaling",
+        "600",
+        "--wrm-target-scaling",
+        "600",
+    ]);
+    assert_eq!(parameters.wrm_in_offset, 270.0);
+    assert_eq!(parameters.wrm_target_offset, 270.0);
+    assert_eq!(simple_fv_scale_warning(&parameters, true), None);
+
+    parameters.wrm_target_offset = -270.0;
+    assert_eq!(simple_fv_scale_warning(&parameters, true), None);
+}
+
+#[test]
+fn simple_fv_scale_warning_rejects_scaling_or_offset_magnitude_mismatch() {
+    let mut parameters = simple_cli(&[
+        "--win-rate-model",
+        "--scale",
+        "600",
+        "--wrm-in-scaling",
+        "600",
+        "--wrm-target-scaling",
+        "600",
+    ]);
+
+    parameters.wrm_in_scaling = 500.0;
+    assert!(simple_fv_scale_warning(&parameters, true).is_some());
+    parameters.wrm_in_scaling = 600.0;
+
+    parameters.wrm_target_offset = 269.0;
+    assert!(simple_fv_scale_warning(&parameters, true).is_some());
+}
+
+#[test]
+fn simple_fv_scale_warning_rejects_nonzero_wdl_lambda() {
+    let exact_wrm = [
+        "--win-rate-model",
+        "--scale",
+        "600",
+        "--wrm-in-scaling",
+        "600",
+        "--wrm-target-scaling",
+        "600",
+    ];
+
+    let mut constant_wdl = exact_wrm.to_vec();
+    constant_wdl.extend(["--wdl", "0.3333333"]);
+    assert!(simple_fv_scale_warning(&simple_cli(&constant_wdl), true).is_some());
+
+    let mut nonzero_taper = exact_wrm.to_vec();
+    nonzero_taper.extend(["--start-wdl", "0.0", "--end-wdl", "0.5"]);
+    assert!(simple_fv_scale_warning(&simple_cli(&nonzero_taper), true).is_some());
+
+    let mut taper_to_zero = exact_wrm.to_vec();
+    taper_to_zero.extend(["--start-wdl", "0.5", "--end-wdl", "0.0"]);
+    assert!(simple_fv_scale_warning(&simple_cli(&taper_to_zero), true).is_some());
+
+    let mut zero_taper = exact_wrm.to_vec();
+    zero_taper.extend(["--start-wdl", "0.0", "--end-wdl", "0.0"]);
+    assert_eq!(
+        simple_fv_scale_warning(&simple_cli(&zero_taper), true),
+        None
+    );
+}
+
+#[test]
+fn simple_fv_scale_warning_only_emits_for_derived_effective_value() {
+    let approximate = ["--win-rate-model", "--scale", "600"];
+    let warning = simple_fv_scale_warning(&simple_cli(&approximate), true).expect("warning");
+    assert!(warning.contains("label-scale approximation"));
+    assert!(warning.contains("--fv-scale"));
+
+    let with_init = simple_cli(&[
+        "--win-rate-model",
+        "--scale",
+        "600",
+        "--init-from",
+        "input.bin",
+    ]);
+    assert_eq!(simple_fv_scale_warning(&with_init, false), None);
+
+    let with_resume = simple_cli(&[
+        "--win-rate-model",
+        "--scale",
+        "600",
+        "--resume",
+        "state.ckpt",
+    ]);
+    assert!(simple_fv_scale_warning(&with_resume, true).is_some());
+    assert_eq!(simple_fv_scale_warning(&with_resume, false), None);
+
+    let all_mismatched = simple_cli(&[
+        "--win-rate-model",
+        "--scale",
+        "600",
+        "--wrm-in-scaling",
+        "500",
+        "--wrm-target-scaling",
+        "600",
+        "--wrm-in-offset",
+        "1",
+        "--wrm-target-offset",
+        "2",
+        "--wdl",
+        "0.3333333",
+    ]);
+    assert_eq!(simple_fv_scale_warning(&all_mismatched, false), None);
+}
+
+#[test]
+fn simple_fv_scale_help_describes_init_and_resume_behavior() {
+    let help = Cli::command()
+        .find_subcommand_mut("simple")
+        .expect("simple subcommand")
+        .render_long_help()
+        .to_string();
+    assert!(help.contains("--init-from"), "{help}");
+    assert!(
+        help.contains("v9+ raw checkpoints retain their saved value"),
+        "{help}"
+    );
+    assert!(help.contains("v8 or earlier checkpoint"), "{help}");
+
+    let root_help = Cli::command().render_long_help().to_string();
+    assert!(
+        root_help.contains(
+            "derive the exported `fv_scale` when `simple --fv-scale` is omitted and neither"
+        ),
+        "{root_help}"
+    );
+    assert!(
+        root_help.contains("must equal `--wrm-nnue2score` whether or not weights are loaded"),
+        "{root_help}"
+    );
+}
+
+#[test]
+fn rescore_input_resolution_validates_canonical_paths() {
+    struct FixtureDir(PathBuf);
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "tatara-rescore-input-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let dir = FixtureDir(path);
+    let hcpe = dir.0.join("teacher.HCPE");
+    let psv = dir.0.join("teacher.psv");
+    // The HCPE record size permits an input whose length is also divisible by 40.
+    std::fs::write(&hcpe, vec![0_u8; 20 * 38]).unwrap();
+    std::fs::write(&psv, vec![0_u8; 40]).unwrap();
+    let error = crate::training::canonicalize_rescore_input(&hcpe)
+        .expect_err("canonical HCPE must be rejected before sidecar completion handling");
+    assert!(error.to_string().contains("requires PSV, not HCPE"));
+    assert!(
+        error
+            .to_string()
+            .contains(hcpe.canonicalize().unwrap().to_str().unwrap())
+    );
+    assert_eq!(
+        crate::training::canonicalize_rescore_input(&psv).unwrap(),
+        psv.canonicalize().unwrap()
+    );
+    let missing = dir.0.join("missing.psv");
+    let error = crate::training::canonicalize_rescore_input(&missing).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to canonicalize --rescore-input")
+    );
+
+    #[cfg(unix)]
+    {
+        let hcpe_alias = dir.0.join("pool.psv");
+        let psv_alias = dir.0.join("valid-pool.psv");
+        std::os::unix::fs::symlink(&hcpe, &hcpe_alias).unwrap();
+        std::os::unix::fs::symlink(&psv, &psv_alias).unwrap();
+        let error = crate::training::canonicalize_rescore_input(&hcpe_alias).unwrap_err();
+        assert!(error.to_string().contains("requires PSV, not HCPE"));
+        assert!(
+            error
+                .to_string()
+                .contains(hcpe.canonicalize().unwrap().to_str().unwrap())
+        );
+        assert_eq!(
+            crate::training::canonicalize_rescore_input(&psv_alias).unwrap(),
+            psv.canonicalize().unwrap()
+        );
+    }
+}
+
+/// `validate_rescore_cli` の reject 行列を GPU 非依存で固定する (直接呼び出し)。
+/// non-GPU ビルド (GitHub CI の `--no-default-features`) でも検証ロジック自体は
+/// compile されるため、ここで消費とカバレッジを兼ねる。run 経路 (GPU context
+/// 越し) の配線は下の `rescore_cli_validation_rejects_bad_combinations` が担う。
+#[test]
+fn validate_rescore_cli_covers_the_reject_matrix() {
+    let parse_and_check = |argv: &[&str]| -> Result<(), String> {
+        let mut full = vec!["nnue-train"];
+        full.extend_from_slice(argv);
+        let cli = Cli::try_parse_from(full).expect("cli should parse");
+        let ArchCommand::LayerStack(ref layerstack) = cli.arch else {
+            unreachable!("layerstack subcommand was requested");
+        };
+        crate::training::validate_rescore_cli(&cli, layerstack).map_err(|e| e.to_string())
+    };
+    let reject = |argv: &[&str], needle: &str| {
+        let err = parse_and_check(argv).expect_err("combination must be rejected");
+        assert!(err.contains(needle), "expected '{needle}' in: {err}");
+    };
+
+    // 完全指定は通る。
+    parse_and_check(&[
+        "--rescore-input",
+        "x.psv",
+        "--rescore-output",
+        "out",
+        "--rescore-score-scale",
+        "1200",
+        "--batch-size",
+        "16",
+        "layerstack",
+        "--init-from",
+        "net.bin",
+    ])
+    .expect("a fully specified rescore invocation must validate");
+
+    for input in ["teacher.hcpe", "teacher.HCPE"] {
+        reject(
+            &[
+                "--rescore-input",
+                input,
+                "--rescore-output",
+                "out",
+                "--rescore-score-scale",
+                "1200",
+                "--batch-size",
+                "16",
+                "layerstack",
+                "--init-from",
+                "net.bin",
+            ],
+            "requires PSV, not HCPE",
+        );
+    }
+
+    reject(
+        &[
+            "--rescore-input",
+            "x.psv",
+            "--eval-only",
+            "layerstack",
+            "--init-from",
+            "n.bin",
+        ],
+        "mutually exclusive",
+    );
+    reject(&["--rescore-input", "x.psv", "layerstack"], "--init-from");
+    reject(
+        &[
+            "--rescore-input",
+            "x.psv",
+            "layerstack",
+            "--init-from",
+            "n.bin",
+        ],
+        "--rescore-output",
+    );
+    reject(
+        &[
+            "--rescore-input",
+            "x.psv",
+            "--rescore-output",
+            "o",
+            "layerstack",
+            "--init-from",
+            "n.bin",
+        ],
+        "--rescore-score-scale",
+    );
+    reject(
+        &[
+            "--rescore-input",
+            "x.psv",
+            "--rescore-output",
+            "o",
+            "--rescore-score-scale",
+            "1200",
+            "--data",
+            "d.psv",
+            "layerstack",
+            "--init-from",
+            "n.bin",
+        ],
+        "cannot be combined",
+    );
+    reject(
+        &[
+            "--rescore-input",
+            "x.psv",
+            "--rescore-output",
+            "o",
+            "--rescore-score-scale",
+            "1200",
+            "--score-drop-abs",
+            "3000",
+            "layerstack",
+            "--init-from",
+            "n.bin",
+        ],
+        "--score-drop-abs",
+    );
+    reject(
+        &[
+            "--rescore-input",
+            "x.psv",
+            "--rescore-output",
+            "o",
+            "--rescore-score-scale",
+            "1200",
+            "--threat-ablate",
+            "all",
+            "layerstack",
+            "--init-from",
+            "n.bin",
+        ],
+        "--threat-ablate",
+    );
+    reject(
+        &[
+            "--rescore-input",
+            "x.psv",
+            "--rescore-output",
+            "o",
+            "--rescore-score-scale",
+            "1200",
+            "layerstack",
+            "--init-from",
+            "n.bin",
+            "--tf32",
+        ],
+        "FP32",
+    );
+    for bad_batch in ["0", "8"] {
+        reject(
+            &[
+                "--rescore-input",
+                "x.psv",
+                "--rescore-output",
+                "o",
+                "--rescore-score-scale",
+                "1200",
+                "--batch-size",
+                bad_batch,
+                "layerstack",
+                "--init-from",
+                "n.bin",
+            ],
+            "--batch-size >= 16",
+        );
+    }
+    reject(
+        &["--rescore-score-scale", "1200", "layerstack"],
+        "only used with --rescore-input",
+    );
+}
+
+/// `--rescore-input` の flag 整合検証は GPU context を作る前に走る。誤指定が
+/// clean な `Err` で返り、必須 flag の欠落・併用不可の組合せが素通りしないことを
+/// 実経路 (`run_training`) で固定する。
+#[cfg(feature = "gpu")]
+#[test]
+fn rescore_cli_validation_rejects_bad_combinations() {
+    let run = |argv: &[&str]| {
+        let mut full = vec!["nnue-train"];
+        full.extend_from_slice(argv);
+        let cli = Cli::try_parse_from(full).expect("cli should parse");
+        crate::training::run_training(&cli, Some(nnue_format::LayerStackHead::SplitSkip))
+            .expect_err("invalid rescore flags must return a clean Err")
+            .to_string()
+    };
+
+    let err = run(&["--rescore-input", "x.psv", "layerstack"]);
+    assert!(err.contains("--init-from"), "{err}");
+
+    let err = run(&[
+        "--rescore-input",
+        "x.psv",
+        "layerstack",
+        "--init-from",
+        "net.bin",
+    ]);
+    assert!(err.contains("--rescore-output"), "{err}");
+
+    let err = run(&[
+        "--rescore-input",
+        "x.psv",
+        "--rescore-output",
+        "out",
+        "layerstack",
+        "--init-from",
+        "net.bin",
+    ]);
+    assert!(err.contains("--rescore-score-scale"), "{err}");
+
+    let err = run(&[
+        "--rescore-input",
+        "x.psv",
+        "--rescore-output",
+        "out",
+        "--rescore-score-scale",
+        "1200",
+        "--data",
+        "d.psv",
+        "layerstack",
+        "--init-from",
+        "net.bin",
+    ]);
+    assert!(err.contains("cannot be combined"), "{err}");
+
+    let err = run(&[
+        "--rescore-input",
+        "x.psv",
+        "--rescore-output",
+        "out",
+        "--rescore-score-scale",
+        "1200",
+        "layerstack",
+        "--init-from",
+        "net.bin",
+        "--tf32",
+    ]);
+    assert!(err.contains("FP32"), "{err}");
+
+    let err = run(&[
+        "--rescore-input",
+        "x.psv",
+        "--rescore-output",
+        "out",
+        "--rescore-score-scale",
+        "1200",
+        "--eval-only",
+        "layerstack",
+        "--init-from",
+        "net.bin",
+    ]);
+    assert!(err.contains("mutually exclusive"), "{err}");
+
+    // progresskpabs は係数必須 (学習側の「全 bucket 4」縮退を rescore に持ち込まない)。
+    let err = run(&[
+        "--rescore-input",
+        "x.psv",
+        "--rescore-output",
+        "out",
+        "--rescore-score-scale",
+        "1200",
+        "layerstack",
+        "--init-from",
+        "net.bin",
+    ]);
+    assert!(err.contains("--progress-coeff"), "{err}");
+
+    // rescore 専用 flag の単独指定 (rescore-input 無し) も明示 reject。
+    let err = run(&["--rescore-score-scale", "1200", "layerstack"]);
+    assert!(err.contains("only used with --rescore-input"), "{err}");
+
+    // batch サイズの下限 (loader の 16 行 padding 前提)。0 は %16 検査を素通り
+    // するため専用の floor が要る。
+    for bad_batch in ["0", "8"] {
+        let err = run(&[
+            "--rescore-input",
+            "x.psv",
+            "--rescore-output",
+            "out",
+            "--rescore-score-scale",
+            "1200",
+            "--batch-size",
+            bad_batch,
+            "layerstack",
+            "--init-from",
+            "net.bin",
+        ]);
+        assert!(
+            err.contains("--batch-size >= 16"),
+            "batch {bad_batch}: {err}"
+        );
+    }
+}
+
+/// `--rescore-score-clip` は 1 以上のみ受理 (0 / 負は全ラベルが定数化する)。
+#[test]
+fn rescore_score_clip_rejects_non_positive_values() {
+    for bad in ["0", "-1"] {
+        assert!(
+            Cli::try_parse_from(["nnue-train", "--rescore-score-clip", bad, "layerstack"]).is_err(),
+            "--rescore-score-clip {bad} must be a parse error"
+        );
+    }
+    assert!(Cli::try_parse_from(["nnue-train", "--rescore-score-clip", "1", "layerstack"]).is_ok());
+}
+
+#[test]
+fn forward_only_covers_eval_only_and_rescore() {
+    use crate::training::is_forward_only;
+    let plain = Cli::try_parse_from(["nnue-train", "layerstack"]).unwrap();
+    assert!(!is_forward_only(&plain));
+    let eval = Cli::try_parse_from(["nnue-train", "--eval-only", "layerstack"]).unwrap();
+    assert!(is_forward_only(&eval));
+    let rescore =
+        Cli::try_parse_from(["nnue-train", "--rescore-input", "x.psv", "layerstack"]).unwrap();
+    assert!(is_forward_only(&rescore));
 }
 
 /// main は `--eval-only` 等の診断フラグでは `--data` 不在でも `run_training` へ dispatch
@@ -131,7 +1192,7 @@ fn simple_eval_only_without_data_errors_cleanly() {
     let cli = Cli::try_parse_from(["nnue-train", "--eval-only", "simple"])
         .expect("--eval-only simple should parse");
     assert!(
-        crate::training::run_training(&cli).is_err(),
+        crate::training::run_training(&cli, None).is_err(),
         "--eval-only on simple without --data must return a clean Err, not panic"
     );
 }
@@ -208,7 +1269,7 @@ fn bench_pos_subcommand_uses_tracked_and_local_defaults() {
 }
 
 #[test]
-#[cfg(any(feature = "native-cuda", feature = "native-cuda-host"))]
+#[cfg(any(feature = "oxide-parity", feature = "native"))]
 fn native_bench_subcommand_has_fixed_v1_defaults() {
     let cli = Cli::try_parse_from(["nnue-train", "native-bench"])
         .expect("native-bench subcommand should parse");
@@ -244,14 +1305,19 @@ fn yaneuraou_output_format_parses_and_simple_rejects_it() {
     .expect("KingRank9 should support YaneuraOu output");
     let error = validate_output_format(
         OutputFormatArg::Yaneuraou,
-        nnue_train::dataloader::BucketMode::Progress8KpAbs,
+        nnue_train::dataloader::BucketMode::ProgressKpAbs,
     )
     .unwrap_err();
     assert!(error.to_string().contains("--bucket-mode kingrank9"));
 }
 
 fn layerstack_args(argv: &[&str]) -> LayerstackArgs {
-    let mut full = vec!["nnue-train", "layerstack"];
+    let mut full = vec![
+        "nnue-train",
+        "layerstack",
+        "--layerstack-head",
+        "split-skip",
+    ];
     full.extend_from_slice(argv);
     match Cli::try_parse_from(full)
         .expect("layerstack CLI should parse")
@@ -260,7 +1326,10 @@ fn layerstack_args(argv: &[&str]) -> LayerstackArgs {
         ArchCommand::LayerStack(args) => args,
         ArchCommand::Simple(_) => unreachable!("layerstack subcommand was requested"),
         ArchCommand::BenchPos(_) => unreachable!("layerstack subcommand was requested"),
-        #[cfg(any(feature = "native-cuda", feature = "native-cuda-host"))]
+        ArchCommand::BuildInfo | ArchCommand::LoaderDigest(_) => {
+            unreachable!("layerstack subcommand was requested")
+        }
+        #[cfg(any(feature = "oxide-parity", feature = "native"))]
         ArchCommand::NativeBench(_) => unreachable!("layerstack subcommand was requested"),
     }
 }
@@ -273,6 +1342,10 @@ fn kingrank9_bucket_mode_validation() {
     let wrong_count = layerstack_args(&["--bucket-mode", "kingrank9", "--num-buckets", "8"]);
     let err = validate_bucket_mode(&wrong_count).unwrap_err().to_string();
     assert!(err.contains("must be 9"), "{err}");
+
+    let implicit = layerstack_args(&["--bucket-mode", "kingrank9"]);
+    assert_eq!(implicit.num_buckets(), 9);
+    assert!(validate_bucket_mode(&implicit).is_ok());
 
     let progress_coeff = layerstack_args(&[
         "--bucket-mode",
@@ -288,8 +1361,56 @@ fn kingrank9_bucket_mode_validation() {
     let unknown = layerstack_args(&["--bucket-mode", "unknown"]);
     let err = validate_bucket_mode(&unknown).unwrap_err().to_string();
     assert!(err.contains("unknown"), "{err}");
-    assert!(err.contains("progress8kpabs"), "{err}");
+    assert!(err.contains("progresskpabs"), "{err}");
     assert!(err.contains("kingrank9"), "{err}");
+}
+
+#[test]
+fn num_buckets_defaults_to_eight_for_progress_modes_and_honours_explicit_value() {
+    assert_eq!(layerstack_args(&[]).num_buckets(), 8);
+    for mode in ["progresskpabs", "progresskpabsq16"] {
+        let args = layerstack_args(&["--bucket-mode", mode]);
+        assert_eq!(args.num_buckets(), 8, "{mode}");
+        assert!(validate_bucket_mode(&args).is_ok(), "{mode}");
+        let single = layerstack_args(&["--bucket-mode", mode, "--num-buckets", "1"]);
+        assert_eq!(single.num_buckets(), 1, "{mode}");
+        assert!(validate_bucket_mode(&single).is_ok(), "{mode}");
+    }
+    let nine = layerstack_args(&["--num-buckets", "9"]);
+    assert_eq!(nine.num_buckets(), 9);
+    assert!(validate_bucket_mode(&nine).is_ok());
+}
+
+#[test]
+fn progresskpabs_bucket_mode_accepts_canonical_and_legacy_alias() {
+    let canonical = layerstack_args(&["--bucket-mode", "progresskpabs"]);
+    assert!(matches!(
+        validate_bucket_mode(&canonical),
+        Ok(nnue_train::dataloader::BucketMode::ProgressKpAbs)
+    ));
+
+    // 非推奨 alias も同じ mode として受理される (警告は stderr のみ)。
+    let legacy = layerstack_args(&[
+        "--bucket-mode",
+        nnue_train::dataloader::BucketMode::LEGACY_PROGRESS_KPABS_NAME,
+    ]);
+    assert!(matches!(
+        validate_bucket_mode(&legacy),
+        Ok(nnue_train::dataloader::BucketMode::ProgressKpAbs)
+    ));
+}
+
+#[test]
+fn progresskpabsq16_bucket_mode_shares_progress_bucket_range() {
+    let valid = layerstack_args(&["--bucket-mode", "progresskpabsq16", "--num-buckets", "8"]);
+    assert!(matches!(
+        validate_bucket_mode(&valid),
+        Ok(nnue_train::dataloader::BucketMode::ProgressKpAbsQ16)
+    ));
+
+    let too_few = layerstack_args(&["--bucket-mode", "progresskpabsq16", "--num-buckets", "0"]);
+    let err = validate_bucket_mode(&too_few).unwrap_err().to_string();
+    assert!(err.contains("for progresskpabsq16"), "{err}");
 }
 
 #[test]
@@ -367,7 +1488,7 @@ fn shared_args_are_global_around_subcommand() {
     ])
     .expect("global args after subcommand");
     assert!(cli.ft_fp16);
-    assert_eq!(cli.data.as_deref(), Some(std::path::Path::new("x.psv")));
+    assert_eq!(cli.data, [std::path::PathBuf::from("x.psv")]);
     assert_eq!(cli.batch_size, 4096);
 }
 
@@ -411,7 +1532,10 @@ fn simple_accepts_tf32_flag() {
         ArchCommand::Simple(args) => assert!(args.tf32),
         ArchCommand::LayerStack(_) => panic!("expected Simple subcommand"),
         ArchCommand::BenchPos(_) => panic!("expected Simple subcommand"),
-        #[cfg(any(feature = "native-cuda", feature = "native-cuda-host"))]
+        ArchCommand::BuildInfo | ArchCommand::LoaderDigest(_) => {
+            panic!("expected Simple subcommand")
+        }
+        #[cfg(any(feature = "oxide-parity", feature = "native"))]
         ArchCommand::NativeBench(_) => panic!("expected Simple subcommand"),
     }
 }
@@ -680,7 +1804,10 @@ fn simple_activation_arg_parses_and_maps() {
             ArchCommand::Simple(args) => args.activation,
             ArchCommand::LayerStack(_) => panic!("expected Simple subcommand"),
             ArchCommand::BenchPos(_) => panic!("expected Simple subcommand"),
-            #[cfg(any(feature = "native-cuda", feature = "native-cuda-host"))]
+            ArchCommand::BuildInfo | ArchCommand::LoaderDigest(_) => {
+                panic!("expected Simple subcommand")
+            }
+            #[cfg(any(feature = "oxide-parity", feature = "native"))]
             ArchCommand::NativeBench(_) => panic!("expected Simple subcommand"),
         };
         assert_eq!(SimpleActivation::from_canonical_name(&act), Some(want));
@@ -699,6 +1826,7 @@ fn wdl_taper_flags_parse_global_and_conflict_with_wdl() {
     match build_wdl_scheduler(&cli).expect("constant scheduler") {
         WdlSchedulerEnum::Constant(c) => assert_eq!(c.value, 0.0),
         WdlSchedulerEnum::Linear(_) => panic!("expected constant WDL"),
+        WdlSchedulerEnum::Cycle(_) => panic!("expected constant WDL"),
     }
 
     // 両指定で linear taper。`global = true` なので subcommand 後置でも accept。
@@ -718,6 +1846,7 @@ fn wdl_taper_flags_parse_global_and_conflict_with_wdl() {
             assert_eq!(l.end, 0.0);
         }
         WdlSchedulerEnum::Constant(_) => panic!("expected linear WDL"),
+        WdlSchedulerEnum::Cycle(_) => panic!("expected linear WDL"),
     }
 
     // `--wdl` と `--start-wdl` / `--end-wdl` の同時指定は parse 時に reject。
@@ -765,4 +1894,971 @@ fn build_wdl_scheduler_rejects_partial_and_out_of_range() {
     ])
     .expect("parses");
     assert!(build_wdl_scheduler(&nan).is_err());
+}
+
+#[test]
+fn cycle_wdl_flags_parse_and_build() {
+    use crate::training::build_wdl_scheduler;
+    use nnue_train::schedule::WdlSchedulerEnum;
+
+    let cli = Cli::try_parse_from([
+        "nnue-train",
+        "--wdl",
+        "0.2",
+        "--wdl-cycle-delta",
+        "0.3",
+        "--wdl-cycle-warmup-pct",
+        "0.5",
+        "--wdl-schedule-superbatch",
+        "8",
+        "simple",
+    ])
+    .expect("cycle flags parse globally after subcommand-independent options");
+    match build_wdl_scheduler(&cli).expect("cycle scheduler") {
+        WdlSchedulerEnum::Cycle(cycle) => {
+            assert_eq!(cycle.base, 0.2);
+            assert_eq!(cycle.delta, 0.3);
+            assert_eq!(cycle.warmup_pct, 0.5);
+            assert_eq!(cycle.horizon, Some(8));
+        }
+        _ => panic!("expected cycle scheduler"),
+    }
+    let post_subcommand = Cli::try_parse_from([
+        "nnue-trainer",
+        "simple",
+        "--wdl",
+        "0.2",
+        "--wdl-cycle-delta",
+        "0.3",
+    ])
+    .expect("cycle flags parse after subcommand");
+    assert!(matches!(
+        build_wdl_scheduler(&post_subcommand).expect("cycle scheduler"),
+        WdlSchedulerEnum::Cycle(_)
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "nnue-train",
+            "--wdl-cycle-delta",
+            "0.3",
+            "--start-wdl",
+            "0",
+            "simple"
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["nnue-train", "--wdl-cycle-warmup-pct", "0.5", "simple"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["nnue-train", "--wdl-schedule-superbatch", "1", "simple"]).is_err()
+    );
+
+    let invalid = simple_cli(&["--wdl-cycle-delta", "0.3", "--wdl-cycle-warmup-pct", "1.5"]);
+    assert!(build_wdl_scheduler(&invalid).is_err());
+    let invalid = simple_cli(&["--wdl-cycle-delta", "0.3", "--wdl-schedule-superbatch", "0"]);
+    assert!(build_wdl_scheduler(&invalid).is_err());
+    let invalid = simple_cli(&["--wdl", "0.9", "--wdl-cycle-delta", "0.2"]);
+    assert!(build_wdl_scheduler(&invalid).is_err());
+    let negative = simple_cli(&["--wdl", "0.5", "--wdl-cycle-delta", "-0.3"]);
+    assert!(build_wdl_scheduler(&negative).is_ok());
+    let invalid = simple_cli(&["--wdl", "0.2", "--wdl-cycle-delta", "-0.3"]);
+    assert!(build_wdl_scheduler(&invalid).is_err());
+    let invalid = simple_cli(&["--validation-wdl", "1.5"]);
+    assert!(build_wdl_scheduler(&invalid).is_err());
+}
+
+#[test]
+fn data_split_around_subcommand_is_rejected() {
+    let check = |argv: &[&str]| {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+        cli.validate_data_args(&argv)
+    };
+    assert!(
+        check(&[
+            "nnue-train",
+            "--data",
+            "a.psv",
+            "--data=b.psv",
+            "layerstack"
+        ])
+        .is_ok()
+    );
+    assert!(
+        check(&[
+            "nnue-train",
+            "layerstack",
+            "--data",
+            "a.psv",
+            "--data",
+            "b.psv"
+        ])
+        .is_ok()
+    );
+    assert!(
+        check(&[
+            "nnue-train",
+            "--data",
+            "a.psv",
+            "layerstack",
+            "--data",
+            "b.psv"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn sampling_cli_parses_defaults_curve_and_bucket_rates() {
+    assert_eq!(
+        simple_cli(&[]).sampling(),
+        nnue_train::sampling::Sampling::default()
+    );
+    for args in [vec!["--keep-rate", "1"], vec!["--skip-seed", "0"]] {
+        let sampling = simple_cli(&args).sampling();
+        assert!(sampling.log_enabled);
+        assert!(sampling.is_default());
+    }
+    let cli = simple_cli(&[
+        "--keep-rate",
+        "0.25",
+        "--min-ply",
+        "18",
+        "--ply-keep-curve",
+        "0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1",
+        "--bucket-keep-rates",
+        "0,0.5,1",
+        "--skip-seed",
+        "42",
+    ]);
+    let sampling = cli.sampling();
+    assert_eq!(sampling.keep_rate, 0.25);
+    assert_eq!(sampling.min_ply, Some(18));
+    assert_eq!(sampling.ply_keep_curve.len(), 5);
+    assert_eq!(sampling.bucket_keep_rates, Some(vec![0.0, 0.5, 1.0]));
+    assert_eq!(sampling.skip_seed, 42);
+    assert!(sampling.validate(true, false, 3).is_err());
+    assert!(
+        Cli::try_parse_from(["nnue-train", "--ply-keep-curve", "22:1,0:0", "layerstack"]).is_err()
+    );
+}
+
+#[test]
+fn mixing_cli_pairs_and_rates_are_validated() {
+    let parse = |tail: &[&str]| {
+        let mut args = vec!["nnue-train", "--data", "main.psv", "layerstack"];
+        args.extend_from_slice(tail);
+        Cli::try_parse_from(args)
+    };
+    let cli = parse(&[
+        "--mix-data",
+        "tree.psv",
+        "--mix-rate",
+        "0.03",
+        "--mix-data",
+        "other.psv",
+        "--mix-rate",
+        "0.2",
+        "--mix-seed",
+        "42",
+    ])
+    .unwrap();
+    cli.validate_score_sources().unwrap();
+    assert_eq!(cli.mix_sources().len(), 2);
+    assert_eq!(cli.mix_sources()[0].rate, 0.03);
+    assert_eq!(cli.mix_sources()[1].path, PathBuf::from("other.psv"));
+    assert_eq!(cli.mix_seed, 42);
+    for rate in ["0", "-0.1", "1", "NaN", "inf"] {
+        let args = ["--mix-data", "tree.psv", "--mix-rate", rate];
+        assert!(parse(&args).map_or(true, |cli| cli.validate_score_sources().is_err()));
+    }
+    for tail in [
+        vec!["--mix-data", "tree.psv"],
+        vec!["--mix-rate", "0.03"],
+        vec![
+            "--mix-data",
+            "tree.psv",
+            "--mix-rate",
+            "0.7",
+            "--mix-data",
+            "other.psv",
+            "--mix-rate",
+            "0.3",
+        ],
+        vec![
+            "--mix-data",
+            "tree.psv",
+            "--mix-rate",
+            "0.1",
+            "--mix-data",
+            "other.psv",
+        ],
+        vec!["--mix-data", "tree.hcpe", "--mix-rate", "0.03"],
+    ] {
+        assert!(
+            parse(&tail).map_or(true, |cli| cli.validate_score_sources().is_err()),
+            "{tail:?}"
+        );
+    }
+    for score_source in [
+        ["--score-override", "scores.i16"],
+        ["--dual-label-psv", "all"],
+    ] {
+        let mut args = vec![
+            "nnue-train",
+            "--data",
+            "main.psv",
+            "--mix-data",
+            "tree.psv",
+            "--mix-rate",
+            "0.03",
+        ];
+        args.extend(score_source);
+        args.push("layerstack");
+        Cli::try_parse_from(args)
+            .unwrap()
+            .validate_score_sources()
+            .unwrap();
+    }
+    assert!(
+        parse(&[
+            "--mix-data",
+            "tree.psv",
+            "--mix-rate",
+            "0.03",
+            "--eval-only"
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "nnue-train",
+            "--mix-data",
+            "tree.psv",
+            "--mix-rate",
+            "0.03",
+            "layerstack"
+        ])
+        .unwrap()
+        .validate_score_sources()
+        .is_err()
+    );
+    let argv: Vec<String> = ["nnue-train", "--mix-seed", "42", "layerstack"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    assert!(
+        Cli::try_parse_from(&argv)
+            .unwrap()
+            .validate_data_args(&argv)
+            .is_err()
+    );
+}
+
+#[test]
+fn mixing_cli_pairs_teacher_overrides_in_order() {
+    let parse = |tail: &[&str]| {
+        let mut args = vec![
+            "nnue-train",
+            "--data",
+            "main.psv",
+            "layerstack",
+            "--mix-data",
+            "tree.psv",
+            "--mix-rate",
+            "0.03",
+            "--mix-data",
+            "other.psv",
+            "--mix-rate",
+            "0.2",
+        ];
+        args.extend_from_slice(tail);
+        Cli::try_parse_from(args)
+    };
+    let cli = parse(&[
+        "--mix-score-clamp-abs",
+        "100",
+        "--mix-score-drop-abs",
+        "1000",
+        "--mix-score-drop-abs",
+        "2000",
+        "--mix-score-clamp-abs",
+        "200",
+        "--mix-keep-rate",
+        "0",
+        "--mix-keep-rate",
+        "0.35",
+    ])
+    .unwrap();
+    cli.validate_score_sources().unwrap();
+    let sources = cli.mix_sources();
+    assert_eq!(
+        (sources[0].score_drop_abs, sources[0].score_clamp_abs),
+        (Some(1000), Some(100))
+    );
+    assert_eq!(
+        (sources[1].score_drop_abs, sources[1].score_clamp_abs),
+        (Some(2000), Some(200))
+    );
+    assert_eq!(sources[0].keep_rate, Some(0.0));
+    assert_eq!(sources[1].keep_rate, Some(0.35));
+    let mixed = parse(&[
+        "--mix-score-drop-abs",
+        "inherit",
+        "--mix-score-drop-abs",
+        "2000",
+        "--mix-score-clamp-abs",
+        "100",
+        "--mix-score-clamp-abs",
+        "inherit",
+        "--mix-keep-rate=inherit",
+        "--mix-keep-rate",
+        "1",
+    ])
+    .unwrap();
+    mixed.validate_score_sources().unwrap();
+    let sources = mixed.mix_sources();
+    assert_eq!(
+        (
+            sources[0].score_drop_abs,
+            sources[0].score_clamp_abs,
+            sources[0].keep_rate
+        ),
+        (None, Some(100), None)
+    );
+    assert_eq!(
+        (
+            sources[1].score_drop_abs,
+            sources[1].score_clamp_abs,
+            sources[1].keep_rate
+        ),
+        (Some(2000), None, Some(1.0))
+    );
+    assert!(
+        parse(&[])
+            .unwrap()
+            .mix_sources()
+            .iter()
+            .all(|source| source.keep_rate.is_none())
+    );
+    for flag in [
+        "--mix-score-drop-abs",
+        "--mix-score-clamp-abs",
+        "--mix-keep-rate",
+    ] {
+        for tail in [
+            vec![flag, "inherit"],
+            vec![flag, "inherit", flag, "inherit", flag, "inherit"],
+        ] {
+            let error = parse(&tail).unwrap().validate_score_sources().unwrap_err();
+            assert!(error.contains(&format!("{flag} must be given once per --mix-data file")));
+        }
+        let orphan = Cli::try_parse_from([
+            "nnue-train",
+            "--data",
+            "main.psv",
+            flag,
+            "inherit",
+            "layerstack",
+        ])
+        .unwrap();
+        assert!(orphan.validate_score_sources().unwrap_err().contains(flag));
+        if flag != "--mix-keep-rate" {
+            assert!(parse(&[flag, "0"]).is_err());
+        }
+    }
+    assert!(parse(&["--mix-score-drop-abs", "2147483648"]).is_err());
+    assert!(parse(&["--mix-score-clamp-abs", "32768"]).is_err());
+    for invalid in ["-0.01", "1.01", "NaN", "inf"] {
+        let error = parse(&[
+            &format!("--mix-keep-rate={invalid}"),
+            "--mix-keep-rate",
+            "inherit",
+        ])
+        .unwrap()
+        .validate_score_sources()
+        .unwrap_err();
+        assert!(error.contains("--mix-keep-rate must be finite and in [0, 1]"));
+    }
+}
+
+#[test]
+fn sampling_cli_rejects_hcpe_ply_and_wrong_bucket_counts() {
+    for option in [vec!["--min-ply", "18"], vec!["--ply-keep-curve", "0:0.5"]] {
+        let mut args = vec!["nnue-train", "--data", "teacher.hcpe"];
+        args.extend(option);
+        args.push("layerstack");
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(cli.validate_score_sources().unwrap_err().contains("HCPE"));
+    }
+    let simple = simple_cli(&["--bucket-keep-rates", "1"]);
+    assert!(
+        simple
+            .validate_score_sources()
+            .unwrap_err()
+            .contains("LayerStack")
+    );
+    let cli = Cli::try_parse_from([
+        "nnue-train",
+        "--bucket-keep-rates",
+        "1,1",
+        "layerstack",
+        "--bucket-mode",
+        "kingrank9",
+    ])
+    .unwrap();
+    assert!(cli.validate_score_sources().is_err());
+}
+
+#[test]
+fn mixing_cli_rejects_flags_split_across_subcommand() {
+    for (flag, values, other, other_value) in [
+        (
+            "--mix-data",
+            ["tree.psv", "other.psv"],
+            "--mix-rate",
+            "0.03",
+        ),
+        ("--mix-rate", ["0.03", "0.2"], "--mix-data", "tree.psv"),
+        (
+            "--mix-score-drop-abs",
+            ["1000", "inherit"],
+            "--mix-data",
+            "tree.psv",
+        ),
+        (
+            "--mix-score-clamp-abs",
+            ["inherit", "200"],
+            "--mix-data",
+            "tree.psv",
+        ),
+        (
+            "--mix-keep-rate",
+            ["0.5", "inherit"],
+            "--mix-data",
+            "tree.psv",
+        ),
+    ] {
+        let argv: Vec<String> = [
+            "nnue-train",
+            "--data",
+            "main.psv",
+            other,
+            other_value,
+            flag,
+            values[0],
+            "layerstack",
+            flag,
+            values[1],
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        assert!(cli.validate_data_args(&argv).is_err());
+    }
+}
+
+#[test]
+fn resume_input_defaults_to_restore_and_requires_resume() {
+    let restore = simple_cli(&["--resume", "net-3.ckpt"]);
+    assert_eq!(restore.resume_input, ResumeInputArg::Restore);
+    let restart = simple_cli(&["--resume", "net-3.ckpt", "--resume-input", "restart"]);
+    assert_eq!(restart.resume_input, ResumeInputArg::Restart);
+    assert!(
+        Cli::try_parse_from(["nnue-train", "--resume-input", "restart", "layerstack"]).is_err()
+    );
+}
+
+#[test]
+fn tree_sample_eval_only_requires_psv_data() {
+    assert!(Cli::try_parse_from(["nnue-train", "--tree-sample-eval-only", "simple"]).is_err());
+    let cli = simple_cli(&["--data", "samples.psv", "--tree-sample-eval-only"]);
+    assert!(cli.tree_sample_eval_only);
+    assert!(cli.validate_score_sources().is_ok());
+    let mixed = simple_cli(&[
+        "--data",
+        "main.psv",
+        "--mix-data",
+        "tree.psv",
+        "--mix-rate",
+        "0.03",
+        "--tree-sample-eval-only",
+    ]);
+    assert!(mixed.tree_sample_eval_only);
+    assert!(mixed.validate_score_sources().is_ok());
+    assert!(
+        simple_cli(&["--data", "samples.hcpe", "--tree-sample-eval-only"])
+            .validate_score_sources()
+            .is_err()
+    );
+}
+
+#[test]
+fn tree_sample_accept_cli_requires_eval_only_and_validates_probability() {
+    let error = Cli::try_parse_from([
+        "nnue-train",
+        "--data",
+        "samples.psv",
+        "simple",
+        "--tree-sample-accept",
+        "1",
+    ])
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    assert!(error.to_string().contains("--tree-sample-eval-only"));
+
+    let default = simple_cli(&["--data", "samples.psv", "--tree-sample-eval-only"]);
+    assert_eq!(default.sampling().tree_sample_accept, 1.0);
+    for (rate, valid) in [
+        ("0", true),
+        ("1", true),
+        ("0.25", true),
+        ("NaN", false),
+        ("inf", false),
+        ("1.01", false),
+    ] {
+        let cli = simple_cli(&[
+            "--data",
+            "samples.psv",
+            "--tree-sample-eval-only",
+            "--tree-sample-accept",
+            rate,
+        ]);
+        assert_eq!(cli.validate_score_sources().is_ok(), valid);
+        if valid {
+            assert_eq!(
+                cli.sampling().tree_sample_accept,
+                rate.parse::<f64>().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn bucket_spec_cli_validation() {
+    for (spec, count) in [
+        ("handmajor3+ownking:2/3", 9),
+        ("handmajor4", 4),
+        ("ownking:2/3+oppking:2/3", 9),
+        ("ownking:2/3/7+oppking:2/3/7", 16),
+        ("handmajor4+ownking:2/3/4/5/6/7/8", 32),
+        ("handmajor4+ownking:2/3/7+oppking:2/3/7", 64),
+    ] {
+        let cli = Cli::try_parse_from([
+            "nnue-train",
+            "layerstack",
+            "--bucket-mode",
+            "spec",
+            "--bucket-spec",
+            spec,
+        ])
+        .unwrap();
+        let ArchCommand::LayerStack(args) = cli.arch else {
+            panic!()
+        };
+        assert_eq!(args.num_buckets(), count);
+        assert!(matches!(
+            validate_bucket_mode(&args).unwrap(),
+            nnue_train::dataloader::BucketMode::Spec(_)
+        ));
+    }
+    for extra in [
+        vec!["--num-buckets", "8"],
+        vec!["--progress-coeff", "progress.bin"],
+    ] {
+        let mut argv = vec![
+            "nnue-train",
+            "layerstack",
+            "--bucket-mode",
+            "spec",
+            "--bucket-spec",
+            "handmajor3+ownking:2/3",
+        ];
+        argv.extend(extra);
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let ArchCommand::LayerStack(args) = cli.arch else {
+            panic!()
+        };
+        assert!(validate_bucket_mode(&args).is_err());
+    }
+    assert!(Cli::try_parse_from(["nnue-train", "layerstack", "--bucket-mode", "spec"]).is_err());
+    let too_many = Cli::try_parse_from([
+        "nnue-train",
+        "layerstack",
+        "--bucket-mode",
+        "spec",
+        "--bucket-spec",
+        "handmajor4+ownking:2/3/7+oppking:2/3/4/7",
+    ])
+    .expect_err("80 buckets exceed the spec limit")
+    .to_string();
+    assert!(
+        too_many.contains("bucket spec needs 80 buckets; maximum is 64"),
+        "{too_many}"
+    );
+    for mode in ["progresskpabs", "progresskpabsq16"] {
+        let args = layerstack_args(&["--bucket-mode", mode, "--num-buckets", "64"]);
+        assert!(validate_bucket_mode(&args).is_ok());
+    }
+    for (options, range) in [
+        (vec!["--num-buckets", "65"], "[1, 64]"),
+        (
+            vec![
+                "--bucket-mode",
+                "spec",
+                "--bucket-spec",
+                "ownking:2/3/7+oppking:2/3/7",
+                "--num-buckets",
+                "65",
+            ],
+            "[2, 64]",
+        ),
+    ] {
+        let err = validate_bucket_mode(&layerstack_args(&options))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("must be in {range}")), "{err}");
+        assert!(err.contains("got 65"), "{err}");
+    }
+    assert!(Cli::try_parse_from(["nnue-train", "--init-ft-only", "layerstack"]).is_err());
+}
+
+#[test]
+fn bucket_spec_eval_inherits_bin_metadata() {
+    let path = std::env::temp_dir().join(format!("tatara-bucket-spec-{}.bin", std::process::id()));
+    let mut weights = nnue_format::LayerStackWeights::zeroed(
+        shogi_features::FeatureSet::HalfKp.spec(),
+        4,
+        4,
+        4,
+        64,
+    );
+    let spec = "handmajor4+ownking:2/3/7+oppking:2/3/7";
+    weights.bucket_spec = Some(spec.parse().unwrap());
+    weights
+        .save_quantised(&mut std::fs::File::create(&path).unwrap(), None)
+        .unwrap();
+    let mut cli = Cli::try_parse_from([
+        "nnue-train",
+        "--eval-only",
+        "--init-from",
+        path.to_str().unwrap(),
+        "layerstack",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.resolve_layerstack_head().unwrap(),
+        Some(nnue_format::LayerStackHead::SplitSkip)
+    );
+    cli.resolve_bucket_metadata().unwrap();
+    let ArchCommand::LayerStack(args) = &cli.arch else {
+        panic!()
+    };
+    assert_eq!(args.num_buckets(), 64);
+    assert_eq!(args.bucket_spec.unwrap().to_string(), spec);
+    assert!(matches!(
+        validate_bucket_mode(args).unwrap(),
+        nnue_train::dataloader::BucketMode::Spec(_)
+    ));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn bucket_spec_embedded_identity_is_not_a_cli_mode() {
+    let cli = Cli::try_parse_from([
+        "nnue-train",
+        "layerstack",
+        "--bucket-mode",
+        "spec:handmajor3",
+    ])
+    .unwrap();
+    let ArchCommand::LayerStack(args) = cli.arch else {
+        panic!()
+    };
+    assert!(validate_bucket_mode(&args).is_err());
+}
+
+#[test]
+fn wdl_jitter_cli_validates_ranges_and_dependencies() {
+    let defaults = Cli::try_parse_from(["nnue-train", "simple"]).unwrap();
+    assert_eq!(defaults.wdl_jitter_sample, 0.0);
+    assert_eq!(defaults.wdl_jitter_batch, 0.0);
+    assert_eq!(defaults.wdl_jitter_batch_decay, 0.0);
+    assert_eq!(defaults.wdl_jitter().seed, 0);
+    assert!(!defaults.wdl_jitter_cycle);
+    defaults.validate_wdl_jitter().unwrap();
+
+    for arg in [
+        "--wdl-jitter-sample=-0.1",
+        "--wdl-jitter-sample=NaN",
+        "--wdl-jitter-batch=inf",
+        "--wdl-jitter-batch=-0.1",
+        "--wdl-jitter-batch-decay=-0.1",
+        "--wdl-jitter-batch-decay=1",
+        "--wdl-jitter-batch-decay=NaN",
+        "--wdl-jitter-batch-decay=0.5",
+    ] {
+        let cli = Cli::try_parse_from(["nnue-train", "simple", arg]).unwrap();
+        let error = cli.validate_wdl_jitter().unwrap_err();
+        assert!(
+            error.contains(arg.split_once('=').unwrap().0),
+            "{arg}: {error}"
+        );
+    }
+    let error = Cli::try_parse_from(["nnue-train", "simple", "--wdl-jitter-cycle"]).unwrap_err();
+    assert!(error.to_string().contains("--wdl-cycle-delta"));
+
+    for (args, flag) in [
+        (&["--wdl-jitter-seed=0"][..], "--wdl-jitter-seed"),
+        (&["--wdl-jitter-seed=42"][..], "--wdl-jitter-seed"),
+        (
+            &["--wdl-cycle-delta=0.2", "--wdl-jitter-cycle"][..],
+            "--wdl-jitter-cycle",
+        ),
+    ] {
+        let error = simple_cli(args).validate_wdl_jitter().unwrap_err();
+        assert!(error.starts_with(flag), "{error}");
+    }
+    for std in ["--wdl-jitter-sample=0.1", "--wdl-jitter-batch=0.1"] {
+        simple_cli(&[
+            std,
+            "--wdl-jitter-seed=0",
+            "--wdl-cycle-delta=0.2",
+            "--wdl-jitter-cycle",
+        ])
+        .validate_wdl_jitter()
+        .unwrap();
+    }
+
+    let cli = Cli::try_parse_from([
+        "nnue-train",
+        "--wdl-jitter-sample",
+        "0.1",
+        "simple",
+        "--wdl-jitter-batch",
+        "0.15",
+        "--wdl-jitter-batch-decay",
+        "0.9999999999",
+        "--wdl-cycle-delta",
+        "0.2",
+        "--wdl-jitter-cycle",
+        "--wdl-jitter-seed",
+        "4294967297",
+    ])
+    .unwrap();
+    cli.validate_wdl_jitter().unwrap();
+    assert!(cli.wdl_jitter_cycle);
+    assert_eq!(cli.wdl_jitter().seed, 4_294_967_297);
+}
+
+#[test]
+fn independent_keep_bucket_cli_validates_definition_and_rate_count() {
+    let parse = |flags: &[&str]| {
+        let mut argv = vec!["nnue-train", "simple"];
+        argv.extend_from_slice(flags);
+        Cli::try_parse_from(argv)
+    };
+    assert!(
+        parse(&[
+            "--keep-bucket-spec",
+            "unknown",
+            "--bucket-keep-rates",
+            "1,1,1",
+        ])
+        .is_err()
+    );
+    for flags in [
+        &["--keep-bucket-spec", "handmajor3"][..],
+        &["--keep-progress-coeff", "progress.bin"],
+        &["--monitor-keep-buckets"],
+        &["--keep-num-buckets", "4", "--bucket-keep-rates", "1,1,1,1"],
+        &[
+            "--keep-bucket-spec",
+            "handmajor3",
+            "--keep-progress-coeff",
+            "progress.bin",
+            "--bucket-keep-rates",
+            "1,1,1",
+        ],
+        &[
+            "--keep-bucket-spec",
+            "handmajor3",
+            "--bucket-keep-rates",
+            "1,1",
+        ],
+        &[
+            "--keep-progress-coeff",
+            "progress.bin",
+            "--keep-num-buckets",
+            "65",
+            "--bucket-keep-rates",
+            "1",
+        ],
+    ] {
+        assert!(
+            parse(flags).unwrap().validate_score_sources().is_err(),
+            "{flags:?}"
+        );
+    }
+    for flags in [
+        &[
+            "--keep-bucket-spec",
+            "handmajor3",
+            "--bucket-keep-rates",
+            "1,0.2,0.3",
+        ][..],
+        &[
+            "--keep-progress-coeff",
+            "progress.bin",
+            "--keep-num-buckets",
+            "2",
+            "--bucket-keep-rates",
+            "1,0.5",
+        ],
+    ] {
+        assert!(
+            parse(flags).unwrap().validate_score_sources().is_ok(),
+            "{flags:?}"
+        );
+    }
+    let monitored = parse(&[
+        "--keep-bucket-spec",
+        "handmajor3",
+        "--bucket-keep-rates",
+        "1,0.2,0.3",
+        "--monitor-keep-buckets",
+    ])
+    .unwrap();
+    assert!(monitored.sampling().monitor_keep_buckets);
+}
+
+#[test]
+fn independent_progress_bucket_cli_accepts_split_count_and_coefficient() {
+    let coeff_and_rates = [
+        "--keep-progress-coeff",
+        "progress.bin",
+        "--bucket-keep-rates",
+        "1,0.5",
+    ];
+    let count = ["--keep-num-buckets", "2"];
+    for (before, after) in [
+        (coeff_and_rates.as_slice(), count.as_slice()),
+        (count.as_slice(), coeff_and_rates.as_slice()),
+    ] {
+        let cli = Cli::try_parse_from(
+            ["nnue-train"]
+                .into_iter()
+                .chain(before.iter().copied())
+                .chain(["loader-digest", "--batches", "2"])
+                .chain(after.iter().copied()),
+        )
+        .unwrap();
+        cli.validate_score_sources().unwrap();
+        assert_eq!(
+            cli.sampling().keep_bucket,
+            Some(nnue_train::sampling::KeepBucket::ProgressKpAbs {
+                progress_coeff: "progress.bin".into(),
+                num_buckets: 2,
+            })
+        );
+    }
+}
+
+#[test]
+fn independent_keep_bucket_cli_rejects_split_conflicting_definitions() {
+    let spec = ["--keep-bucket-spec", "handmajor3"];
+    let coeff = ["--keep-progress-coeff", "/nonexistent/progress.bin"];
+    for (before, after) in [(spec, coeff), (coeff, spec)] {
+        let cli = Cli::try_parse_from(
+            ["nnue-train", "--bucket-keep-rates", "1,0.5,1"]
+                .into_iter()
+                .chain(before)
+                .chain(["loader-digest", "--batches", "1"])
+                .chain(after),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.validate_score_sources().unwrap_err(),
+            "--keep-bucket-spec conflicts with --keep-progress-coeff"
+        );
+    }
+}
+
+#[test]
+fn lr_total_steps_validates_and_preserves_saved_horizon() {
+    use crate::training::{build_lr_scheduler, build_resumed_lr_scheduler};
+    use nnue_train::schedule::LrScheduler;
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["nnue-train"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .chain(["layerstack"]),
+        )
+        .unwrap()
+    };
+    for schedule in [
+        "step",
+        "constant",
+        "drop",
+        "linear",
+        "cosine",
+        "exponential",
+    ] {
+        assert!(
+            build_lr_scheduler(
+                &parse(&["--lr-schedule", schedule, "--lr-total-steps", "10"]),
+                None
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        build_lr_scheduler(
+            &parse(&["--lr-schedule", "one-cycle", "--lr-total-steps", "0"]),
+            None
+        )
+        .is_err()
+    );
+    let cli = parse(&["--lr-schedule", "one-cycle", "--lr-total-steps", "20"]);
+    let fresh = build_lr_scheduler(&cli, None).unwrap();
+    assert!(fresh.to_string().contains("20 optimizer updates"));
+    assert_eq!(fresh.horizon(), None);
+    let same = build_resumed_lr_scheduler(&cli, None, Some(20)).unwrap();
+    assert!(build_resumed_lr_scheduler(&cli, None, Some(21)).is_err());
+    let inherited = build_resumed_lr_scheduler(
+        &parse(&["--lr-schedule", "one-cycle", "--superbatches", "999"]),
+        None,
+        Some(20),
+    )
+    .unwrap();
+    for step in [0, 3, 4, 10, 19, 20, 30] {
+        assert_eq!(fresh.lr_at_step(0, 1, step), same.lr_at_step(4, 9, step));
+        assert_eq!(
+            fresh.lr_at_step(0, 1, step),
+            inherited.lr_at_step(4, 9, step)
+        );
+    }
+    assert!(build_resumed_lr_scheduler(&parse(&[]), None, Some(20)).is_err());
+    assert!(
+        build_resumed_lr_scheduler(
+            &parse(&[
+                "--resume",
+                "old.ckpt",
+                "--lr-schedule",
+                "one-cycle",
+                "--lr-total-steps",
+                "20"
+            ]),
+            Some(20),
+            None
+        )
+        .is_err()
+    );
 }

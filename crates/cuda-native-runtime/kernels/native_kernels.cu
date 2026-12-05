@@ -1,12 +1,375 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
-// LayerStack bucket 数の上限。per-bucket accumulator を register array で持つ kernel が
-// この値で配列を確保する。各アクセスは `min(num_buckets, kMaxSupportedNumBuckets)` で
-// clamp するので範囲外 index (UB) にはならないが、host 側 `arch::MAX_SUPPORTED_NUM_BUCKETS`
-// がこの値を超えると上位 bucket の勾配が黙って落ちる。両定数の一致を
-// `native_bucket_capacity_matches_host` test で固定する。
-constexpr unsigned int kMaxSupportedNumBuckets = 9;
+constexpr unsigned FT_GRAD_TILE = 16;
+constexpr unsigned FT_GRAD_ACTIVE = 40;
+constexpr unsigned FT_GRAD_CAPACITY = FT_GRAD_TILE * FT_GRAD_ACTIVE;
+constexpr unsigned FT_GRAD_HASH = 1024;
+static_assert(FT_GRAD_HASH > FT_GRAD_CAPACITY);
+static_assert((FT_GRAD_HASH & (FT_GRAD_HASH - 1)) == 0);
+
+extern "C" __global__ void ft_gradient_tiles_pack(
+    const int* indices, unsigned long long, const int* nnz, unsigned long long,
+    const int* order, unsigned long long,
+    unsigned* ids, unsigned long long, unsigned* masks, unsigned long long,
+    unsigned* counts, unsigned long long, unsigned batch, unsigned order_base, unsigned features
+) {
+    __shared__ int keys[FT_GRAD_HASH];
+    __shared__ unsigned rows[FT_GRAD_HASH];
+    __shared__ unsigned count;
+    for (unsigned i = threadIdx.x; i < FT_GRAD_HASH; i += blockDim.x) {
+        keys[i] = -1;
+        rows[i] = 0;
+    }
+    if (threadIdx.x == 0) count = 0;
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < FT_GRAD_CAPACITY; i += blockDim.x) {
+        unsigned local = i / FT_GRAD_ACTIVE;
+        unsigned pos = blockIdx.x * FT_GRAD_TILE + local;
+        if (pos >= batch) continue;
+        unsigned row = order[order_base + pos] - order_base;
+        unsigned slot = i % FT_GRAD_ACTIVE;
+        if (slot >= static_cast<unsigned>(nnz[row])) continue;
+        int feature = indices[row * FT_GRAD_ACTIVE + slot];
+        if (feature < 0 || static_cast<unsigned>(feature) >= features) continue;
+        unsigned hash = (static_cast<unsigned>(feature) * 2654435761U) & (FT_GRAD_HASH - 1);
+        while (true) {
+            int previous = atomicCAS(keys + hash, -1, feature);
+            if (previous == -1 || previous == feature) {
+                // Extra occurrences need separate entries; a row mask alone loses multiplicity.
+                const unsigned bit = 1U << local;
+                if (atomicOr(rows + hash, bit) & bit) {
+                    unsigned at = atomicAdd(&count, 1U);
+                    ids[blockIdx.x * FT_GRAD_CAPACITY + at] = feature;
+                    masks[blockIdx.x * FT_GRAD_CAPACITY + at] = bit;
+                }
+                break;
+            }
+            hash = (hash + 1) & (FT_GRAD_HASH - 1);
+        }
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < FT_GRAD_HASH; i += blockDim.x) {
+        if (keys[i] >= 0) {
+            unsigned at = atomicAdd(&count, 1U);
+            ids[blockIdx.x * FT_GRAD_CAPACITY + at] = keys[i];
+            masks[blockIdx.x * FT_GRAD_CAPACITY + at] = rows[i];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) counts[blockIdx.x] = count;
+}
+
+extern "C" __global__ void ft_gradient_tiles_sum(
+    const float* gradient, unsigned long long, const int* order, unsigned long long,
+    const unsigned* ids, unsigned long long, const unsigned* masks, unsigned long long,
+    const unsigned* counts, unsigned long long,
+    float* result, unsigned long long, unsigned batch, unsigned width, unsigned order_base
+) {
+    __shared__ float tile_gradient[FT_GRAD_TILE][128];
+    unsigned col = blockIdx.y * 128 + threadIdx.x;
+    for (unsigned row = 0; row < FT_GRAD_TILE; ++row) {
+        unsigned pos = blockIdx.x * FT_GRAD_TILE + row;
+        tile_gradient[row][threadIdx.x] = pos < batch && col < width
+            ? gradient[static_cast<unsigned long long>(order[order_base + pos] - order_base) * width + col] : 0.0F;
+    }
+    __syncthreads();
+    if (col >= width) return;
+    unsigned offset = blockIdx.x * FT_GRAD_CAPACITY;
+    for (unsigned i = 0; i < counts[blockIdx.x]; ++i) {
+        unsigned bits = masks[offset + i];
+        float sum = 0.0F;
+        while (bits) {
+            unsigned row = __ffs(bits) - 1;
+            sum += tile_gradient[row][threadIdx.x];
+            bits &= bits - 1;
+        }
+        atomicAdd(result + static_cast<unsigned long long>(ids[offset + i]) * width + col, sum);
+    }
+}
+
+
+// Quantize the effective L1 sum once; shared storage is input-major.
+extern "C" __global__ void qat_weight(
+    const float* w, unsigned long long n,
+    const float* shared, unsigned long long,
+    float* out, unsigned long long,
+    unsigned int inputs, unsigned int outputs, unsigned int merge, unsigned int bias
+) {
+    const unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float value = w[i];
+    if (merge) value += shared[bias ? i % outputs : (i % inputs) * outputs + (i / inputs) % outputs];
+    const double scale = bias ? 8128.0 : 64.0;
+    double q = round(static_cast<double>(value) * scale);
+    q = fmin(bias ? 2147483647.0 : 127.0, fmax(bias ? -2147483648.0 : -128.0, q));
+    out[i] = static_cast<float>(q / scale);
+}
+
+// Integer MAC avoids flooring an activation just below its lattice point after a floating sum.
+extern "C" __global__ void qat_dense(
+    const float* x, unsigned long long,
+    const float* w, unsigned long long,
+    const float* bias, unsigned long long,
+    const float* shared_bias, unsigned long long,
+    const int* bucket, unsigned long long,
+    float* out, unsigned long long,
+    int* raw, unsigned long long,
+    unsigned int batch, unsigned int inputs, unsigned int outputs, unsigned int merge
+) {
+    const unsigned int thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int lanes = inputs >= 256 ? 32 : 1;
+    const unsigned int lane = thread % lanes;
+    const unsigned int i = thread / lanes;
+    if (i >= batch * outputs) return;
+    const unsigned int row = i / outputs;
+    const unsigned int neuron = bucket[row] * outputs + i % outputs;
+    float b = bias[neuron];
+    if (merge) b += shared_bias[i % outputs];
+    long long sum = 0;
+    for (unsigned int j = lane; j < inputs; j += lanes)
+        // Inputs are on the [0,127]/127 lattice and weights on the i8/64 lattice.
+        // Their f32 round trips are far from half-integers, so nearest-even recovers
+        // the same integers as half-away rounding without general f64 conversion.
+        sum += static_cast<long long>(__float2int_rn(x[row * inputs + j] * 127.0F))
+             * __float2int_rn(w[neuron * inputs + j] * 64.0F);
+    // Quantized products sum exactly in i64; warp reduction preserves integer results.
+    if (lanes == 32) {
+        for (unsigned int offset = 16; offset; offset >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+    if (lane != 0) return;
+    sum += static_cast<long long>(fmin(2147483647.0, fmax(-2147483648.0, round(static_cast<double>(b) * 8128.0))));
+    raw[i] = static_cast<int>(sum);
+    out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
+}
+
+// `qat_dense` for wide inputs: one warp per (row, group of 8 outputs). Each lane quantizes its
+// strided slice of the input row once and accumulates it into all outputs of the group, so the
+// row is read once per group rather than once per output. Products are bounded by 127 * 128 and
+// a row has at most `inputs` of them, so for `inputs <= 131072` the dot product fits in `int`
+// and the result matches the `long long` accumulation of `qat_dense` bit for bit.
+extern "C" __global__ void qat_dense_wide(
+    const float* x, unsigned long long,
+    const float* w, unsigned long long,
+    const float* bias, unsigned long long,
+    const float* shared_bias, unsigned long long,
+    const int* bucket, unsigned long long,
+    float* out, unsigned long long,
+    int* raw, unsigned long long,
+    unsigned int batch, unsigned int inputs, unsigned int outputs, unsigned int merge
+) {
+    constexpr unsigned int GROUP = 8;
+    const unsigned int thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int lane = thread % 32;
+    const unsigned int warp = thread / 32;
+    const unsigned int groups = (outputs + GROUP - 1) / GROUP;
+    if (warp >= batch * groups) return;
+    const unsigned int row = warp / groups;
+    const unsigned int first = (warp % groups) * GROUP;
+    const unsigned int count = outputs - first < GROUP ? outputs - first : GROUP;
+    const unsigned int neuron_base = static_cast<unsigned int>(bucket[row]) * outputs + first;
+    int sums[GROUP] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (unsigned int j = lane; j < inputs; j += 32) {
+        const int q = __float2int_rn(x[static_cast<unsigned long long>(row) * inputs + j] * 127.0F);
+#pragma unroll
+        for (unsigned int o = 0; o < GROUP; ++o) {
+            if (o < count) {
+                sums[o] += q * __float2int_rn(
+                    w[static_cast<unsigned long long>(neuron_base + o) * inputs + j] * 64.0F
+                );
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned int o = 0; o < GROUP; ++o) {
+        for (unsigned int offset = 16; offset; offset >>= 1)
+            sums[o] += __shfl_down_sync(0xffffffff, sums[o], offset);
+    }
+    if (lane != 0) return;
+    for (unsigned int o = 0; o < count; ++o) {
+        const unsigned int i = row * outputs + first + o;
+        float b = bias[neuron_base + o];
+        if (merge) b += shared_bias[first + o];
+        const long long sum = static_cast<long long>(sums[o])
+            + static_cast<long long>(fmin(2147483647.0, fmax(-2147483648.0, round(static_cast<double>(b) * 8128.0))));
+        raw[i] = static_cast<int>(sum);
+        out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
+    }
+}
+
+__device__ __forceinline__ int dot_signed_bytes(int a, int b, int sum) {
+#if __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, sum);
+#else
+#pragma unroll
+    for (unsigned int byte = 0; byte < 4; ++byte) {
+        const int x = static_cast<signed char>(static_cast<unsigned int>(a) >> (8 * byte));
+        const int w = static_cast<signed char>(static_cast<unsigned int>(b) >> (8 * byte));
+        sum += x * w;
+    }
+    return sum;
+#endif
+}
+
+// `qat_dense_wide` over bucket-sorted rows, writing to `permutation[sorted_row]`. A 16-row tile
+// shares one bucket because bucket segments start on 16-row boundaries, so its quantized weights
+// are staged in shared memory once per tile. The partial sums are integers, so combining the 16
+// lanes of a row in any order reproduces `qat_dense_wide` exactly. Packed values require
+// activations on [0,127]/127 and weights on [-128,127]/64.
+extern "C" __global__ void qat_dense_wide_sorted(
+    const float* x_sorted, unsigned long long,
+    const float* w, unsigned long long,
+    const float* bias, unsigned long long,
+    const float* shared_bias, unsigned long long,
+    const int* bucket_sorted, unsigned long long,
+    const int* permutation, unsigned long long,
+    float* out, unsigned long long,
+    int* raw, unsigned long long,
+    unsigned int inputs, unsigned int outputs, unsigned int merge
+) {
+    constexpr unsigned int ROWS = 16;
+    constexpr unsigned int GROUP = 16;
+    constexpr unsigned int CHUNK = 512;
+    constexpr unsigned int PACKED = CHUNK / 4;
+    __shared__ int weight_tile[GROUP][PACKED];
+    const unsigned int tile_row = blockIdx.x * ROWS;
+    const int bucket = bucket_sorted[tile_row];
+    if (bucket < 0) {
+        return;
+    }
+    const unsigned int first = blockIdx.y * GROUP;
+    const unsigned int count = outputs - first < GROUP ? outputs - first : GROUP;
+    const unsigned int neuron_base = static_cast<unsigned int>(bucket) * outputs + first;
+    const unsigned int local_row = threadIdx.x / GROUP;
+    const unsigned int lane = threadIdx.x % GROUP;
+    const unsigned long long row_base =
+        static_cast<unsigned long long>(tile_row + local_row) * inputs;
+    int sums[GROUP] = {};
+    for (unsigned int base = 0; base < inputs; base += CHUNK) {
+        const unsigned int width = inputs - base < CHUNK ? inputs - base : CHUNK;
+        for (unsigned int k = threadIdx.x; k < GROUP * PACKED; k += blockDim.x) {
+            const unsigned int o = k / PACKED;
+            const unsigned int j = (k % PACKED) * 4;
+            unsigned int packed = 0;
+#pragma unroll
+            for (unsigned int byte = 0; byte < 4; ++byte) {
+                const int q = o < count && j + byte < width
+                    ? __float2int_rn(w[static_cast<unsigned long long>(neuron_base + o)
+                                      * inputs + base + j + byte] * 64.0F)
+                    : 0;
+                packed |= (static_cast<unsigned int>(q) & 0xffU) << (byte * 8);
+            }
+            weight_tile[o][j / 4] = static_cast<int>(packed);
+        }
+        __syncthreads();
+        for (unsigned int j = lane * 4; j < width; j += GROUP * 4) {
+            unsigned int packed = 0;
+#pragma unroll
+            for (unsigned int byte = 0; byte < 4; ++byte) {
+                const int q = j + byte < width
+                    ? __float2int_rn(x_sorted[row_base + base + j + byte] * 127.0F)
+                    : 0;
+                packed |= (static_cast<unsigned int>(q) & 0xffU) << (byte * 8);
+            }
+#pragma unroll
+            for (unsigned int o = 0; o < GROUP; ++o) {
+                sums[o] = dot_signed_bytes(static_cast<int>(packed), weight_tile[o][j / 4], sums[o]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned int o = 0; o < GROUP; ++o) {
+        for (unsigned int offset = GROUP / 2; offset; offset >>= 1) {
+            sums[o] += __shfl_xor_sync(0xffffffff, sums[o], offset, GROUP);
+        }
+    }
+    const int row = permutation[tile_row + local_row];
+    if (row < 0 || lane >= count) {
+        return;
+    }
+    int total = 0;
+#pragma unroll
+    for (unsigned int o = 0; o < GROUP; ++o) {
+        if (o == lane) {
+            total = sums[o];
+        }
+    }
+    const unsigned int i = static_cast<unsigned int>(row) * outputs + first + lane;
+    float b = bias[neuron_base + lane];
+    if (merge) b += shared_bias[first + lane];
+    const long long sum = static_cast<long long>(total)
+        + static_cast<long long>(fmin(2147483647.0, fmax(-2147483648.0, round(static_cast<double>(b) * 8128.0))));
+    raw[i] = static_cast<int>(sum);
+    out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
+}
+
+// `floor(clamp(x * 127, 0, 127)) / 127` evaluated in single precision without rounding the
+// product first. While `x * 127` is finite, `product` is its nearest float and `error`, from
+// `fmaf`, the exact remainder. Inside the unsaturated range, a `product` that is not an integer
+// floors like the exact value, because an integer between the two would have been the nearer
+// float, and an integer `product` exceeds the exact value only when `error` is negative. Outside
+// that range the correction may be lost to rounding or to an infinite / NaN `error`, but `level`
+// stays on the same side of the clamp, so the clamp gives the same endpoint. Clamping the floored
+// integer equals flooring the clamped value, and `fmaxf` returns +0 for NaN and for -0.
+__device__ __forceinline__ float quantize_activation(float value) {
+    const float product = __fmul_rn(value, 127.0F);
+    const float error = fmaf(value, 127.0F, -product);
+    float level = floorf(product);
+    if (level == product && error < 0.0F) {
+        level -= 1.0F;
+    }
+    return fminf(127.0F, fmaxf(0.0F, level)) / 127.0F;
+}
+
+extern "C" __global__ void qat_activation(
+    float* x, unsigned long long,
+    unsigned int n
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = quantize_activation(x[i]);
+    }
+}
+
+extern "C" __global__ void qat_l1_activation(
+    const int* raw, unsigned long long,
+    float* out, unsigned long long,
+    unsigned int batch, unsigned int outputs
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int main = outputs - 1;
+    if (i >= batch * main) return;
+    const unsigned int row = i / main, col = i % main;
+    const long long q = raw[row * outputs + col];
+    out[row * main * 2 + col] = static_cast<float>(min(127LL, (q * q) >> 19)) / 127.0F;
+    out[row * main * 2 + main + col] = static_cast<float>(fmin(127.0, fmax(0.0, floor(q / 64.0)))) / 127.0F;
+}
+
+extern "C" __global__ void qat_relu_activation(
+    const int* raw, unsigned long long,
+    float* out, unsigned long long,
+    unsigned int n
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double q = raw[i];
+    out[i] = static_cast<float>(fmin(127.0, fmax(0.0, floor(q / 64.0)))) / 127.0F;
+}
+
+extern "C" __global__ void qat_output(
+    const int* l1, unsigned long long,
+    const int* l3, unsigned long long,
+    float* out, unsigned long long,
+    unsigned int batch, unsigned int outputs
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) return;
+    const int raw = static_cast<int>(static_cast<long long>(l3[i]) + l1[i * outputs + outputs - 1]);
+    out[i] = static_cast<float>(static_cast<double>(raw) / 8128.0);
+}
+
 
 extern "C" __global__ void native_vec_add(
     const float* lhs,
@@ -20,6 +383,37 @@ extern "C" __global__ void native_vec_add(
     }
 }
 
+// Keep the integer mixer and uniform conversion in sync with the CPU reference.
+static __device__ __forceinline__ unsigned long long wdl_mix_bits(unsigned long long value) {
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+static __device__ __forceinline__ float wdl_unit_uniform(unsigned long long bits) {
+    return (static_cast<float>(bits >> 41) + 0.5F) * (1.0F / 8388608.0F);
+}
+
+static __device__ __forceinline__ float wdl_row_lambda(
+    double lambda, float sample_std, unsigned long long sample_key, unsigned int clamp_lambda,
+    float wdl, unsigned int ignore_draws, unsigned int row
+) {
+    if (wdl < 0.0F || (ignore_draws != 0 && wdl == 0.5F)) {
+        return 0.0F;
+    }
+    if (clamp_lambda == 0) {
+        return static_cast<float>(lambda);
+    }
+    if (sample_std != 0.0F) {
+        const unsigned long long counter = 2ULL * row;
+        const float u1 = wdl_unit_uniform(wdl_mix_bits(sample_key ^ counter));
+        const float u2 = wdl_unit_uniform(wdl_mix_bits(sample_key ^ (counter | 1ULL)));
+        const float normal = sqrtf(-2.0F * logf(u1)) * cosf(6.283185307179586F * u2);
+        lambda += static_cast<double>(sample_std) * static_cast<double>(normal);
+    }
+    return static_cast<float>(fmin(fmax(lambda, 0.0), 1.0));
+}
+
 extern "C" __global__ void native_loss_wrm_default(
     const float* output,
     const float* score,
@@ -27,12 +421,16 @@ extern "C" __global__ void native_loss_wrm_default(
     float per_pos_norm,
     float* output_gradient,
     double* loss_accumulator,
-    float lambda,
+    double lambda,
+    float sample_std,
+    unsigned long long sample_key,
+    unsigned int clamp_lambda,
     float nnue2score,
     float input_scaling,
     float input_offset,
     float target_offset,
     float target_scaling,
+    unsigned int ignore_draws,
     unsigned int n
 ) {
     __shared__ double partial[256];
@@ -45,7 +443,8 @@ extern "C" __global__ void native_loss_wrm_default(
         const float target_positive = 1.0F / (1.0F + expf(-((s - target_offset) / target_scaling)));
         const float target_negative = 1.0F / (1.0F + expf(-((-s - target_offset) / target_scaling)));
         const float target_wrm = 0.5F * (1.0F + target_positive - target_negative);
-        const float target = lambda * wdl[i] + (1.0F - lambda) * target_wrm;
+        const float lam = wdl_row_lambda(lambda, sample_std, sample_key, clamp_lambda, wdl[i], ignore_draws, i);
+        const float target = lam * wdl[i] + (1.0F - lam) * target_wrm;
 
         const float score_net = output[i] * nnue2score;
         const float q = 1.0F / (1.0F + expf(-((score_net - input_offset) / input_scaling)));
@@ -201,6 +600,51 @@ extern "C" __global__ void sparse_ft_forward(
     }
 }
 
+// Index of the factorizer virtual weight folded into real FT element (feature, column), or
+// `~0ULL` when the feature has no virtual partner. Shared by the fold kernels and the fused FT
+// optimizer so both resolve the same virtual row.
+__device__ __forceinline__ unsigned long long ft_fold_partner_index(
+    unsigned long long feature,
+    unsigned int column,
+    const unsigned int* threat_pair_starts,
+    unsigned long long threat_pair_starts_len,
+    unsigned int base_ft_in,
+    unsigned int ft_in,
+    unsigned int ft_out,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize
+) {
+    const unsigned int nb = effect_bucket_factorize & 0xffffU;
+    const unsigned int mode = effect_bucket_factorize >> 16;
+    if (feature < base_ft_in) {
+        const unsigned long long piece = mode == 0
+            ? feature % piece_inputs
+            : (feature / nb) % piece_inputs;
+        const unsigned long long virtual_row = mode == 2
+            ? piece * nb + feature % nb
+            : piece;
+        return (static_cast<unsigned long long>(ft_in) + virtual_row) * ft_out + column;
+    }
+    if (threat_pair_starts_len >= 2) {
+        const unsigned long long relative = feature - base_ft_in;
+        unsigned long long low = 0;
+        unsigned long long high = threat_pair_starts_len - 1;
+        while (low + 1 < high) {
+            const unsigned long long middle = (low + high) / 2;
+            if (threat_pair_starts[middle] <= relative) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        const unsigned long long base_virtual_rows = mode == 2
+            ? static_cast<unsigned long long>(piece_inputs) * nb
+            : piece_inputs;
+        return (static_cast<unsigned long long>(ft_in) + base_virtual_rows + low) * ft_out + column;
+    }
+    return ~0ULL;
+}
+
 extern "C" __global__ void ft_fold_virtual(
     const float* weights,
     unsigned long long,
@@ -222,43 +666,20 @@ extern "C" __global__ void ft_fold_virtual(
         return;
     }
 
-    const unsigned int nb = effect_bucket_factorize & 0xffffU;
-    const unsigned int mode = effect_bucket_factorize >> 16;
     const unsigned long long feature = i / ft_out;
     const unsigned int column = static_cast<unsigned int>(i - feature * ft_out);
     float value = weights[i];
-    if (feature < base_ft_in) {
-        const unsigned long long piece = mode == 0
-            ? feature % piece_inputs
-            : (feature / nb) % piece_inputs;
-        const unsigned long long virtual_row = mode == 2
-            ? piece * nb + feature % nb
-            : piece;
-        const unsigned long long virtual_index =
-            (static_cast<unsigned long long>(ft_in) + virtual_row) * ft_out + column;
-        value += weights[virtual_index];
-    } else if (threat_pair_starts_len >= 2) {
-        const unsigned long long relative = feature - base_ft_in;
-        unsigned long long low = 0;
-        unsigned long long high = threat_pair_starts_len - 1;
-        while (low + 1 < high) {
-            const unsigned long long middle = (low + high) / 2;
-            if (threat_pair_starts[middle] <= relative) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        const unsigned long long base_virtual_rows = mode == 2
-            ? static_cast<unsigned long long>(piece_inputs) * nb
-            : piece_inputs;
-        const unsigned long long virtual_index =
-            (static_cast<unsigned long long>(ft_in) + base_virtual_rows + low) * ft_out + column;
-        value += weights[virtual_index];
+    const unsigned long long partner = ft_fold_partner_index(
+        feature, column, threat_pair_starts, threat_pair_starts_len, base_ft_in, ft_in, ft_out,
+        piece_inputs, effect_bucket_factorize
+    );
+    if (partner != ~0ULL) {
+        value += weights[partner];
     }
     combined[i] = value;
 }
 
+// Match export's FP32 scaling and clamp, then round ties away from zero.
 extern "C" __global__ void ft_fold_virtual_f16(
     const float* weights,
     unsigned long long,
@@ -280,46 +701,37 @@ extern "C" __global__ void ft_fold_virtual_f16(
         return;
     }
 
-    const unsigned int nb = effect_bucket_factorize & 0xffffU;
-    const unsigned int mode = effect_bucket_factorize >> 16;
     const unsigned long long feature = i / ft_out;
     const unsigned int column = static_cast<unsigned int>(i - feature * ft_out);
     float value = weights[i];
-    if (feature < base_ft_in) {
-        const unsigned long long piece = mode == 0
-            ? feature % piece_inputs
-            : (feature / nb) % piece_inputs;
-        const unsigned long long virtual_row = mode == 2
-            ? piece * nb + feature % nb
-            : piece;
-        const unsigned long long virtual_index =
-            (static_cast<unsigned long long>(ft_in) + virtual_row) * ft_out + column;
-        value += weights[virtual_index];
-    } else if (threat_pair_starts_len >= 2) {
-        const unsigned long long relative = feature - base_ft_in;
-        unsigned long long low = 0;
-        unsigned long long high = threat_pair_starts_len - 1;
-        while (low + 1 < high) {
-            const unsigned long long middle = (low + high) / 2;
-            if (threat_pair_starts[middle] <= relative) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        const unsigned long long base_virtual_rows = mode == 2
-            ? static_cast<unsigned long long>(piece_inputs) * nb
-            : piece_inputs;
-        const unsigned long long virtual_index =
-            (static_cast<unsigned long long>(ft_in) + base_virtual_rows + low) * ft_out + column;
-        value += weights[virtual_index];
+    const unsigned long long partner = ft_fold_partner_index(
+        feature, column, threat_pair_starts, threat_pair_starts_len, base_ft_in, ft_in, ft_out,
+        piece_inputs, effect_bucket_factorize
+    );
+    if (partner != ~0ULL) {
+        value += weights[partner];
     }
     combined[i] = __float2half_rn(value);
 }
 
-extern "C" __global__ void ft_reduce_virtual_grad(
+// Real-row FT gradient for the virtual-row reduction. Rows with `active_rows[row] == 0` were not
+// written by the masked backward gather and hold stale values, so they read as zero.
+__device__ __forceinline__ float ft_real_row_grad(
+    const float* gradient,
+    const unsigned int* active_rows,
+    unsigned long long row,
+    unsigned int ft_out,
+    unsigned int column
+) {
+    if (active_rows != nullptr && active_rows[row] == 0U) {
+        return 0.0F;
+    }
+    return gradient[row * ft_out + column];
+}
+
+__device__ __forceinline__ void ft_reduce_virtual_grad_impl(
     float* gradient,
-    unsigned long long,
+    const unsigned int* active_rows,
     const unsigned int* threat_pair_starts,
     unsigned long long threat_pair_starts_len,
     unsigned long long ft_bounds,
@@ -352,7 +764,7 @@ extern "C" __global__ void ft_reduce_virtual_grad(
         const unsigned long long end =
             static_cast<unsigned long long>(base_ft_in) + threat_pair_starts[pair + 1];
         for (unsigned long long feature = start; feature < end; ++feature) {
-            sum += gradient[feature * ft_out + column];
+            sum += ft_real_row_grad(gradient, active_rows, feature, ft_out, column);
         }
         gradient[(static_cast<unsigned long long>(ft_in) + virtual_row) * ft_out + column] = sum;
         return;
@@ -364,14 +776,15 @@ extern "C" __global__ void ft_reduce_virtual_grad(
         ? base_ft_in / piece_inputs
         : base_ft_in / (piece_inputs * nb);
     if (mode == 1) {
-        const unsigned long long king_stride =
-            static_cast<unsigned long long>(piece_inputs) * nb * ft_out;
+        const unsigned long long king_stride = static_cast<unsigned long long>(piece_inputs) * nb;
         for (unsigned int king_bucket = 0; king_bucket < king_buckets; ++king_bucket) {
             const unsigned long long base =
                 static_cast<unsigned long long>(king_bucket) * king_stride
-                + static_cast<unsigned long long>(piece) * nb * ft_out + column;
+                + static_cast<unsigned long long>(piece) * nb;
             for (unsigned int effect_bucket = 0; effect_bucket < nb; ++effect_bucket) {
-                sum += gradient[base + static_cast<unsigned long long>(effect_bucket) * ft_out];
+                sum += ft_real_row_grad(
+                    gradient, active_rows, base + effect_bucket, ft_out, column
+                );
             }
         }
         gradient[(static_cast<unsigned long long>(ft_in) + virtual_row) * ft_out + column] = sum;
@@ -379,11 +792,11 @@ extern "C" __global__ void ft_reduce_virtual_grad(
     }
 
     const unsigned long long row_stride = mode == 0
-        ? static_cast<unsigned long long>(piece_inputs) * ft_out
-        : static_cast<unsigned long long>(piece_inputs) * nb * ft_out;
+        ? static_cast<unsigned long long>(piece_inputs)
+        : static_cast<unsigned long long>(piece_inputs) * nb;
     const unsigned long long base = mode == 0
-        ? static_cast<unsigned long long>(piece) * ft_out + column
-        : (static_cast<unsigned long long>(piece) * nb + bucket) * ft_out + column;
+        ? static_cast<unsigned long long>(piece)
+        : static_cast<unsigned long long>(piece) * nb + bucket;
     float sum0 = 0.0F;
     float sum1 = 0.0F;
     float sum2 = 0.0F;
@@ -391,18 +804,56 @@ extern "C" __global__ void ft_reduce_virtual_grad(
     unsigned int king_bucket = 0;
     const unsigned int unroll_end = king_buckets > 3 ? king_buckets - 3 : 0;
     while (king_bucket < unroll_end) {
-        sum0 += gradient[base + static_cast<unsigned long long>(king_bucket) * row_stride];
-        sum1 += gradient[base + static_cast<unsigned long long>(king_bucket + 1) * row_stride];
-        sum2 += gradient[base + static_cast<unsigned long long>(king_bucket + 2) * row_stride];
-        sum3 += gradient[base + static_cast<unsigned long long>(king_bucket + 3) * row_stride];
+        const unsigned long long row = base + static_cast<unsigned long long>(king_bucket) * row_stride;
+        sum0 += ft_real_row_grad(gradient, active_rows, row, ft_out, column);
+        sum1 += ft_real_row_grad(gradient, active_rows, row + row_stride, ft_out, column);
+        sum2 += ft_real_row_grad(gradient, active_rows, row + 2 * row_stride, ft_out, column);
+        sum3 += ft_real_row_grad(gradient, active_rows, row + 3 * row_stride, ft_out, column);
         king_bucket += 4;
     }
     while (king_bucket < king_buckets) {
-        sum0 += gradient[base + static_cast<unsigned long long>(king_bucket) * row_stride];
+        sum0 += ft_real_row_grad(
+            gradient, active_rows, base + static_cast<unsigned long long>(king_bucket) * row_stride,
+            ft_out, column
+        );
         ++king_bucket;
     }
     sum = (sum0 + sum1) + (sum2 + sum3);
     gradient[(static_cast<unsigned long long>(ft_in) + virtual_row) * ft_out + column] = sum;
+}
+
+extern "C" __global__ void ft_reduce_virtual_grad(
+    float* gradient,
+    unsigned long long,
+    const unsigned int* threat_pair_starts,
+    unsigned long long threat_pair_starts_len,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize
+) {
+    ft_reduce_virtual_grad_impl(
+        gradient, nullptr, threat_pair_starts, threat_pair_starts_len, ft_bounds, ft_out,
+        piece_inputs, effect_bucket_factorize
+    );
+}
+
+extern "C" __global__ void ft_reduce_virtual_grad_active(
+    float* gradient,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long,
+    const unsigned int* threat_pair_starts,
+    unsigned long long threat_pair_starts_len,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize
+) {
+    ft_reduce_virtual_grad_impl(
+        gradient, active_rows, threat_pair_starts, threat_pair_starts_len, ft_bounds, ft_out,
+        piece_inputs, effect_bucket_factorize
+    );
 }
 
 extern "C" __global__ void loss_wrm(
@@ -417,7 +868,10 @@ extern "C" __global__ void loss_wrm(
     unsigned long long,
     double* loss_accumulator,
     unsigned long long,
-    float lambda,
+    double lambda,
+    float sample_std,
+    unsigned long long sample_key,
+    unsigned int clamp_lambda,
     float nnue2score,
     float input_scaling,
     float input_offset,
@@ -430,6 +884,7 @@ extern "C" __global__ void loss_wrm(
     const double* weight_sum_accumulator,
     unsigned long long,
     unsigned int extended,
+    unsigned int ignore_draws,
     unsigned int n
 ) {
     __shared__ double partial[256];
@@ -442,7 +897,8 @@ extern "C" __global__ void loss_wrm(
         const float target_positive = 1.0F / (1.0F + expf(-((s - target_offset) / target_scaling)));
         const float target_negative = 1.0F / (1.0F + expf(-((-s - target_offset) / target_scaling)));
         const float target_wrm = 0.5F * (1.0F + target_positive - target_negative);
-        const float target = lambda * wdl[i] + (1.0F - lambda) * target_wrm;
+        const float lam = wdl_row_lambda(lambda, sample_std, sample_key, clamp_lambda, wdl[i], ignore_draws, i);
+        const float target = lam * wdl[i] + (1.0F - lam) * target_wrm;
         const float score_net = output[i] * nnue2score;
         const float q = 1.0F / (1.0F + expf(-((score_net - input_offset) / input_scaling)));
         const float qm = 1.0F / (1.0F + expf(-((-score_net - input_offset) / input_scaling)));
@@ -500,8 +956,12 @@ extern "C" __global__ void loss_wdl(
     unsigned long long,
     double* loss_accumulator,
     unsigned long long,
-    float lambda,
+    double lambda,
+    float sample_std,
+    unsigned long long sample_key,
+    unsigned int clamp_lambda,
     float scale,
+    unsigned int ignore_draws,
     unsigned int n
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -510,7 +970,8 @@ extern "C" __global__ void loss_wdl(
     }
     const float prediction = 1.0F / (1.0F + expf(-(output[i] * scale)));
     const float score_target = 1.0F / (1.0F + expf(-(score[i] * scale)));
-    const float target = lambda * wdl[i] + (1.0F - lambda) * score_target;
+    const float lam = wdl_row_lambda(lambda, sample_std, sample_key, clamp_lambda, wdl[i], ignore_draws, i);
+    const float target = lam * wdl[i] + (1.0F - lam) * score_target;
     const float error = prediction - target;
     output_gradient[i] = 2.0F * error * prediction * (1.0F - prediction)
         * scale * per_pos_norm;
@@ -592,6 +1053,19 @@ extern "C" __global__ void norm_loss_finalize(
     const unsigned int group = blockIdx.x * blockDim.x + threadIdx.x;
     if (group < n_groups) {
         norms[group] = sqrtf(norms[group]);
+    }
+}
+
+extern "C" __global__ void norm_loss_finalize_f64(
+    const double* sum_squared,
+    unsigned long long,
+    float* norms,
+    unsigned long long,
+    unsigned int n_groups
+) {
+    const unsigned int group = blockIdx.x * blockDim.x + threadIdx.x;
+    if (group < n_groups) {
+        norms[group] = static_cast<float>(sqrt(sum_squared[group]));
     }
 }
 
@@ -778,6 +1252,248 @@ extern "C" __global__ void sparse_ft_forward_fp16_out(
     );
 }
 
+// Sort key that groups positions by king bucket for `sparse_ft_forward*_ordered`. Entry `i < batch`
+// is the stm key of position `i`, entry `batch + i` its nstm key offset by `king_buckets`, so one
+// counting sort over `2 * king_buckets` bins yields both orders back to back. Base features of one
+// king bucket occupy `king_stride` consecutive indices (`piece_inputs`, times the effect bucket
+// count when effect buckets expand the index), so the bucket is the smallest base feature divided
+// by `king_stride`; a position without one goes to the last bucket of its perspective.
+extern "C" __global__ void ft_king_group_keys(
+    const int* stm_indices,
+    unsigned long long,
+    const int* nstm_indices,
+    unsigned long long,
+    const int* nonzero_counts,
+    unsigned long long,
+    int* keys,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int max_active,
+    unsigned int king_stride,
+    unsigned int king_buckets
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2U * batch) {
+        return;
+    }
+    const unsigned int perspective = i >= batch ? 1U : 0U;
+    const unsigned int position = i - perspective * batch;
+    const int* indices = perspective == 0U ? stm_indices : nstm_indices;
+    const unsigned int base_columns = king_stride * king_buckets;
+    const unsigned int index_base = position * max_active;
+    const int count = nonzero_counts[position];
+    unsigned int smallest = base_columns;
+    for (int active = 0; active < count; ++active) {
+        const int column = indices[index_base + static_cast<unsigned int>(active)];
+        if (column >= 0 && static_cast<unsigned int>(column) < smallest) {
+            smallest = static_cast<unsigned int>(column);
+        }
+    }
+    const unsigned int group =
+        smallest < base_columns ? smallest / king_stride : king_buckets - 1U;
+    keys[i] = static_cast<int>(perspective * king_buckets + group);
+}
+
+// Loads 4 consecutive FT weights as one vector access. `source` must be aligned to 4 elements.
+__device__ __forceinline__ void ft_forward_load4(const float* source, float* values) {
+    const float4 packed = *reinterpret_cast<const float4*>(source);
+    values[0] = packed.x;
+    values[1] = packed.y;
+    values[2] = packed.z;
+    values[3] = packed.w;
+}
+
+// The four `__half` bit patterns arrive as one 8-byte integer load and are converted with
+// `__ushort_as_half`, so no integer object is read through a `__half2` pointer.
+__device__ __forceinline__ void ft_forward_load4(const __half* source, float* values) {
+    const uint2 packed = *reinterpret_cast<const uint2*>(source);
+    values[0] = __half2float(__ushort_as_half(static_cast<unsigned short>(packed.x & 0xffffU)));
+    values[1] = __half2float(__ushort_as_half(static_cast<unsigned short>(packed.x >> 16)));
+    values[2] = __half2float(__ushort_as_half(static_cast<unsigned short>(packed.y & 0xffffU)));
+    values[3] = __half2float(__ushort_as_half(static_cast<unsigned short>(packed.y >> 16)));
+}
+
+__device__ __forceinline__ void ft_forward_store(float* destination, float value) {
+    *destination = value;
+}
+
+__device__ __forceinline__ void ft_forward_store(__half* destination, float value) {
+    *destination = __float2half_rn(value);
+}
+
+// `sparse_ft_forward*` with positions visited in `order[order_base + j] - order_base` order
+// instead of `j`. Each position's sum and output row are the same as the unordered kernels; only
+// which positions run concurrently changes. The base features of one king bucket form a
+// contiguous block of weight rows, so positions running together under this order draw their rows
+// from a few such blocks rather than from the whole table, which gives L2 a chance to reuse them.
+template <typename Weight, typename Output>
+__device__ __forceinline__ void native_sparse_ft_forward_ordered(
+    const Weight* weight,
+    const int* indices,
+    const int* nonzero_counts,
+    const int* order,
+    unsigned int order_base,
+    Output* output,
+    unsigned int batch,
+    unsigned int rows,
+    unsigned int columns,
+    unsigned int max_active
+) {
+    const unsigned int rows_quarter = rows / 4;
+    const unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long count = static_cast<unsigned long long>(batch) * rows_quarter;
+    if (index >= count) {
+        return;
+    }
+    const unsigned int batch_index =
+        static_cast<unsigned int>(order[order_base + index / rows_quarter]) - order_base;
+    const unsigned int row = (index % rows_quarter) * 4;
+    float sums[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    const unsigned int index_base = batch_index * max_active;
+    const int row_nonzero_count = nonzero_counts[batch_index];
+    for (int active = 0; active < row_nonzero_count; ++active) {
+        const int column = indices[index_base + static_cast<unsigned int>(active)];
+        if (column >= 0 && static_cast<unsigned int>(column) < columns) {
+            // `rows` and `row` are multiples of 4, so `weight_base` keeps the vector load aligned.
+            const unsigned long long weight_base =
+                static_cast<unsigned long long>(column) * rows + row;
+            float values[4];
+            ft_forward_load4(weight + weight_base, values);
+#pragma unroll
+            for (unsigned int lane = 0; lane < 4; ++lane) {
+                sums[lane] += values[lane];
+            }
+        }
+    }
+    const unsigned long long output_base =
+        static_cast<unsigned long long>(batch_index) * rows + row;
+#pragma unroll
+    for (unsigned int lane = 0; lane < 4; ++lane) {
+        ft_forward_store(output + output_base + lane, sums[lane]);
+    }
+}
+
+extern "C" __global__ void sparse_ft_forward_ordered(
+    const float* weight,
+    unsigned long long,
+    const int* indices,
+    unsigned long long,
+    const int* nonzero_counts,
+    unsigned long long,
+    const int* order,
+    unsigned long long,
+    float* output,
+    unsigned long long,
+    unsigned int order_base,
+    unsigned int batch,
+    unsigned int rows,
+    unsigned int columns,
+    unsigned int max_active
+) {
+    native_sparse_ft_forward_ordered(
+        weight, indices, nonzero_counts, order, order_base, output, batch, rows, columns,
+        max_active
+    );
+}
+
+extern "C" __global__ void sparse_ft_forward_fp16_ordered(
+    const __half* weight,
+    unsigned long long,
+    const int* indices,
+    unsigned long long,
+    const int* nonzero_counts,
+    unsigned long long,
+    const int* order,
+    unsigned long long,
+    float* output,
+    unsigned long long,
+    unsigned int order_base,
+    unsigned int batch,
+    unsigned int rows,
+    unsigned int columns,
+    unsigned int max_active
+) {
+    native_sparse_ft_forward_ordered(
+        weight, indices, nonzero_counts, order, order_base, output, batch, rows, columns,
+        max_active
+    );
+}
+
+extern "C" __global__ void sparse_ft_forward_fp16_out_ordered(
+    const __half* weight,
+    unsigned long long,
+    const int* indices,
+    unsigned long long,
+    const int* nonzero_counts,
+    unsigned long long,
+    const int* order,
+    unsigned long long,
+    __half* output,
+    unsigned long long,
+    unsigned int order_base,
+    unsigned int batch,
+    unsigned int rows,
+    unsigned int columns,
+    unsigned int max_active
+) {
+    native_sparse_ft_forward_ordered(
+        weight, indices, nonzero_counts, order, order_base, output, batch, rows, columns,
+        max_active
+    );
+}
+
+extern "C" __global__ void sparse_ft_forward_fp16_out_ordered_wide(
+    const __half* weight,
+    unsigned long long,
+    const int* indices,
+    unsigned long long,
+    const int* nonzero_counts,
+    unsigned long long,
+    const int* order,
+    unsigned long long,
+    __half* output,
+    unsigned long long,
+    unsigned int order_base,
+    unsigned int batch,
+    unsigned int rows,
+    unsigned int columns,
+    unsigned int max_active
+) {
+    const unsigned int vectors = rows / 8U;
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= static_cast<unsigned long long>(batch) * vectors) {
+        return;
+    }
+    const unsigned int position = static_cast<unsigned int>(order[order_base + i / vectors]) - order_base;
+    const unsigned int row = (i % vectors) * 8U;
+    // Both rows and row are multiples of 8, keeping the uint4 loads and stores 16-byte aligned.
+    const int* indices_row = indices + static_cast<unsigned long long>(position) * max_active;
+    const int count = nonzero_counts[position];
+    float sums[8] = {};
+    for (int active = 0; active < count; ++active) {
+        const int feature = indices_row[active];
+        if (static_cast<unsigned int>(feature) < columns) {
+            const auto source = weight + static_cast<unsigned long long>(feature) * rows + row;
+            const uint4 packed = *reinterpret_cast<const uint4*>(source);
+            const unsigned int pairs[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+            for (unsigned int j = 0; j < 4; ++j) {
+                sums[2 * j] += __half2float(__ushort_as_half(static_cast<unsigned short>(pairs[j])));
+                sums[2 * j + 1] += __half2float(__ushort_as_half(static_cast<unsigned short>(pairs[j] >> 16)));
+            }
+        }
+    }
+    auto destination = output + static_cast<unsigned long long>(position) * rows + row;
+    unsigned int pairs[4];
+#pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) {
+        const unsigned int lo = __half_as_ushort(__float2half_rn(sums[2 * j]));
+        const unsigned int hi = __half_as_ushort(__float2half_rn(sums[2 * j + 1]));
+        pairs[j] = lo | (hi << 16);
+    }
+    *reinterpret_cast<uint4*>(destination) = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+}
+
 template <bool Squared>
 __device__ __forceinline__ void native_simple_bias_act_fwd_fp16(
     const __half* ft_output,
@@ -863,6 +1579,71 @@ extern "C" __global__ void ft_post_perspective_fwd_fp16(
         __half2float(source[base + half + pair]) + bias[half + pair]
     );
     combined[index] = first * second * scale;
+}
+
+template <bool Quantize>
+__device__ __forceinline__ void ft_post_perspective_fwd_fp16_sorted_impl(
+    const __half* stm_output,
+    const __half* nstm_output,
+    const float* bias,
+    const int* inverse_permutation,
+    float* combined,
+    unsigned int batch,
+    unsigned int ft_dimension,
+    float scale
+) {
+    const unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long count = static_cast<unsigned long long>(batch) * ft_dimension;
+    if (index >= count) {
+        return;
+    }
+    const unsigned int batch_index = index / ft_dimension;
+    const unsigned int row = index % ft_dimension;
+    const unsigned int half = ft_dimension / 2;
+    const __half* source = row < half ? stm_output : nstm_output;
+    const unsigned int pair = row < half ? row : row - half;
+    const unsigned long long base = static_cast<unsigned long long>(batch_index) * ft_dimension;
+    const float first = native_clamp_unit(__half2float(source[base + pair]) + bias[pair]);
+    const float second = native_clamp_unit(
+        __half2float(source[base + half + pair]) + bias[half + pair]
+    );
+    combined[static_cast<unsigned long long>(inverse_permutation[batch_index]) * ft_dimension + row] = Quantize ? quantize_activation(first * second * scale) : first * second * scale;
+}
+
+extern "C" __global__ void ft_post_perspective_fwd_fp16_sorted(
+    const __half* stm_output,
+    unsigned long long,
+    const __half* nstm_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    const int* inverse_permutation,
+    unsigned long long,
+    float* combined,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int ft_dimension,
+    float scale
+) {
+    ft_post_perspective_fwd_fp16_sorted_impl<false>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale);
+}
+
+extern "C" __global__ void ft_post_perspective_fwd_fp16_qat_sorted(
+    const __half* stm_output,
+    unsigned long long,
+    const __half* nstm_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    const int* inverse_permutation,
+    unsigned long long,
+    float* combined,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int ft_dimension,
+    float scale
+) {
+    ft_post_perspective_fwd_fp16_sorted_impl<true>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale);
 }
 
 template <bool Squared>
@@ -1021,60 +1802,113 @@ extern "C" __global__ void simple_bias_grad_dual_fp16(
     atomicAdd(bias_gradient + output, sum);
 }
 
+template <unsigned Count, typename Load, typename Accumulate>
+__device__ __forceinline__ void gather_fp16_group(
+    const unsigned* positions, unsigned begin, Load load, Accumulate accumulate
+) {
+    unsigned indices[Count];
+    decltype(load(0U)) values[Count];
+    // Issue independent loads before consuming them so memory latency can overlap.
+#pragma unroll
+    for (unsigned i = 0; i < Count; ++i) indices[i] = positions[begin + i];
+#pragma unroll
+    for (unsigned i = 0; i < Count; ++i) values[i] = load(indices[i]);
+#pragma unroll
+    for (unsigned i = 0; i < Count; ++i) accumulate(i, values[i]);
+}
+
+// Sums the f16 gradients of `Columns` adjacent columns `row .. row + Columns` of one feature.
+// Each column keeps its own four interleaved partial sums, so the result per cell does not depend
+// on `Columns`; `Columns == 2` reads both halves with one 4-byte load.
+template <bool Add, unsigned int Columns>
+__device__ __forceinline__ void gather_feature_gradient_fp16_columns(
+    const __half* output_gradient,
+    const unsigned int* positions,
+    unsigned int start,
+    unsigned int end,
+    float* weight_gradient,
+    unsigned int feature,
+    unsigned int row,
+    unsigned int ft_output,
+    float inverse_gradient_scale
+) {
+    float sums[4][Columns] = {};
+    const __half* column = output_gradient + row;
+    auto load = [&](unsigned int position) {
+        const __half* source = column + static_cast<unsigned long long>(position) * ft_output;
+        if constexpr (Columns == 2) {
+            return *reinterpret_cast<const unsigned int*>(source);
+        } else {
+            return *source;
+        }
+    };
+    auto accumulate = [&](unsigned int i, auto value) {
+        const unsigned int slot = i % 4;
+        if constexpr (Columns == 2) {
+            sums[slot][0] += __half2float(__ushort_as_half(static_cast<unsigned short>(value)));
+            sums[slot][1] += __half2float(__ushort_as_half(static_cast<unsigned short>(value >> 16)));
+        } else {
+            sums[slot][0] += __half2float(value);
+        }
+    };
+    unsigned int i = start;
+    // Both group sizes preserve the four interleaved sums. The final 0–3 entries go to slot zero.
+#pragma unroll 1
+    for (; end - i >= 12; i += 12) gather_fp16_group<12>(positions, i, load, accumulate);
+#pragma unroll 1
+    for (; end - i >= 4; i += 4) gather_fp16_group<4>(positions, i, load, accumulate);
+    for (; i < end; ++i) accumulate(0, load(positions[i]));
+#pragma unroll
+    for (unsigned int column = 0; column < Columns; ++column) {
+        const float sum = (sums[0][column] + sums[1][column]) + (sums[2][column] + sums[3][column]);
+        const unsigned long long output_index =
+            static_cast<unsigned long long>(feature) * ft_output + row + column;
+        const float scaled = sum * inverse_gradient_scale;
+        if (Add) {
+            if (sum != 0.0F) {
+                atomicAdd(weight_gradient + output_index, scaled);
+            }
+        } else {
+            weight_gradient[output_index] = scaled;
+        }
+    }
+}
+
+// Each thread covers `ft_output / (gridDim.y * blockDim.x)` adjacent columns: 2 when the grid
+// spans the columns with half as many threads (the native launch, 64 x 2 blocks over
+// `ft_output / 128` slices), otherwise 1. Narrow slices keep the in-flight gradient rows in L2.
 template <bool Add>
 __device__ __forceinline__ void native_gather_and_sum_per_feature_fp16(
     const __half* output_gradient,
     const unsigned int* positions,
     const unsigned int* offsets,
     float* weight_gradient,
+    const unsigned int* active_rows,
     unsigned int n_features,
     unsigned int ft_output,
     float inverse_gradient_scale
 ) {
-    const unsigned int feature = blockIdx.x;
-    const unsigned int row = blockIdx.y * blockDim.x + threadIdx.x;
+    const bool pairs = ft_output / (gridDim.y * blockDim.x) == 2U;
+    const unsigned int feature = blockIdx.x * blockDim.y + threadIdx.y;
+    const unsigned int row = (blockIdx.y * blockDim.x + threadIdx.x) * (pairs ? 2U : 1U);
     if (feature >= n_features || row >= ft_output) {
+        return;
+    }
+    if (active_rows != nullptr && active_rows[feature] == 0U) {
         return;
     }
     const unsigned int start = offsets[feature];
     const unsigned int end = offsets[feature + 1];
-    float sum0 = 0.0F;
-    float sum1 = 0.0F;
-    float sum2 = 0.0F;
-    float sum3 = 0.0F;
-    unsigned int i = start;
-    const unsigned int unroll_end = end >= start + 3 ? end - 3 : start;
-    while (i < unroll_end) {
-        sum0 += __half2float(output_gradient[
-            static_cast<unsigned long long>(positions[i]) * ft_output + row
-        ]);
-        sum1 += __half2float(output_gradient[
-            static_cast<unsigned long long>(positions[i + 1]) * ft_output + row
-        ]);
-        sum2 += __half2float(output_gradient[
-            static_cast<unsigned long long>(positions[i + 2]) * ft_output + row
-        ]);
-        sum3 += __half2float(output_gradient[
-            static_cast<unsigned long long>(positions[i + 3]) * ft_output + row
-        ]);
-        i += 4;
-    }
-    while (i < end) {
-        sum0 += __half2float(output_gradient[
-            static_cast<unsigned long long>(positions[i]) * ft_output + row
-        ]);
-        ++i;
-    }
-    const float sum = (sum0 + sum1) + (sum2 + sum3);
-    const unsigned long long output_index =
-        static_cast<unsigned long long>(feature) * ft_output + row;
-    const float scaled = sum * inverse_gradient_scale;
-    if (Add) {
-        if (sum != 0.0F) {
-            atomicAdd(weight_gradient + output_index, scaled);
-        }
+    if (pairs) {
+        gather_feature_gradient_fp16_columns<Add, 2>(
+            output_gradient, positions, start, end, weight_gradient, feature, row, ft_output,
+            inverse_gradient_scale
+        );
     } else {
-        weight_gradient[output_index] = scaled;
+        gather_feature_gradient_fp16_columns<Add, 1>(
+            output_gradient, positions, start, end, weight_gradient, feature, row, ft_output,
+            inverse_gradient_scale
+        );
     }
 }
 
@@ -1092,7 +1926,28 @@ extern "C" __global__ void gather_and_sum_per_feature_overwrite_fp16(
     float inverse_gradient_scale
 ) {
     native_gather_and_sum_per_feature_fp16<false>(
-        output_gradient, positions, offsets, weight_gradient, n_features, ft_output,
+        output_gradient, positions, offsets, weight_gradient, nullptr, n_features, ft_output,
+        inverse_gradient_scale
+    );
+}
+
+extern "C" __global__ void gather_and_sum_per_feature_overwrite_fp16_active(
+    const __half* output_gradient,
+    unsigned long long,
+    const unsigned int* positions,
+    unsigned long long,
+    const unsigned int* offsets,
+    unsigned long long,
+    float* weight_gradient,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long,
+    unsigned int n_features,
+    unsigned int ft_output,
+    float inverse_gradient_scale
+) {
+    native_gather_and_sum_per_feature_fp16<false>(
+        output_gradient, positions, offsets, weight_gradient, active_rows, n_features, ft_output,
         inverse_gradient_scale
     );
 }
@@ -1111,12 +1966,12 @@ extern "C" __global__ void gather_and_sum_per_feature_add_fp16(
     float inverse_gradient_scale
 ) {
     native_gather_and_sum_per_feature_fp16<true>(
-        output_gradient, positions, offsets, weight_gradient, n_features, ft_output,
+        output_gradient, positions, offsets, weight_gradient, nullptr, n_features, ft_output,
         inverse_gradient_scale
     );
 }
 
-template <bool HalfState, bool Mirror>
+template <bool HalfState, bool Mirror, bool Observe = false>
 __device__ __forceinline__ void native_radam_step_fp16(
     float* weights,
     void* momentum_storage,
@@ -1134,11 +1989,32 @@ __device__ __forceinline__ void native_radam_step_fp16(
     float max_weight,
     float momentum_scale,
     float velocity_scale,
-    unsigned int n
+    unsigned int n,
+    const unsigned int* sample_indices = nullptr,
+    unsigned int sample_count = 0,
+    float* observations = nullptr
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
+    }
+    float* record = nullptr;
+    if (Observe) {
+        unsigned int lo = 0, hi = sample_count;
+        while (lo < hi) {
+            const unsigned int mid = lo + (hi - lo) / 2;
+            if (sample_indices[mid] < i) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < sample_count && sample_indices[lo] == i) {
+            record = observations + lo * 13;
+            record[0] = HalfState ? __half2float(static_cast<__half*>(momentum_storage)[i])
+                                 : static_cast<float*>(momentum_storage)[i];
+            record[3] = HalfState ? __half2float(static_cast<__half*>(velocity_storage)[i])
+                                 : static_cast<float*>(velocity_storage)[i];
+            record[6] = weights[i];
+            record[8] = gradient[i];
+        }
     }
     const float g = gradient[i];
     const float rate = learning_rate * step_size;
@@ -1175,8 +2051,69 @@ __device__ __forceinline__ void native_radam_step_fp16(
     p -= rate * value;
     p = p < min_weight ? min_weight : (p > max_weight ? max_weight : p);
     weights[i] = p;
+    if (Observe && record != nullptr) {
+        record[1] = momentum * momentum_scale;
+        record[2] = HalfState ? __half2float(static_cast<__half*>(momentum_storage)[i]) : momentum;
+        record[4] = velocity * velocity_scale;
+        record[5] = HalfState ? __half2float(static_cast<__half*>(velocity_storage)[i]) : velocity;
+        record[7] = p;
+    }
     if (Mirror) {
         mirror[i] = __float2half_rn(p);
+    }
+}
+
+extern "C" __global__ void precision_radam_step(
+    float* weights, unsigned long long,
+    void* momentum, unsigned long long,
+    void* velocity, unsigned long long,
+    float* gradient, unsigned long long,
+    __half* mirror, unsigned long long,
+    const unsigned int* indices, unsigned long long,
+    float* observations, unsigned long long,
+    float learning_rate, float step_size, int denom, float decay, float beta1, float beta2,
+    float epsilon, float min_weight, float max_weight, float m_scale, float v_scale,
+    unsigned int n, unsigned int samples, int half_state, int write_mirror
+) {
+    if (half_state) {
+        if (write_mirror) {
+            native_radam_step_fp16<true, true, true>(weights, momentum, velocity, gradient, mirror,
+                learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
+                m_scale, v_scale, n, indices, samples, observations);
+        } else {
+            native_radam_step_fp16<true, false, true>(weights, momentum, velocity, gradient, mirror,
+                learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
+                m_scale, v_scale, n, indices, samples, observations);
+        }
+    } else {
+        if (write_mirror) {
+            native_radam_step_fp16<false, true, true>(weights, momentum, velocity, gradient, mirror,
+                learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
+                1.0F, 1.0F, n, indices, samples, observations);
+        } else {
+            native_radam_step_fp16<false, false, true>(weights, momentum, velocity, gradient, mirror,
+                learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
+                1.0F, 1.0F, n, indices, samples, observations);
+            const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+            // Match the FP32 non-mirror entry point's gradient-clear contract.
+            if (i < n) gradient[i] = 0.0F;
+        }
+    }
+}
+
+extern "C" __global__ void precision_snapshot(
+    const float* weights, unsigned long long,
+    const __half* mirror, unsigned long long,
+    const unsigned int* indices, unsigned long long,
+    float* observations, unsigned long long,
+    unsigned int samples, unsigned int base_elements, int has_mirror, int after
+) {
+    const unsigned int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= samples) return;
+    const unsigned int i = indices[k];
+    observations[k * 13 + (after ? 9 : 12)] = weights[i];
+    if (has_mirror && i < base_elements) {
+        observations[k * 13 + (after ? 11 : 10)] = __half2float(mirror[i]);
     }
 }
 
@@ -1285,6 +2222,218 @@ extern "C" __global__ void ranger_lookahead_lerp_fp16_mirror(
         weights[i] = value;
         slow_weights[i] = value;
         mirror[i] = __float2half_rn(value);
+    }
+}
+
+__device__ __forceinline__ void ft_optimizer_store4(float* destination, const float* values) {
+    *reinterpret_cast<float4*>(destination) = make_float4(values[0], values[1], values[2], values[3]);
+}
+
+__device__ __forceinline__ void ft_optimizer_store4(__half* destination, const float* values) {
+    const unsigned int h0 = __half_as_ushort(__float2half_rn(values[0]));
+    const unsigned int h1 = __half_as_ushort(__float2half_rn(values[1]));
+    const unsigned int h2 = __half_as_ushort(__float2half_rn(values[2]));
+    const unsigned int h3 = __half_as_ushort(__float2half_rn(values[3]));
+    *reinterpret_cast<uint2*>(destination) = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+}
+
+// Must match the host FT_FUSED_BLOCK_THREADS so the launch respects this register bound.
+#define FT_FUSED_BLOCK_THREADS 64
+
+// One pass over FT master weights in `[element_begin, element_end)`: optional norm-loss
+// scaling, the RAdam step, optional Ranger lookahead and an optional forward copy. Each element
+// repeats the arithmetic of `norm_loss_apply`, `radam_step` / `native_radam_step_fp16`,
+// `ranger_lookahead_lerp` and `ft_fold_virtual*` in that order, so the result matches running
+// those kernels back to back. `norms` holds the per-column L2 norms of the weights before this
+// step. A factorizer comb reads virtual rows from `weights`, so the caller must finish the
+// virtual-row range before launching the real-row range with a comb output.
+//
+// Each thread updates four adjacent columns of a row with vector accesses. The grid stride
+// in elements is gridDim.x * blockDim.x * 4, a multiple of `ft_out`, so lane l stays on
+// column `column + l`. Each lane keeps its own float partial sum and issues one double atomic
+// to `column_sum_squared[column + l]` (zeroed by the caller) when the sum is nonzero, so the
+// next step's norms need no separate pass over the weights. The accumulator is `double` because
+// each column receives one atomic per contributing lane; `float` atomics in that order lose
+// about an order of magnitude more precision than `norm_loss_reduce`.
+//
+// With the active-row mask, rows below `active_row_count` whose `active_rows` entry is zero take
+// a zero gradient without reading `gradient`, and their gradient storage is left untouched: the
+// masked backward gather skips them, so they hold stale values. Rows at or above
+// `active_row_count` (factorizer virtual rows) always read the gradient.
+//
+// flags: bit 0 = FP16 moment storage, bit 1 = norm-loss, bit 2 = lookahead,
+// bit 3 = active-row mask, bits 4..5 = forward output (0 none, 1 FP16 mirror, 2 FP16 comb,
+// 3 FP32 comb), bit 6 = norm accumulation, bit 7 = packed fold.
+// A 16-block residency target caps register pressure to avoid local-memory spills.
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
+    float* weights,
+    unsigned long long,
+    void* momentum_storage,
+    unsigned long long,
+    void* velocity_storage,
+    unsigned long long,
+    float* gradient,
+    unsigned long long,
+    float* slow_weights,
+    unsigned long long,
+    const float* norms,
+    unsigned long long,
+    double* column_sum_squared,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long active_row_count,
+    unsigned int active_row_base,
+    void* forward_output,
+    unsigned long long,
+    const unsigned int* fold_rows,
+    unsigned long long fold_rows_len,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int norm_width,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize,
+    unsigned long long element_begin,
+    unsigned long long element_end,
+    float norm_learning_rate,
+    float norm_factor,
+    float norm_epsilon,
+    float learning_rate,
+    float step_size,
+    int use_variance_denom,
+    float decay,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float min_weight,
+    float max_weight,
+    float momentum_scale,
+    float velocity_scale,
+    float lookahead_alpha,
+    unsigned int flags
+) {
+    const bool half_state = (flags & 1U) != 0;
+    const unsigned int output_mode = (flags >> 4) & 3U;
+    const bool accumulate_norms = (flags & 64U) != 0;
+    const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x * 4U;
+    const unsigned long long first = element_begin
+        + (static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x) * 4U;
+    const unsigned int column = static_cast<unsigned int>((first - element_begin) % ft_out);
+    const unsigned int norm_column = column < ft_out / 2U
+        ? column : norm_width / 2U + column - ft_out / 2U;
+    // The row base maps each launch's local rows to the active mask and fold partners.
+    unsigned long long row = (first - element_begin) / ft_out + active_row_base;
+    const unsigned long long row_stride = stride / ft_out;
+    float thread_sum_squared[4] = {};
+    for (unsigned long long i = first; i < element_end; i += stride, row += row_stride) {
+        const bool gradient_live = (flags & 8U) == 0 || row >= active_row_count
+            || active_rows[row] != 0U;
+        float w4[4], g4[4] = {}, m4[4], v4[4], slow4[4];
+        ft_forward_load4(weights + i, w4);
+        if (gradient_live) {
+            ft_forward_load4(gradient + i, g4);
+        }
+        if (half_state) {
+            ft_forward_load4(static_cast<const __half*>(momentum_storage) + i, m4);
+            ft_forward_load4(static_cast<const __half*>(velocity_storage) + i, v4);
+        } else {
+            ft_forward_load4(static_cast<const float*>(momentum_storage) + i, m4);
+            ft_forward_load4(static_cast<const float*>(velocity_storage) + i, v4);
+        }
+        if ((flags & 4U) != 0) {
+            ft_forward_load4(slow_weights + i, slow4);
+        }
+        #pragma unroll
+        for (unsigned int lane = 0; lane < 4; ++lane) {
+            float w = w4[lane];
+            if ((flags & 2U) != 0) {
+                const float correction = 2.0F * norm_factor * (1.0F - 1.0F / (norms[norm_column + lane] + norm_epsilon));
+                w *= 1.0F - norm_learning_rate * correction;
+            }
+
+            const float g = g4[lane];
+            const float rate = learning_rate * step_size;
+            float p = w * (1.0F - decay * rate);
+            float momentum;
+            float velocity;
+            if (half_state) {
+                const float previous_momentum = m4[lane] / momentum_scale;
+                const float previous_velocity = v4[lane] / velocity_scale;
+                momentum = beta1 * previous_momentum + (1.0F - beta1) * g;
+                velocity = beta2 * previous_velocity + (1.0F - beta2) * g * g;
+                float stored_momentum = momentum * momentum_scale;
+                stored_momentum = stored_momentum > 65504.0F
+                    ? 65504.0F : (stored_momentum < -65504.0F ? -65504.0F : stored_momentum);
+                float stored_velocity = velocity * velocity_scale;
+                stored_velocity = stored_velocity > 65504.0F ? 65504.0F : stored_velocity;
+                m4[lane] = stored_momentum;
+                v4[lane] = stored_velocity;
+            } else {
+                momentum = beta1 * m4[lane] + (1.0F - beta1) * g;
+                velocity = beta2 * v4[lane] + (1.0F - beta2) * g * g;
+                m4[lane] = momentum;
+                v4[lane] = velocity;
+            }
+            float value = momentum;
+            if (use_variance_denom != 0) {
+                value /= sqrtf(velocity) + epsilon;
+            }
+            p -= rate * value;
+            p = p < min_weight ? min_weight : (p > max_weight ? max_weight : p);
+
+            if ((flags & 4U) != 0) {
+                p = lookahead_alpha * p + (1.0F - lookahead_alpha) * slow4[lane];
+                slow4[lane] = p;
+            }
+            w4[lane] = p;
+            thread_sum_squared[lane] += p * p;
+        }
+        ft_optimizer_store4(weights + i, w4);
+        if (half_state) {
+            ft_optimizer_store4(static_cast<__half*>(momentum_storage) + i, m4);
+            ft_optimizer_store4(static_cast<__half*>(velocity_storage) + i, v4);
+        } else {
+            ft_optimizer_store4(static_cast<float*>(momentum_storage) + i, m4);
+            ft_optimizer_store4(static_cast<float*>(velocity_storage) + i, v4);
+            // The separate FP32 mirror update retains gradients; other FP32 updates clear them.
+            if (output_mode != 1U && gradient_live) {
+                const float zero[4] = {};
+                ft_optimizer_store4(gradient + i, zero);
+            }
+        }
+        if ((flags & 4U) != 0) {
+            ft_optimizer_store4(slow_weights + i, slow4);
+        }
+        // Packed launches pass a row-to-partner map and a virtual block offset.
+        const unsigned long long partner = output_mode >= 2U
+            ? ((flags & 128U) != 0
+                ? (piece_inputs == 0 ? ~0ULL
+                    : ft_bounds + static_cast<unsigned long long>(fold_rows[row]) * ft_out + column)
+                : ft_fold_partner_index(row, column, fold_rows, fold_rows_len,
+                    static_cast<unsigned int>(ft_bounds), static_cast<unsigned int>(ft_bounds >> 32),
+                    ft_out, piece_inputs, effect_bucket_factorize))
+            : ~0ULL;
+        float partner4[4] = {};
+        if (partner != ~0ULL) {
+            ft_forward_load4(weights + partner, partner4);
+        }
+        #pragma unroll
+        for (unsigned int lane = 0; lane < 4; ++lane) {
+            if (partner != ~0ULL) {
+                w4[lane] = __fadd_rn(w4[lane], partner4[lane]);
+            }
+        }
+        if (output_mode == 1U || output_mode == 2U) {
+            ft_optimizer_store4(static_cast<__half*>(forward_output) + i, w4);
+        } else if (output_mode == 3U) {
+            ft_optimizer_store4(static_cast<float*>(forward_output) + i, w4);
+        }
+    }
+    #pragma unroll
+    for (unsigned int lane = 0; lane < 4; ++lane) {
+        if (accumulate_norms && thread_sum_squared[lane] != 0.0F) {
+            atomicAdd(column_sum_squared + norm_column + lane,
+                static_cast<double>(thread_sum_squared[lane]));
+        }
     }
 }
 
@@ -1526,6 +2675,70 @@ extern "C" __global__ void ft_post_perspective_fwd(
     combined[i] = ya * yb * scale;
 }
 
+template <bool Quantize>
+__device__ __forceinline__ void ft_post_perspective_fwd_sorted_impl(
+    const float* stm_ft_output,
+    const float* nstm_ft_output,
+    const float* bias,
+    const int* inverse_permutation,
+    float* combined,
+    unsigned int batch,
+    unsigned int ft_columns,
+    float scale
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch * ft_columns) {
+        return;
+    }
+    const unsigned int row = i / ft_columns;
+    const unsigned int column = i % ft_columns;
+    const unsigned int half = ft_columns / 2;
+    const unsigned int pair = column < half ? column : column - half;
+    const float* ft_output = column < half ? stm_ft_output : nstm_ft_output;
+    const unsigned int base = row * ft_columns;
+    const float xa = ft_output[base + pair] + bias[pair];
+    const float xb = ft_output[base + half + pair] + bias[half + pair];
+    const float ya = xa < 0.0F ? 0.0F : (xa > 1.0F ? 1.0F : xa);
+    const float yb = xb < 0.0F ? 0.0F : (xb > 1.0F ? 1.0F : xb);
+    combined[static_cast<unsigned long long>(inverse_permutation[row]) * ft_columns + column] = Quantize ? quantize_activation(ya * yb * scale) : ya * yb * scale;
+}
+
+extern "C" __global__ void ft_post_perspective_fwd_sorted(
+    const float* stm_ft_output,
+    unsigned long long,
+    const float* nstm_ft_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    const int* inverse_permutation,
+    unsigned long long,
+    float* combined,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int ft_columns,
+    float scale
+) {
+    ft_post_perspective_fwd_sorted_impl<false>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale);
+}
+
+extern "C" __global__ void ft_post_perspective_fwd_qat_sorted(
+    const float* stm_ft_output,
+    unsigned long long,
+    const float* nstm_ft_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    const int* inverse_permutation,
+    unsigned long long,
+    float* combined,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int ft_columns,
+    float scale
+) {
+    ft_post_perspective_fwd_sorted_impl<true>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale);
+}
+
 extern "C" __global__ void ft_post_perspective_grad(
     const float* combined_gradient,
     unsigned long long,
@@ -1653,6 +2866,38 @@ extern "C" __global__ void build_feature_counts(
     }
 }
 
+// Sets `active_rows[feature] = 1` for every feature either perspective uses in the batch. The
+// caller zeroes `active_rows` first.
+extern "C" __global__ void mark_active_feature_rows(
+    const int* stm_indices,
+    unsigned long long,
+    const int* nstm_indices,
+    unsigned long long,
+    const int* nonzero_counts,
+    unsigned long long,
+    unsigned int* active_rows,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int max_active,
+    unsigned int columns
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch * max_active) {
+        return;
+    }
+    if (static_cast<int>(i % max_active) >= nonzero_counts[i / max_active]) {
+        return;
+    }
+    const int stm_feature = stm_indices[i];
+    if (stm_feature >= 0 && static_cast<unsigned int>(stm_feature) < columns) {
+        atomicOr(active_rows + stm_feature, 1U);
+    }
+    const int nstm_feature = nstm_indices[i];
+    if (nstm_feature >= 0 && static_cast<unsigned int>(nstm_feature) < columns) {
+        atomicOr(active_rows + nstm_feature, 1U);
+    }
+}
+
 extern "C" __global__ void prefix_sum_block_local(
     const unsigned int* counts,
     unsigned long long,
@@ -1769,13 +3014,17 @@ __device__ void gather_feature_gradient(
     const unsigned int* positions,
     const unsigned int* offsets,
     float* weight_gradient,
+    const unsigned int* active_rows,
     unsigned int feature_count,
     unsigned int ft_columns,
     bool add
 ) {
-    const unsigned int feature = blockIdx.x;
+    const unsigned int feature = blockIdx.x * blockDim.y + threadIdx.y;
     const unsigned int output = blockIdx.y * blockDim.x + threadIdx.x;
     if (feature >= feature_count || output >= ft_columns) {
+        return;
+    }
+    if (active_rows != nullptr && active_rows[feature] == 0U) {
         return;
     }
     const unsigned int start = offsets[feature];
@@ -1818,7 +3067,30 @@ extern "C" __global__ void gather_and_sum_per_feature_overwrite(
     unsigned int ft_columns
 ) {
     gather_feature_gradient(
-        output_gradient, positions, offsets, weight_gradient, feature_count, ft_columns, false
+        output_gradient, positions, offsets, weight_gradient, nullptr, feature_count, ft_columns,
+        false
+    );
+}
+
+// Overwrite gather that leaves rows with `active_rows[feature] == 0` untouched. Only valid when
+// every later reader of those rows treats them as zero (see `ft_fused_optimizer_step`).
+extern "C" __global__ void gather_and_sum_per_feature_overwrite_active(
+    const float* output_gradient,
+    unsigned long long,
+    const unsigned int* positions,
+    unsigned long long,
+    const unsigned int* offsets,
+    unsigned long long,
+    float* weight_gradient,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long,
+    unsigned int feature_count,
+    unsigned int ft_columns
+) {
+    gather_feature_gradient(
+        output_gradient, positions, offsets, weight_gradient, active_rows, feature_count,
+        ft_columns, false
     );
 }
 
@@ -1835,7 +3107,8 @@ extern "C" __global__ void gather_and_sum_per_feature_add(
     unsigned int ft_columns
 ) {
     gather_feature_gradient(
-        output_gradient, positions, offsets, weight_gradient, feature_count, ft_columns, true
+        output_gradient, positions, offsets, weight_gradient, nullptr, feature_count, ft_columns,
+        true
     );
 }
 
@@ -1922,6 +3195,37 @@ extern "C" __global__ void scatter_bucket_perm(
     const unsigned int destination = offsets[bin] + rank;
     permutation[destination] = static_cast<int>(i);
     sorted_bucket[destination] = bucket;
+}
+
+extern "C" __global__ void scatter_bucket_perm_inverse(
+    const int* bucket_idx,
+    unsigned long long,
+    const unsigned int* offsets,
+    unsigned long long offsets_len,
+    unsigned int* write_counters,
+    unsigned long long,
+    int* permutation,
+    unsigned long long,
+    int* sorted_bucket,
+    unsigned long long,
+    int* inverse_permutation,
+    unsigned long long,
+    unsigned int batch
+) {
+    const unsigned int num_buckets = static_cast<unsigned int>(offsets_len) - 1;
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) {
+        return;
+    }
+    const int bucket = bucket_idx[i];
+    const unsigned int bin = bucket >= 0 && static_cast<unsigned int>(bucket) < num_buckets
+        ? static_cast<unsigned int>(bucket)
+        : num_buckets;
+    const unsigned int rank = atomicAdd(write_counters + bin, 1U);
+    const unsigned int destination = offsets[bin] + rank;
+    permutation[destination] = static_cast<int>(i);
+    sorted_bucket[destination] = bucket;
+    inverse_permutation[i] = static_cast<int>(destination);
 }
 
 extern "C" __global__ void permute_rows_f32(
@@ -2257,6 +3561,63 @@ extern "C" __global__ void psqt_diff_sparse_bwd(
     }
 }
 
+template <typename Activation>
+__device__ __forceinline__ void native_ft_post_perspective_grad_fused(
+    const float* combined_gradient_a,
+    const float* combined_gradient_b,
+    const Activation* ft_output,
+    const float* bias,
+    Activation* ft_gradient,
+    float* bias_gradient,
+    unsigned long long* clamp_counter,
+    unsigned int batch,
+    unsigned int ft_dimension,
+    unsigned int combined_offset,
+    unsigned int combined_stride,
+    float scale,
+    float gradient_scale
+) {
+    const unsigned long long pair =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned int half = ft_dimension / 2;
+    const unsigned long long total = static_cast<unsigned long long>(batch) * half;
+    if (pair >= total) {
+        return;
+    }
+    const unsigned int row = static_cast<unsigned int>(pair / half);
+    const unsigned int column = static_cast<unsigned int>(pair % half);
+    const unsigned long long combined_index =
+        static_cast<unsigned long long>(row) * combined_stride + combined_offset + column;
+    const float dy = combined_gradient_a[combined_index] + combined_gradient_b[combined_index];
+    const unsigned long long base = static_cast<unsigned long long>(row) * ft_dimension;
+    float xa;
+    float xb;
+    if constexpr (sizeof(Activation) == sizeof(float)) {
+        xa = ft_output[base + column] + bias[column];
+        xb = ft_output[base + half + column] + bias[half + column];
+    } else {
+        xa = __half2float(ft_output[base + column]) + bias[column];
+        xb = __half2float(ft_output[base + half + column]) + bias[half + column];
+    }
+    const float ya = native_clamp_unit(xa);
+    const float yb = native_clamp_unit(xb);
+    const float grad_a = xa > 0.0F && xa < 1.0F ? dy * yb * scale : 0.0F;
+    const float grad_b = xb > 0.0F && xb < 1.0F ? dy * ya * scale : 0.0F;
+    if constexpr (sizeof(Activation) == sizeof(float)) {
+        ft_gradient[base + column] = grad_a;
+        ft_gradient[base + half + column] = grad_b;
+    } else {
+        const float scaled_a = grad_a * gradient_scale;
+        const float scaled_b = grad_b * gradient_scale;
+        const float clamped_a = native_clamp_half(scaled_a, clamp_counter);
+        const float clamped_b = native_clamp_half(scaled_b, clamp_counter);
+        ft_gradient[base + column] = __float2half_rn(clamped_a);
+        ft_gradient[base + half + column] = __float2half_rn(clamped_b);
+    }
+    atomicAdd(bias_gradient + column, grad_a);
+    atomicAdd(bias_gradient + half + column, grad_b);
+}
+
 extern "C" __global__ void ft_post_perspective_grad_fused(
     const float* combined_gradient_a,
     unsigned long long,
@@ -2276,29 +3637,10 @@ extern "C" __global__ void ft_post_perspective_grad_fused(
     unsigned int combined_stride,
     float scale
 ) {
-    const unsigned long long pair =
-        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const unsigned int half = ft_dimension / 2;
-    const unsigned long long total = static_cast<unsigned long long>(batch) * half;
-    if (pair >= total) {
-        return;
-    }
-    const unsigned int row = static_cast<unsigned int>(pair / half);
-    const unsigned int column = static_cast<unsigned int>(pair % half);
-    const unsigned long long combined_index =
-        static_cast<unsigned long long>(row) * combined_stride + combined_offset + column;
-    const float dy = combined_gradient_a[combined_index] + combined_gradient_b[combined_index];
-    const unsigned long long base = static_cast<unsigned long long>(row) * ft_dimension;
-    const float xa = ft_output[base + column] + bias[column];
-    const float xb = ft_output[base + half + column] + bias[half + column];
-    const float ya = native_clamp_unit(xa);
-    const float yb = native_clamp_unit(xb);
-    const float grad_a = xa > 0.0F && xa < 1.0F ? dy * yb * scale : 0.0F;
-    const float grad_b = xb > 0.0F && xb < 1.0F ? dy * ya * scale : 0.0F;
-    ft_gradient[base + column] = grad_a;
-    ft_gradient[base + half + column] = grad_b;
-    atomicAdd(bias_gradient + column, grad_a);
-    atomicAdd(bias_gradient + half + column, grad_b);
+    native_ft_post_perspective_grad_fused(
+        combined_gradient_a, combined_gradient_b, ft_output, bias, ft_gradient,
+        bias_gradient, nullptr, batch, ft_dimension, combined_offset, combined_stride, scale, 1.0F
+    );
 }
 
 extern "C" __global__ void ft_post_perspective_grad_fused_fp16(
@@ -2323,33 +3665,213 @@ extern "C" __global__ void ft_post_perspective_grad_fused_fp16(
     float scale,
     float gradient_scale
 ) {
-    const unsigned long long pair =
-        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    native_ft_post_perspective_grad_fused(
+        combined_gradient_a, combined_gradient_b, ft_output, bias, ft_gradient,
+        bias_gradient, clamp_counter, batch, ft_dimension, combined_offset, combined_stride, scale,
+        gradient_scale
+    );
+}
+
+// FT activation backward with the L1 input gradient recomputed in place instead of read from
+// materialized `dcombined` buffers. For FT column `c = combined_offset + column`:
+//   dy = sum_o dl1_sorted[j][o] * l1_w[bucket][o][c]  +  sum_o dl1_sorted[j][o] * shared_w[c][o]
+// Each sum runs over `o` in ascending order with one fmaf per term starting from 0, the same
+// chain as `dense_mm_bwd_input_bucket_tiled_sorted_scatter` and `dense_mm_bwd_input_tiled_wide`,
+// so the result is bit-identical to those kernels followed by the per-element ft_post kernel.
+// Thread `x` owns one column and walks `rows_per_block` bucket-sorted rows, so its 2 * l1_out
+// weights stay in registers while the bucket is unchanged. `dl1_sorted[j]` is row
+// `permutation[j]` of the L1 output gradient; padding rows (`permutation[j] < 0`) are skipped and
+// rows of an out-of-range bucket get no bucket term, as in the scatter kernel.
+constexpr unsigned int kFtPostL1MaxOutputs = 32;
+constexpr unsigned int kFtPostL1MaxRows = 64;
+
+template <typename Activation>
+__device__ __forceinline__ void native_ft_post_grad_from_l1(
+    const float* l1_output_gradient_sorted,
+    const int* permutation,
+    const int* bucket_sorted,
+    const float* l1_weights,
+    const float* shared_weights,
+    const Activation* ft_output,
+    const float* bias,
+    Activation* ft_gradient,
+    float* bias_gradient,
+    unsigned long long* clamp_counter,
+    unsigned int padded_batch,
+    unsigned int ft_dimension,
+    unsigned int l1_outputs,
+    unsigned int num_buckets,
+    unsigned int combined_offset,
+    unsigned int rows_per_block,
+    float scale,
+    float gradient_scale
+) {
+    // The block's rows, buckets and L1 output gradients are staged in shared memory so the row
+    // loop below only waits on the FT activation loads.
+    __shared__ float gradient_tile[kFtPostL1MaxRows][kFtPostL1MaxOutputs];
+    __shared__ int row_tile[kFtPostL1MaxRows];
+    __shared__ int bucket_tile[kFtPostL1MaxRows];
+    const unsigned int first = blockIdx.y * rows_per_block;
+    const unsigned int rows = first < padded_batch ? min(rows_per_block, padded_batch - first) : 0U;
+    for (unsigned int i = threadIdx.x; i < rows * l1_outputs; i += blockDim.x) {
+        const unsigned int local_row = i / l1_outputs;
+        gradient_tile[local_row][i % l1_outputs] =
+            l1_output_gradient_sorted[static_cast<unsigned long long>(first) * l1_outputs + i];
+    }
+    for (unsigned int i = threadIdx.x; i < rows; i += blockDim.x) {
+        row_tile[i] = permutation[first + i];
+        const int bucket = bucket_sorted[first + i];
+        bucket_tile[i] = bucket >= 0 && static_cast<unsigned int>(bucket) < num_buckets ? bucket : -1;
+    }
+    __syncthreads();
+    const unsigned int column = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int half = ft_dimension / 2;
-    const unsigned long long total = static_cast<unsigned long long>(batch) * half;
-    if (pair >= total) {
+    if (column >= half) {
         return;
     }
-    const unsigned int row = static_cast<unsigned int>(pair / half);
-    const unsigned int column = static_cast<unsigned int>(pair % half);
-    const unsigned long long combined_index =
-        static_cast<unsigned long long>(row) * combined_stride + combined_offset + column;
-    const float dy = combined_gradient_a[combined_index] + combined_gradient_b[combined_index];
-    const unsigned long long base = static_cast<unsigned long long>(row) * ft_dimension;
-    const float xa = __half2float(ft_output[base + column]) + bias[column];
-    const float xb = __half2float(ft_output[base + half + column]) + bias[half + column];
-    const float ya = native_clamp_unit(xa);
-    const float yb = native_clamp_unit(xb);
-    const float grad_a = xa > 0.0F && xa < 1.0F ? dy * yb * scale : 0.0F;
-    const float grad_b = xb > 0.0F && xb < 1.0F ? dy * ya * scale : 0.0F;
-    const float scaled_a = grad_a * gradient_scale;
-    const float scaled_b = grad_b * gradient_scale;
-    const float clamped_a = native_clamp_half(scaled_a, clamp_counter);
-    const float clamped_b = native_clamp_half(scaled_b, clamp_counter);
-    ft_gradient[base + column] = __float2half_rn(clamped_a);
-    ft_gradient[base + half + column] = __float2half_rn(clamped_b);
-    atomicAdd(bias_gradient + column, grad_a);
-    atomicAdd(bias_gradient + half + column, grad_b);
+    const unsigned int combined_column = combined_offset + column;
+    float shared_w[kFtPostL1MaxOutputs];
+    float bucket_w[kFtPostL1MaxOutputs];
+#pragma unroll
+    for (unsigned int o = 0; o < kFtPostL1MaxOutputs; ++o) {
+        bucket_w[o] = 0.0F;
+        shared_w[o] = o < l1_outputs
+            ? shared_weights[static_cast<unsigned long long>(combined_column) * l1_outputs + o]
+            : 0.0F;
+    }
+    int loaded_bucket = -1;
+    float sum_a = 0.0F;
+    float sum_b = 0.0F;
+    for (unsigned int local_row = 0; local_row < rows; ++local_row) {
+        const int row = row_tile[local_row];
+        if (row < 0) {
+            continue;
+        }
+        const int bucket = bucket_tile[local_row];
+        if (bucket >= 0 && bucket != loaded_bucket) {
+#pragma unroll
+            for (unsigned int o = 0; o < kFtPostL1MaxOutputs; ++o) {
+                bucket_w[o] = o < l1_outputs
+                    ? l1_weights[(static_cast<unsigned long long>(bucket) * l1_outputs + o) *
+                                     ft_dimension +
+                                 combined_column]
+                    : 0.0F;
+            }
+            loaded_bucket = bucket;
+        }
+        float from_bucket = 0.0F;
+        float from_shared = 0.0F;
+#pragma unroll
+        for (unsigned int o = 0; o < kFtPostL1MaxOutputs; ++o) {
+            if (o < l1_outputs) {
+                const float g = gradient_tile[local_row][o];
+                from_bucket = fmaf(g, bucket_w[o], from_bucket);
+                from_shared = fmaf(g, shared_w[o], from_shared);
+            }
+        }
+        if (bucket < 0) {
+            from_bucket = 0.0F;
+        }
+        const float dy = from_bucket + from_shared;
+        const unsigned long long base = static_cast<unsigned long long>(row) * ft_dimension;
+        float xa;
+        float xb;
+        if constexpr (sizeof(Activation) == sizeof(float)) {
+            xa = ft_output[base + column] + bias[column];
+            xb = ft_output[base + half + column] + bias[half + column];
+        } else {
+            xa = __half2float(ft_output[base + column]) + bias[column];
+            xb = __half2float(ft_output[base + half + column]) + bias[half + column];
+        }
+        const float ya = native_clamp_unit(xa);
+        const float yb = native_clamp_unit(xb);
+        const float grad_a = xa > 0.0F && xa < 1.0F ? dy * yb * scale : 0.0F;
+        const float grad_b = xb > 0.0F && xb < 1.0F ? dy * ya * scale : 0.0F;
+        if constexpr (sizeof(Activation) == sizeof(float)) {
+            ft_gradient[base + column] = grad_a;
+            ft_gradient[base + half + column] = grad_b;
+        } else {
+            const float clamped_a = native_clamp_half(grad_a * gradient_scale, clamp_counter);
+            const float clamped_b = native_clamp_half(grad_b * gradient_scale, clamp_counter);
+            ft_gradient[base + column] = __float2half_rn(clamped_a);
+            ft_gradient[base + half + column] = __float2half_rn(clamped_b);
+        }
+        sum_a += grad_a;
+        sum_b += grad_b;
+    }
+    atomicAdd(bias_gradient + column, sum_a);
+    atomicAdd(bias_gradient + half + column, sum_b);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1(
+    const float* l1_output_gradient_sorted,
+    unsigned long long,
+    const int* permutation,
+    unsigned long long,
+    const int* bucket_sorted,
+    unsigned long long,
+    const float* l1_weights,
+    unsigned long long,
+    const float* shared_weights,
+    unsigned long long,
+    const float* ft_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    float* ft_gradient,
+    unsigned long long,
+    float* bias_gradient,
+    unsigned long long,
+    unsigned int padded_batch,
+    unsigned int ft_dimension,
+    unsigned int l1_outputs,
+    unsigned int num_buckets,
+    unsigned int combined_offset,
+    unsigned int rows_per_block,
+    float scale
+) {
+    native_ft_post_grad_from_l1(
+        l1_output_gradient_sorted, permutation, bucket_sorted, l1_weights, shared_weights,
+        ft_output, bias, ft_gradient, bias_gradient, nullptr, padded_batch, ft_dimension,
+        l1_outputs, num_buckets, combined_offset, rows_per_block, scale, 1.0F
+    );
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_fp16(
+    const float* l1_output_gradient_sorted,
+    unsigned long long,
+    const int* permutation,
+    unsigned long long,
+    const int* bucket_sorted,
+    unsigned long long,
+    const float* l1_weights,
+    unsigned long long,
+    const float* shared_weights,
+    unsigned long long,
+    const __half* ft_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    __half* ft_gradient,
+    unsigned long long,
+    float* bias_gradient,
+    unsigned long long,
+    unsigned long long* clamp_counter,
+    unsigned long long,
+    unsigned int padded_batch,
+    unsigned int ft_dimension,
+    unsigned int l1_outputs,
+    unsigned int num_buckets,
+    unsigned int combined_offset,
+    unsigned int rows_per_block,
+    float scale,
+    float gradient_scale
+) {
+    native_ft_post_grad_from_l1(
+        l1_output_gradient_sorted, permutation, bucket_sorted, l1_weights, shared_weights,
+        ft_output, bias, ft_gradient, bias_gradient, clamp_counter, padded_batch, ft_dimension,
+        l1_outputs, num_buckets, combined_offset, rows_per_block, scale, gradient_scale
+    );
 }
 
 extern "C" __global__ void dense_mm_fwd_bucket(
@@ -2391,14 +3913,31 @@ extern "C" __global__ void dense_mm_fwd_bucket(
     output[i] = accumulator;
 }
 
-extern "C" __global__ void dense_mm_fwd_bucket_tiled_l1_sorted(
+// Per-bucket and shared L1 layers over bucket-sorted rows, writing
+// `l1_total = (bucket bias + x . w[bucket]) + ((x . shared_w) + shared bias)` to row
+// `permutation[sorted_row]` of the original order. One block computes a 16-row x 16-output tile.
+// Bucket segments start on 16-row boundaries, so the whole tile uses the bucket of its first row
+// and the X, W and shared-W chunks are staged in shared memory once per tile. Each thread keeps
+// one ascending-`k` accumulation per term. Rows of invalid buckets (their own sorted bin) take 0
+// for the bucket term but still get the shared term; padding rows (`permutation < 0`) are skipped.
+// `shared_w` is `[input_dimension][output_dimension]` row-major. `xs` rows are padded by 4 floats
+// so the two rows a warp reads land on different banks, and the transposed `ws` rows by 1 float so
+// the per-lane output index spreads the stores over banks. Launch with 256 threads per block and
+// `grid.y = ceil(output_dimension / 16)`; `input_dimension % 16 == 0` keeps every float4 aligned.
+extern "C" __global__ void dense_mm_fwd_l1_with_shared_sorted(
     const float* input,
     unsigned long long,
     const float* weights,
     unsigned long long,
     const float* bias,
     unsigned long long,
+    const float* shared_weights,
+    unsigned long long,
+    const float* shared_bias,
+    unsigned long long,
     const int* bucket_idx,
+    unsigned long long,
+    const int* permutation,
     unsigned long long,
     float* output,
     unsigned long long,
@@ -2407,28 +3946,81 @@ extern "C" __global__ void dense_mm_fwd_bucket_tiled_l1_sorted(
     unsigned int output_dimension,
     unsigned int num_buckets
 ) {
-    const unsigned int local_row = threadIdx.x >> 4;
-    const unsigned int local_output = threadIdx.x & 15U;
-    const unsigned int row = blockIdx.x * 16U + local_row;
-    const unsigned int output_index = blockIdx.y * 16U + local_output;
-    if (row >= batch || output_index >= output_dimension) {
+    constexpr unsigned int TILE = 16;
+    constexpr unsigned int CHUNK = 64;
+    __shared__ __align__(16) float xs[TILE][CHUNK + 4];
+    __shared__ float ws[CHUNK][TILE + 1];
+    __shared__ float shared_ws[CHUNK][TILE + 1];
+    const unsigned int local_row = threadIdx.x / TILE;
+    const unsigned int local_output = threadIdx.x % TILE;
+    const unsigned int tile_row = blockIdx.x * TILE;
+    if (tile_row >= batch) {
         return;
     }
-    const int bucket = bucket_idx[blockIdx.x * 16U];
-    const unsigned long long output_offset =
-        static_cast<unsigned long long>(row) * output_dimension + output_index;
-    if (bucket < 0 || static_cast<unsigned int>(bucket) >= num_buckets) {
-        output[output_offset] = 0.0F;
+    const unsigned int first_output = blockIdx.y * TILE;
+    const unsigned int row = tile_row + local_row;
+    const unsigned int output_index = first_output + local_output;
+    const int bucket = bucket_idx[tile_row];
+    const bool bucket_valid = bucket >= 0 && static_cast<unsigned int>(bucket) < num_buckets;
+    const unsigned long long weight_row0 = bucket_valid
+        ? static_cast<unsigned long long>(bucket) * output_dimension + first_output
+        : 0;
+    const bool active = row < batch && output_index < output_dimension;
+    float accumulator = active && bucket_valid
+        ? bias[static_cast<unsigned long long>(bucket) * output_dimension + output_index]
+        : 0.0F;
+    float shared_accumulator = 0.0F;
+    const unsigned int load_index = threadIdx.x / TILE;
+    const unsigned int load_column = (threadIdx.x % TILE) * 4;
+    for (unsigned int base = 0; base < input_dimension; base += CHUNK) {
+        const unsigned int width =
+            input_dimension - base < CHUNK ? input_dimension - base : CHUNK;
+        float4 x4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        float4 w4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        if (load_column < width) {
+            const unsigned int x_row = tile_row + load_index;
+            if (x_row < batch) {
+                x4 = *reinterpret_cast<const float4*>(
+                    input + static_cast<unsigned long long>(x_row) * input_dimension + base + load_column
+                );
+            }
+            if (bucket_valid && first_output + load_index < output_dimension) {
+                w4 = *reinterpret_cast<const float4*>(
+                    weights + (weight_row0 + load_index) * input_dimension + base + load_column
+                );
+            }
+        }
+        *reinterpret_cast<float4*>(&xs[load_index][load_column]) = x4;
+        ws[load_column + 0][load_index] = w4.x;
+        ws[load_column + 1][load_index] = w4.y;
+        ws[load_column + 2][load_index] = w4.z;
+        ws[load_column + 3][load_index] = w4.w;
+        for (unsigned int e = threadIdx.x; e < CHUNK * TILE; e += blockDim.x) {
+            const unsigned int k = e / TILE;
+            const unsigned int o = e % TILE;
+            shared_ws[k][o] = k < width && first_output + o < output_dimension
+                ? shared_weights[static_cast<unsigned long long>(base + k) * output_dimension
+                                 + first_output + o]
+                : 0.0F;
+        }
+        __syncthreads();
+        for (unsigned int k = 0; k < width; ++k) {
+            const float x = xs[local_row][k];
+            accumulator += x * ws[k][local_output];
+            shared_accumulator += x * shared_ws[k][local_output];
+        }
+        __syncthreads();
+    }
+    if (!active) {
         return;
     }
-    const unsigned long long input_base = static_cast<unsigned long long>(row) * input_dimension;
-    const unsigned long long weight_base =
-        (static_cast<unsigned long long>(bucket) * output_dimension + output_index) * input_dimension;
-    float accumulator = bias[static_cast<unsigned long long>(bucket) * output_dimension + output_index];
-    for (unsigned int input_index = 0; input_index < input_dimension; ++input_index) {
-        accumulator += input[input_base + input_index] * weights[weight_base + input_index];
+    const int destination = permutation[row];
+    if (destination < 0) {
+        return;
     }
-    output[output_offset] = accumulator;
+    const float shared_term = shared_accumulator + shared_bias[output_index];
+    output[static_cast<unsigned long long>(destination) * output_dimension + output_index] =
+        accumulator + shared_term;
 }
 
 extern "C" __global__ void dense_mm_bwd_input_bucket(
@@ -2497,6 +4089,70 @@ extern "C" __global__ void dense_mm_bwd_input_tiled(
             weights[static_cast<unsigned long long>(input_index) * output_dimension + output_index];
     }
     input_gradient[static_cast<unsigned long long>(row) * input_dimension + input_index] = accumulator;
+}
+
+// `dense_mm_bwd_input_tiled` with a 16-row x 64-input tile per block; each thread owns 4 inputs
+// spaced 16 apart. The tile's output-gradient rows and weight rows pass through shared memory in
+// 16-wide slices of the reduction axis, so global reads are contiguous row segments and each
+// staged gradient value feeds 4 outputs. Every output accumulates `output_index` in ascending
+// order like the narrow kernel, so both write identical values. `input_dimension` must be a
+// multiple of 64 and the grid `(batch / 16) * (input_dimension / 64)` blocks.
+extern "C" __global__ void dense_mm_bwd_input_tiled_wide(
+    const float* output_gradient,
+    unsigned long long,
+    const float* weights,
+    unsigned long long,
+    float* input_gradient,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int input_dimension,
+    unsigned int output_dimension
+) {
+    __shared__ float gradient_tile[16][17];
+    __shared__ float weight_tile[64][17];
+    const unsigned int input_tiles = input_dimension / 64U;
+    const unsigned int batch_tile = blockIdx.x / input_tiles;
+    const unsigned int input_tile = blockIdx.x % input_tiles;
+    const unsigned int local_row = threadIdx.x >> 4;
+    const unsigned int local_column = threadIdx.x & 15U;
+    const unsigned int row = batch_tile * 16U + local_row;
+    float accumulators[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    for (unsigned int base = 0; base < output_dimension; base += 16U) {
+        const unsigned int output_index = base + local_column;
+        const bool in_range = output_index < output_dimension;
+        gradient_tile[local_row][local_column] =
+            row < batch && in_range
+                ? output_gradient[static_cast<unsigned long long>(row) * output_dimension + output_index]
+                : 0.0F;
+#pragma unroll
+        for (unsigned int part = 0; part < 4U; ++part) {
+            const unsigned int weight_row = input_tile * 64U + part * 16U + local_row;
+            weight_tile[part * 16U + local_row][local_column] =
+                weight_row < input_dimension && in_range
+                    ? weights[static_cast<unsigned long long>(weight_row) * output_dimension + output_index]
+                    : 0.0F;
+        }
+        __syncthreads();
+        const unsigned int count = min(16U, output_dimension - base);
+        for (unsigned int j = 0; j < count; ++j) {
+            const float gradient = gradient_tile[local_row][j];
+#pragma unroll
+            for (unsigned int part = 0; part < 4U; ++part) {
+                accumulators[part] += gradient * weight_tile[part * 16U + local_column][j];
+            }
+        }
+        __syncthreads();
+    }
+    if (row < batch) {
+#pragma unroll
+        for (unsigned int part = 0; part < 4U; ++part) {
+            const unsigned int input_index = input_tile * 64U + part * 16U + local_column;
+            if (input_index < input_dimension) {
+                input_gradient[static_cast<unsigned long long>(row) * input_dimension + input_index] =
+                    accumulators[part];
+            }
+        }
+    }
 }
 
 extern "C" __global__ void dense_mm_bwd_input_bucket_tiled_sorted_scatter(
@@ -2588,16 +4244,54 @@ extern "C" __global__ void dense_mm_bwd_weight_bucket_tiled_l1_sorted(
     atomicAdd(weight_gradient + index, accumulator);
 }
 
-extern "C" __global__ void dense_mm_bwd_weight_bucket_tiled_l2(
+struct BucketGradientChunk {
+    unsigned int bucket;
+    unsigned int first;
+    unsigned int end;
+};
+
+// Rounding offsets down and adding the bucket index reserves enough chunks
+// for every segment, including those that cross a chunk boundary.
+static __device__ __forceinline__ BucketGradientChunk bucket_gradient_chunk(
+    const unsigned int* offsets,
+    const unsigned int* counts,
+    unsigned int chunk,
+    unsigned int row_shift,
+    unsigned int num_buckets
+) {
+    unsigned int bucket = 0;
+    unsigned int limit = num_buckets;
+    while (bucket + 1U < limit) {
+        const unsigned int mid = bucket + (limit - bucket) / 2U;
+        const unsigned int mid_chunk = (offsets[mid] >> row_shift) + mid;
+        if (mid_chunk <= chunk) {
+            bucket = mid;
+        } else {
+            limit = mid;
+        }
+    }
+
+    const unsigned int start = offsets[bucket];
+    const unsigned int first_chunk = (start >> row_shift) + bucket;
+    const unsigned int first_row = start + ((chunk - first_chunk) << row_shift);
+    const unsigned int end_row = min(start + counts[bucket], first_row + (1U << row_shift));
+    return {bucket, first_row, end_row};
+}
+
+extern "C" __global__ void dense_mm_bwd_weight_bucket_grid_l2(
     const float* input,
     unsigned long long,
     const float* output_gradient,
     unsigned long long,
-    const int* bucket_idx,
+    const int* permutation,
+    unsigned long long,
+    const unsigned int* bucket_offsets,
+    unsigned long long,
+    const unsigned int* bucket_counts,
     unsigned long long,
     float* weight_gradient,
     unsigned long long,
-    unsigned int batch,
+    unsigned int row_shift,
     unsigned int input_dimension,
     unsigned int output_dimension,
     unsigned int num_buckets
@@ -2607,60 +4301,71 @@ extern "C" __global__ void dense_mm_bwd_weight_bucket_tiled_l2(
     if (cell >= cells_per_bucket) {
         return;
     }
-    const unsigned int output_index = cell / input_dimension;
+    const auto chunk =
+        bucket_gradient_chunk(bucket_offsets, bucket_counts, blockIdx.y, row_shift, num_buckets);
+    if (chunk.first >= chunk.end) {
+        return;
+    }
+
     const unsigned int input_index = cell % input_dimension;
-    const unsigned int rows_per_split = (batch + gridDim.y - 1U) / gridDim.y;
-    const unsigned int first_row = blockIdx.y * rows_per_split;
-    const unsigned int last_row = min(first_row + rows_per_split, batch);
-    float accumulators[kMaxSupportedNumBuckets] = {};
-    const unsigned int bucket_limit = min(num_buckets, kMaxSupportedNumBuckets);
-    for (unsigned int row = first_row; row < last_row; ++row) {
-        const int bucket = bucket_idx[row];
-        if (bucket >= 0 && static_cast<unsigned int>(bucket) < bucket_limit) {
-            accumulators[bucket] +=
-                input[static_cast<unsigned long long>(row) * input_dimension + input_index] *
-                output_gradient[static_cast<unsigned long long>(row) * output_dimension + output_index];
-        }
+    const unsigned int output_index = cell / input_dimension;
+    float accumulator = 0.0F;
+    for (unsigned int sorted_row = chunk.first; sorted_row < chunk.end; ++sorted_row) {
+        const auto row = static_cast<unsigned long long>(permutation[sorted_row]);
+        accumulator += input[row * input_dimension + input_index] *
+                       output_gradient[row * output_dimension + output_index];
     }
-    for (unsigned int bucket = 0; bucket < bucket_limit; ++bucket) {
-        atomicAdd(weight_gradient + static_cast<unsigned long long>(bucket) * cells_per_bucket + cell,
-                  accumulators[bucket]);
-    }
+
+    atomicAdd(weight_gradient + static_cast<unsigned long long>(chunk.bucket) * cells_per_bucket + cell,
+              accumulator);
 }
 
-extern "C" __global__ void dense_mm_bwd_weight_bucket_tiled_l3(
+extern "C" __global__ void dense_mm_bwd_weight_bucket_grid_l3(
     const float* input,
     unsigned long long,
     const float* output_gradient,
     unsigned long long,
-    const int* bucket_idx,
+    const int* permutation,
+    unsigned long long,
+    const unsigned int* bucket_offsets,
+    unsigned long long,
+    const unsigned int* bucket_counts,
     unsigned long long,
     float* weight_gradient,
     unsigned long long,
-    unsigned int batch,
+    unsigned int row_shift,
     unsigned int input_dimension,
-    unsigned int output_dimension,
     unsigned int num_buckets
 ) {
+    __shared__ float partial[256];
+    const auto chunk =
+        bucket_gradient_chunk(bucket_offsets, bucket_counts, blockIdx.x, row_shift, num_buckets);
+    if (chunk.first >= chunk.end) {
+        return;
+    }
+
     const unsigned int input_index = threadIdx.x % input_dimension;
     const unsigned int lane = threadIdx.x / input_dimension;
-    const unsigned int lanes_per_column = blockDim.x / input_dimension;
-    const unsigned int stride = gridDim.x * lanes_per_column;
-    unsigned int row = blockIdx.x * lanes_per_column + lane;
-    float accumulators[kMaxSupportedNumBuckets] = {};
-    const unsigned int bucket_limit = min(num_buckets, kMaxSupportedNumBuckets);
-    while (row < batch) {
-        const int bucket = bucket_idx[row];
-        if (bucket >= 0 && static_cast<unsigned int>(bucket) < bucket_limit) {
-            accumulators[bucket] +=
-                input[static_cast<unsigned long long>(row) * input_dimension + input_index] *
-                output_gradient[static_cast<unsigned long long>(row) * output_dimension];
-        }
-        row += stride;
+    const unsigned int lanes = blockDim.x / input_dimension;
+    float accumulator = 0.0F;
+    for (unsigned int sorted_row = chunk.first + lane; sorted_row < chunk.end; sorted_row += lanes) {
+        const auto row = static_cast<unsigned long long>(permutation[sorted_row]);
+        accumulator += input[row * input_dimension + input_index] * output_gradient[row];
     }
-    for (unsigned int bucket = 0; bucket < bucket_limit; ++bucket) {
-        atomicAdd(weight_gradient + static_cast<unsigned long long>(bucket) * input_dimension + input_index,
-                  accumulators[bucket]);
+
+    partial[threadIdx.x] = accumulator;
+    __syncthreads();
+    for (unsigned int offset = lanes / 2; offset > 0; offset /= 2) {
+        if (lane < offset) {
+            partial[threadIdx.x] += partial[threadIdx.x + offset * input_dimension];
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        atomicAdd(weight_gradient + static_cast<unsigned long long>(chunk.bucket) * input_dimension +
+                      input_index,
+                  partial[threadIdx.x]);
     }
 }
 
@@ -2741,4 +4446,621 @@ extern "C" __global__ void bias_grad_bucket(
         atomicAdd(bias_gradient + static_cast<unsigned long long>(bucket) * output_dimension + output_index,
                   output_gradient[i]);
     }
+}
+
+extern "C" __global__ void clear_padding_rows_f32(
+    const int* permutation,
+    unsigned long long,
+    float* output,
+    unsigned long long,
+    unsigned int dimension
+) {
+    const unsigned int row = blockIdx.x;
+    if (permutation[row] >= 0) {
+        return;
+    }
+    for (unsigned int col = threadIdx.x; col < dimension; col += blockDim.x) {
+        output[static_cast<unsigned long long>(row) * dimension + col] = 0.0F;
+    }
+}
+
+__host__ __device__ constexpr unsigned long long partial_ft_row_offset(
+    unsigned row, unsigned width) {
+    return static_cast<unsigned long long>(row) * width;
+}
+
+static_assert(partial_ft_row_offset(138510, 32768) == 4538695680ULL);
+
+extern "C" __global__ void partial_ft_fold(
+    const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long, float* comb, unsigned long long n) {
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    unsigned rows = shape[0], width = shape[3];
+    unsigned long long base_n = partial_ft_row_offset(shape[1], rows);
+    unsigned long long real_n = base_n + partial_ft_row_offset(shape[2], width);
+    float value = weight[k];
+    if (shape[6]) {
+        unsigned long long partner;
+        if (k < base_n) partner = real_n + (k / rows % shape[5]) * rows + k % rows;
+        else {
+            unsigned long long f = (k - base_n) / width, pair = 0, end = pair_len - 1;
+            while (pair + 1 < end) {
+                unsigned long long mid = (pair + end) / 2;
+                if (f >= pairs[mid]) pair = mid; else end = mid;
+            }
+            partner = real_n + partial_ft_row_offset(shape[5], rows) + pair * width + (k - base_n) % width;
+        }
+        value += weight[partner];
+    }
+    if (shape[7]) value = __half2float(__float2half_rn(value));
+    comb[k] = value;
+}
+
+extern "C" __global__ void partial_ft_fold_to_fp16(
+    const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long, __half* comb, unsigned long long
+) {
+    const unsigned feature = blockIdx.x;
+    const unsigned rows = shape[0], base = shape[1], width = shape[3], piece = shape[5];
+    const bool threat = feature >= base;
+    const unsigned row_width = threat ? width : rows;
+    const auto base_n = partial_ft_row_offset(base, rows);
+    const auto real_n = base_n + partial_ft_row_offset(shape[2], width);
+    const auto start = threat ? base_n + partial_ft_row_offset(feature - base, width)
+                              : partial_ft_row_offset(feature, rows);
+    const bool factorized = shape[6] != 0;
+    __shared__ unsigned long long virtual_start;
+    if (factorized) {
+        if (threadIdx.x == 0) {
+            if (!threat) {
+                virtual_start = real_n + partial_ft_row_offset(feature % piece, rows);
+            } else {
+                unsigned pair = 0, end = static_cast<unsigned>(pair_len) - 1;
+                while (pair + 1 < end) {
+                    const unsigned mid = (pair + end) / 2;
+                    if (feature - base >= pairs[mid]) pair = mid; else end = mid;
+                }
+                virtual_start = real_n + partial_ft_row_offset(piece, rows)
+                    + partial_ft_row_offset(pair, width);
+            }
+        }
+        __syncthreads();
+    }
+    for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
+        float value = weight[start + col];
+        if (factorized) value = __fadd_rn(value, weight[virtual_start + col]);
+        comb[start + col] = __float2half_rn(value);
+    }
+}
+
+__device__ __forceinline__ void ft_forward_accumulate8(const __half* source, float* sums) {
+    const uint4 packed = *reinterpret_cast<const uint4*>(source);
+    const unsigned int pairs[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) {
+        sums[2 * j] += __half2float(__ushort_as_half(static_cast<unsigned short>(pairs[j])));
+        sums[2 * j + 1] += __half2float(__ushort_as_half(static_cast<unsigned short>(pairs[j] >> 16)));
+    }
+}
+
+__device__ __forceinline__ void ft_forward_store8(__half* destination, const float* sums) {
+    unsigned int pairs[4];
+#pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) {
+        const unsigned int lo = __half_as_ushort(__float2half_rn(sums[2 * j]));
+        const unsigned int hi = __half_as_ushort(__float2half_rn(sums[2 * j + 1]));
+        pairs[j] = lo | (hi << 16);
+    }
+    *reinterpret_cast<uint4*>(destination) = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+}
+
+template <unsigned Lanes, typename Weight, typename Output>
+__device__ __forceinline__ void native_partial_ft_forward_columns(
+    const Weight* weight, const int* indices, const int* nnz, bool has_piece_limits, Output* out,
+    const unsigned* shape, unsigned batch, const int* order, unsigned order_base
+) {
+    const unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
+    const unsigned stride = rows / Lanes;
+    unsigned position, col;
+    if (partial_ft_row_offset(gridDim.x, blockDim.x) > ~0U) {
+        const auto index = partial_ft_row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
+        if (index >= partial_ft_row_offset(batch, stride)) return;
+        position = index / stride;
+        col = (index % stride) * Lanes;
+    } else {
+        const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+        position = index / stride;
+        if (position >= batch) return;
+        col = (index % stride) * Lanes;
+    }
+    const unsigned b = order_base == ~0U ? position
+        : static_cast<unsigned>(order[static_cast<unsigned long long>(order_base) + position]) - order_base;
+    const int* features = indices + partial_ft_row_offset(b, shape[4]);
+    const bool second_half = col >= rows / 2;
+    const unsigned half_col = second_half ? col - rows / 2 : col;
+    const bool uses_threat = half_col < width / 2;
+    // Compact uploads append the STM and NSTM limits after the shared count plane.
+    const int count = !uses_threat && has_piece_limits
+        ? nnz[static_cast<unsigned long long>(batch) + order_base + b] : nnz[b];
+    const auto threat_start = partial_ft_row_offset(base, rows) + half_col
+        + (second_half ? width / 2 : 0);
+    float sums[Lanes] = {};
+    for (int n = 0; n < count; ++n) {
+        const unsigned f = static_cast<unsigned>(features[n]);
+        unsigned long long offset;
+        if (f < base) {
+            offset = partial_ft_row_offset(f, rows) + col;
+        } else if (f < base + threats && uses_threat) {
+            offset = threat_start + partial_ft_row_offset(f - base, width);
+        } else {
+            continue;
+        }
+        if constexpr (Lanes == 8) {
+            ft_forward_accumulate8(weight + offset, sums);
+        } else if constexpr (Lanes == 4) {
+            float values[4];
+            ft_forward_load4(weight + offset, values);
+            #pragma unroll
+            for (unsigned lane = 0; lane < 4; ++lane) sums[lane] += values[lane];
+        } else {
+            float value;
+            if constexpr (sizeof(Weight) == sizeof(__half)) value = __half2float(weight[offset]);
+            else value = weight[offset];
+            sums[0] += value;
+        }
+    }
+    auto destination = out + partial_ft_row_offset(b, rows) + col;
+    if constexpr (Lanes == 8) {
+        ft_forward_store8(destination, sums);
+    } else {
+        #pragma unroll
+        for (unsigned lane = 0; lane < Lanes; ++lane) {
+            ft_forward_store(destination + lane, sums[lane]);
+        }
+    }
+}
+
+template <bool Wide = false, typename Weight, typename Output>
+__device__ __forceinline__ void native_partial_ft_forward(
+    const Weight* weight, const int* indices, const int* nnz, Output* out,
+    const unsigned* shape, unsigned long long batch_order, const int* order
+) {
+    constexpr unsigned piece_limits_bit = 1U << 31;
+    const unsigned batch_flags = static_cast<unsigned>(batch_order);
+    const unsigned batch = batch_flags & ~piece_limits_bit;
+    const unsigned order_base = static_cast<unsigned>(batch_order >> 32);
+    const bool has_piece_limits = (batch_flags & piece_limits_bit) != 0 && order_base != ~0U;
+    if constexpr (Wide)
+        native_partial_ft_forward_columns<8>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
+    else if (shape[0] % 8 == 0 && shape[3] % 8 == 0)
+        native_partial_ft_forward_columns<4>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
+    else
+        native_partial_ft_forward_columns<1>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
+}
+
+extern "C" __global__ void partial_ft_forward(
+    const float* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, float* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long) {
+    native_partial_ft_forward(weight, indices, nnz, out, shape, batch_order, order);
+}
+extern "C" __global__ void partial_ft_forward_fp16_out(
+    const float* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, __half* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long) {
+    native_partial_ft_forward(weight, indices, nnz, out, shape, batch_order, order);
+}
+extern "C" __global__ void partial_ft_forward_fp16_weights(
+    const __half* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, float* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long) {
+    native_partial_ft_forward(weight, indices, nnz, out, shape, batch_order, order);
+}
+extern "C" __global__ void partial_ft_forward_fp16_weights_out(
+    const __half* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, __half* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long) {
+    native_partial_ft_forward(weight, indices, nnz, out, shape, batch_order, order);
+}
+
+// The host aligns both half-widths to eight columns so no uint4 crosses a split.
+extern "C" __global__ void partial_ft_forward_fp16_weights_out_wide(
+    const __half* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, __half* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long) {
+    native_partial_ft_forward<true>(weight, indices, nnz, out, shape, batch_order, order);
+}
+
+__device__ __forceinline__ void partial_ft_gather_impl(
+    const float* gradient, const unsigned* positions, const unsigned* offsets,
+    float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows) {
+    unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    unsigned long long base_n = partial_ft_row_offset(base, rows);
+    if (k >= base_n + partial_ft_row_offset(threats, width)) return;
+    unsigned f, col;
+    if (k < base_n) { f = k / rows; col = k % rows; } else {
+        f = base + (k - base_n) / width;
+        unsigned c = (k - base_n) % width;
+        col = c < width / 2 ? c : rows / 2 + c - width / 2;
+    }
+    const unsigned begin = offsets[f], end = offsets[f + 1];
+    if (active_rows && begin == end && (add || active_rows[f] == 0)) return;
+    float sum = 0.0F;
+    for (unsigned p = begin; p < end; ++p)
+        sum += gradient[partial_ft_row_offset(positions[p], rows) + col] * scale;
+    if (add) result[k] += sum; else result[k] = sum;
+}
+
+extern "C" __global__ void partial_ft_gather(
+    const float* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned add, float scale) {
+    partial_ft_gather_impl(gradient, positions, offsets, result, shape, add, scale, nullptr);
+}
+
+extern "C" __global__ void partial_ft_gather_active(
+    const float* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned add, float scale,
+    const unsigned* active_rows, unsigned long long) {
+    partial_ft_gather_impl(gradient, positions, offsets, result, shape, add, scale, active_rows);
+}
+extern "C" __global__ void partial_ft_gather_fp16(
+    const __half* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned add, float scale) {
+    unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    unsigned long long base_n = partial_ft_row_offset(base, rows);
+    if (k >= base_n + partial_ft_row_offset(threats, width)) return;
+    unsigned f, col;
+    if (k < base_n) { f = k / rows; col = k % rows; } else {
+        f = base + (k - base_n) / width;
+        unsigned c = (k - base_n) % width;
+        col = c < width / 2 ? c : rows / 2 + c - width / 2;
+    }
+    float sum = 0.0F;
+    for (unsigned p = offsets[f]; p < offsets[f + 1]; ++p)
+        sum += __half2float(gradient[partial_ft_row_offset(positions[p], rows) + col]) * scale;
+    if (add) result[k] += sum; else result[k] = sum;
+}
+template <bool Prefetch>
+__device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
+    const __half* column, const unsigned* positions, unsigned p, unsigned end,
+    unsigned rows, float scale
+) {
+    auto load = [&](unsigned position) {
+        return *reinterpret_cast<const unsigned*>(column + partial_ft_row_offset(position, rows));
+    };
+    float lo = 0.0F, hi = 0.0F;
+    auto accumulate = [&](unsigned, unsigned packed) {
+        lo = __fmaf_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(packed))), scale, lo);
+        hi = __fmaf_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(packed >> 16))), scale, hi);
+    };
+    if constexpr (Prefetch) {
+#pragma unroll 1
+        for (; end - p >= 12; p += 12) gather_fp16_group<12>(positions, p, load, accumulate);
+#pragma unroll 1
+        for (; end - p >= 4; p += 4) gather_fp16_group<4>(positions, p, load, accumulate);
+    }
+    for (; p < end; ++p) accumulate(0, load(positions[p]));
+    return make_float2(lo, hi);
+}
+
+template <bool Active>
+__device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
+    const __half* gradient, const unsigned* positions, const unsigned* offsets,
+    float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows) {
+    const unsigned rows = shape[0], base = shape[1], width = shape[3];
+    const unsigned tile_width = 2 * blockDim.x;
+    const unsigned piece_tiles = (rows + tile_width - 1) / tile_width;
+    const bool threat = blockIdx.x >= base * piece_tiles;
+    const unsigned row_width = threat ? width : rows;
+    const unsigned tiles = threat ? (width + tile_width - 1) / tile_width : piece_tiles;
+    const unsigned block = threat ? blockIdx.x - base * piece_tiles : blockIdx.x;
+    const unsigned f = (threat ? base : 0) + block / tiles;
+    const unsigned begin = offsets[f], end = offsets[f + 1];
+    // STM must zero NSTM-only rows before the add pass.
+    if constexpr (Active) {
+        if (begin == end && (add || active_rows[f] == 0)) return;
+    }
+    const unsigned c = (block % tiles) * tile_width + 2 * threadIdx.x;
+    if (c >= row_width) return;
+    const unsigned col = threat && c >= width / 2 ? rows / 2 + c - width / 2 : c;
+    const auto start = threat ? partial_ft_row_offset(base, rows) + partial_ft_row_offset(f - base, width)
+                              : partial_ft_row_offset(f, rows);
+    float2 sum = partial_ft_gather_fp16_pair_sum<Active>(gradient + col, positions, begin, end, rows, scale);
+    float* target = result + start + c;
+    if (add) {
+        sum.x = target[0] + sum.x;
+        sum.y = target[1] + sum.y;
+    }
+    *reinterpret_cast<float2*>(target) = sum;
+}
+
+extern "C" __global__ void partial_ft_gather_fp16_pairs(
+    const __half* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned add, float scale
+) {
+    partial_ft_gather_fp16_pairs_impl<false>(gradient, positions, offsets, result, shape, add, scale, nullptr);
+}
+
+extern "C" __global__ void partial_ft_gather_fp16_pairs_active_row(
+    const __half* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned add, float scale,
+    const unsigned* active_rows, unsigned long long
+) {
+    partial_ft_gather_fp16_pairs_impl<true>(gradient, positions, offsets, result, shape, add, scale, active_rows);
+}
+
+extern "C" __global__ void partial_ft_gather_fp16_pairs_active_tile(
+    const __half* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* active_rows, unsigned long long, unsigned feature_base, unsigned features,
+    unsigned rows, unsigned width, unsigned add, float scale
+) {
+    const unsigned feature = blockIdx.x * blockDim.y + threadIdx.y;
+    const unsigned c = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
+    if (feature >= features || c >= width) return;
+    const unsigned f = feature_base + feature;
+    const unsigned begin = offsets[f], end = offsets[f + 1];
+    // STM must zero NSTM-only rows before the add pass.
+    if (begin == end && (add || active_rows[f] == 0)) return;
+
+    const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    float2 sum = partial_ft_gather_fp16_pair_sum<true>(gradient + col, positions, begin, end, rows, scale);
+    float* target = result + partial_ft_row_offset(feature_base, rows)
+                           + partial_ft_row_offset(feature, width) + c;
+    if (add) {
+        const float2 stm = *reinterpret_cast<const float2*>(target);
+        sum.x = stm.x + sum.x;
+        sum.y = stm.y + sum.y;
+    }
+    *reinterpret_cast<float2*>(target) = sum;
+}
+extern "C" __global__ void ft_expand_indices(
+    const int* packed_stm, unsigned long long, const int* packed_nstm, unsigned long long,
+    int* nnz, unsigned long long, int* stm, unsigned long long, int* nstm, unsigned long long,
+    unsigned batch, unsigned stride, unsigned piece_limit_base
+) {
+    const unsigned row = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+    if (row >= batch) return;
+    const unsigned stm_offset = packed_stm[row], nstm_offset = packed_nstm[row];
+    const unsigned count = nnz[row];
+    const unsigned lane = threadIdx.x % warpSize;
+    unsigned stm_limit = 0, nstm_limit = 0;
+    for (unsigned col = lane; col < count; col += warpSize) {
+        const auto target = partial_ft_row_offset(row, stride) + col;
+        const int s = packed_stm[static_cast<unsigned long long>(batch) + stm_offset + col];
+        const int n = packed_nstm[static_cast<unsigned long long>(batch) + nstm_offset + col];
+        stm[target] = s;
+        nstm[target] = n;
+        if (static_cast<unsigned>(s) < piece_limit_base) stm_limit = col + 1;
+        if (static_cast<unsigned>(n) < piece_limit_base) nstm_limit = col + 1;
+    }
+    if (piece_limit_base == 0) return;
+#if __CUDA_ARCH__ >= 800
+    stm_limit = __reduce_max_sync(0xffffffffU, stm_limit);
+    nstm_limit = __reduce_max_sync(0xffffffffU, nstm_limit);
+#else
+    for (int distance = 16; distance > 0; distance /= 2) {
+        stm_limit = max(stm_limit, __shfl_down_sync(0xffffffffU, stm_limit, distance));
+        nstm_limit = max(nstm_limit, __shfl_down_sync(0xffffffffU, nstm_limit, distance));
+    }
+#endif
+    if (lane == 0) {
+        nnz[batch + row] = stm_limit;
+        nnz[2ULL * batch + row] = nstm_limit;
+    }
+}
+
+__device__ __forceinline__ void partial_ft_reduce_impl(
+    float* grad, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, const unsigned* active_rows) {
+    unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3], piece = shape[5];
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    unsigned long long base_n = partial_ft_row_offset(base, rows);
+    unsigned long long piece_n = partial_ft_row_offset(piece, rows);
+    if (k >= piece_n + (pair_len - 1) * width) return;
+    const float* real_grad = grad;
+    float* virtual_grad = grad + base_n + partial_ft_row_offset(threats, width);
+    float sum = 0.0F;
+    if (k < piece_n) {
+        unsigned p = k / rows, c = k % rows;
+        for (unsigned f = p; f < base; f += piece) {
+            if (!active_rows || active_rows[f]) sum += real_grad[partial_ft_row_offset(f, rows) + c];
+        }
+    } else {
+        unsigned pair = (k - piece_n) / width, c = (k - piece_n) % width;
+        for (unsigned f = pairs[pair]; f < pairs[pair + 1]; ++f) {
+            if (!active_rows || active_rows[base + f]) {
+                sum += real_grad[base_n + partial_ft_row_offset(f, width) + c];
+            }
+        }
+    }
+    virtual_grad[k] = sum;
+}
+
+extern "C" __global__ void partial_ft_reduce(
+    float* grad, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long) {
+    partial_ft_reduce_impl(grad, pairs, pair_len, shape, nullptr);
+}
+
+extern "C" __global__ void partial_ft_reduce_active(
+    float* grad, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long,
+    const unsigned* active_rows, unsigned long long) {
+    partial_ft_reduce_impl(grad, pairs, pair_len, shape, active_rows);
+}
+
+extern "C" __global__ void partial_ft_norm(
+    const float* weight, unsigned long long, const unsigned* shape, unsigned long long,
+    double* sums, unsigned long long) {
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    unsigned rows = shape[0];
+    if (k >= partial_ft_row_offset(rows, 256)) return;
+    unsigned col = k % rows, partition = k / rows;
+    unsigned base = shape[1], threats = shape[2], width = shape[3];
+    unsigned piece = shape[6] ? shape[5] : 0, pairs = shape[8];
+    unsigned long long base_n = partial_ft_row_offset(base, rows);
+    unsigned long long real_n = base_n + partial_ft_row_offset(threats, width);
+    unsigned c = col % (rows / 2), pc = c + (col >= rows / 2 ? width / 2 : 0);
+    double sum = 0.0;
+    for (unsigned row = partition; row < base + piece + threats + pairs; row += 256) {
+        unsigned long long offset;
+        if (row < base) offset = partial_ft_row_offset(row, rows) + col;
+        else if (row < base + piece) offset = real_n + partial_ft_row_offset(row - base, rows) + col;
+        else if (c < width / 2) {
+            if (row < base + piece + threats) offset = base_n + partial_ft_row_offset(row - base - piece, width) + pc;
+            else offset = real_n + partial_ft_row_offset(piece, rows) +
+                partial_ft_row_offset(row - base - piece - threats, width) + pc;
+        } else continue;
+        double v = weight[offset];
+        sum += v * v;
+    }
+    sums[k] = sum;
+}
+extern "C" __global__ void partial_ft_norm_finalize(
+    const double* sums, unsigned long long, float* norms, unsigned long long, unsigned rows) {
+    unsigned long long col = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= rows) return;
+    double sum = 0.0;
+    for (unsigned partition = 0; partition < 256; ++partition) sum += sums[partial_ft_row_offset(partition, rows) + col];
+    norms[col] = static_cast<float>(sqrt(sum));
+}
+extern "C" __global__ void partial_ft_norm_apply(
+    float* weight, unsigned long long n, const unsigned* shape, unsigned long long,
+    const float* norms, unsigned long long, float factor, float lr) {
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    unsigned rows = shape[0], width = shape[3];
+    unsigned long long base_n = partial_ft_row_offset(shape[1], rows);
+    unsigned long long real_n = base_n + partial_ft_row_offset(shape[2], width);
+    unsigned long long virtual_threat_start = real_n + partial_ft_row_offset(shape[5], rows);
+    unsigned col;
+    if (k < base_n) col = k % rows;
+    else if (k < real_n) { unsigned c = (k - base_n) % width; col = c < width / 2 ? c : rows / 2 + c - width / 2; }
+    else if (k < virtual_threat_start) col = (k - real_n) % rows;
+    else { unsigned c = (k - virtual_threat_start) % width; col = c < width / 2 ? c : rows / 2 + c - width / 2; }
+    float correction = 2.0F * factor * (1.0F - 1.0F / (norms[col] + 1.0e-8F));
+    weight[k] *= 1.0F - lr * correction;
+}
+
+__device__ __forceinline__ float dense_concat_clip(float x) {
+    return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+}
+
+extern "C" __global__ void dense_concat_activations(
+    const float* l1, size_t, const float* l2, size_t, float* output, size_t,
+    unsigned batch, unsigned l1_out, unsigned l2_out, float scale
+) {
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t width = 2 * (l1_out + l2_out);
+    if (tid >= batch * width) return;
+    const size_t row = tid / width;
+    const size_t col = tid % width;
+    const size_t offset = col < 2 * l1_out ? col : col - 2 * l1_out;
+    const bool first = col < 2 * l1_out;
+    const float x = first ? l1[row * l1_out + offset % l1_out]
+                          : l2[row * l2_out + offset % l2_out];
+    const bool square = offset < (first ? l1_out : l2_out);
+    output[tid] = dense_concat_clip(square ? x * x * scale : x);
+}
+
+__device__ __forceinline__ float dense_concat_pair_grad(
+    float x, float dsquare, float dclip, float scale
+) {
+    const float square = x * x * scale;
+    const float square_grad = square > 0.0f && square < 1.0f
+        ? dsquare * (2.0f * scale * x) : 0.0f;
+    const float clip_grad = x > 0.0f && x < 1.0f ? dclip : 0.0f;
+    return square_grad + clip_grad;
+}
+
+extern "C" __global__ void dense_concat_l2_grad(
+    const float* l2, size_t, const float* dy, size_t, float* dx, size_t,
+    unsigned batch, unsigned l1_out, unsigned l2_out, float scale
+) {
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= size_t(batch) * l2_out) return;
+    const size_t row = tid / l2_out;
+    const size_t col = tid % l2_out;
+    const size_t base = row * (2 * l1_out + 2 * l2_out) + 2 * l1_out + col;
+    dx[tid] = dense_concat_pair_grad(l2[tid], dy[base], dy[base + l2_out], scale);
+}
+
+extern "C" __global__ void dense_concat_l1_grad(
+    const float* l1, size_t, const float* from_l2, size_t, const float* from_l3, size_t,
+    const float* dskip, size_t, float* dx, size_t,
+    unsigned batch, unsigned l1_out, unsigned l3_in, float scale
+) {
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= size_t(batch) * l1_out) return;
+    const size_t row = tid / l1_out;
+    const size_t col = tid % l1_out;
+    const size_t a = row * 2 * l1_out + col;
+    const size_t b = row * l3_in + col;
+    const float skip = col == l1_out - 2 ? dskip[row]
+                       : col == l1_out - 1 ? -dskip[row] : 0.0f;
+    dx[tid] = dense_concat_pair_grad(
+        l1[tid], from_l2[a] + from_l3[b],
+        from_l2[a + l1_out] + from_l3[b + l1_out], scale
+    ) + skip;
+}
+
+extern "C" __global__ void dense_concat_output(
+    const float* l1, size_t, const float* l3, size_t, float* output, size_t,
+    unsigned batch, unsigned l1_out
+) {
+    const size_t row = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= batch) return;
+    const size_t end = (row + 1) * l1_out;
+    output[row] = l3[row] + (l1[end - 2] - l1[end - 1]);
+}
+
+extern "C" __global__ void dense_concat_qat_activations(
+    const int* l1, size_t, const int* l2, size_t, float* output, size_t,
+    unsigned batch, unsigned l1_out, unsigned l2_out
+) {
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t width = 2 * (l1_out + l2_out);
+    if (tid >= batch * width) return;
+    const size_t row = tid / width;
+    const size_t col = tid % width;
+    const size_t offset = col < 2 * l1_out ? col : col - 2 * l1_out;
+    const bool first = col < 2 * l1_out;
+    const int x = first ? l1[row * l1_out + offset % l1_out]
+                            : l2[row * l2_out + offset % l2_out];
+    const bool square = offset < (first ? l1_out : l2_out);
+    if (square) {
+        const long long value = (static_cast<long long>(x) * x) >> 19;
+        output[tid] = float(value > 127 ? 127 : value) / 127.0f;
+    } else {
+        const int value = x >> 6;
+        output[tid] = float(value < 0 ? 0 : (value > 127 ? 127 : value)) / 127.0f;
+    }
+}
+
+extern "C" __global__ void dense_concat_qat_output(
+    const int* l1, size_t, const int* l3, size_t, float* output, size_t,
+    unsigned batch, unsigned l1_out
+) {
+    const size_t row = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= batch) return;
+    const size_t end = (row + 1) * l1_out;
+    // overflow 検査を外した推論側の i32 演算 (2 の補数の折り返し) と同じ値にするため、
+    // 符号付きの overflow (C++ では未定義) を避けて u32 で加減算する。
+    const unsigned skip = unsigned(l1[end - 2]) - unsigned(l1[end - 1]);
+    const int raw = int(unsigned(l3[row]) + skip);
+    output[row] = static_cast<float>(static_cast<double>(raw) / 8128.0);
 }

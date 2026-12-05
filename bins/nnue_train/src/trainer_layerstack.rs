@@ -1,5 +1,1596 @@
+pub(crate) use crate::optim_groups::OptimGroupConfig;
+use crate::optim_groups::OptimGroupKind;
+use nnue_format::LayerStackHead;
 use std::path::Path;
 
+#[cfg(feature = "native")]
+fn ft_gradient_tiles_supported(device_name: &str) -> bool {
+    device_name.trim() != "NVIDIA GeForce RTX 5090"
+}
+#[path = "trainer_layerstack_qat.rs"]
+mod qat_impl;
+
+#[cfg(feature = "native")]
+fn ft_gradient_tiles_eligible(
+    features: FeatureSetSpec,
+    batch: usize,
+    width: usize,
+    half_gradient: bool,
+) -> bool {
+    !half_gradient
+        && batch >= 65536
+        && batch.div_ceil(16) <= features.ft_in()
+        && width >= 1536
+        && features.feature_set() == shogi_features::FeatureSet::HalfKaHmMerged
+        && features.threat_profile().is_none()
+        && features.effect_bucket_config().is_none()
+        && features.max_active() == 40
+}
+
+#[cfg(feature = "native")]
+fn ft_gradient_tiles_dispatch(
+    features: FeatureSetSpec,
+    batch: usize,
+    width: usize,
+    half_gradient: bool,
+    mask_elements: usize,
+) -> bool {
+    ft_gradient_tiles_eligible(features, batch, width, half_gradient) && batch <= mask_elements / 40
+}
+
+// The remaining bits carry the batch size (low word) and order base (high word).
+pub(crate) const PARTIAL_FT_PIECE_LIMITS: u64 = 1 << 31;
+
+/// Per-step scalars for the fused FT optimizer kernel.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy)]
+struct FtFusedStep {
+    lr: f32,
+    step_size: f32,
+    denom: i32,
+    weight_decay: f32,
+    eps: f32,
+    beta1: f32,
+    lookahead: bool,
+}
+
+/// `(FT forward weights, FT gradient)` read back by tests.
+#[cfg(all(test, feature = "native"))]
+type FtForwardTestState = (Option<Vec<f32>>, Vec<f32>);
+
+/// `(bits of the production path, bits of the reference path, cells the production path
+/// changed or set nonzero)` read back by tests.
+#[cfg(all(test, feature = "native"))]
+type BitsCompareTestState = (Vec<u32>, Vec<u32>, usize);
+
+/// `(position order, ordered activation bits, unordered activation bits)` read back by tests.
+#[cfg(all(test, feature = "native"))]
+type FtForwardOrderTestState = (Vec<i32>, Vec<u32>, Vec<u32>);
+
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_HALF_STATE: u32 = 1;
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_NORM_LOSS: u32 = 1 << 1;
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_LOOKAHEAD: u32 = 1 << 2;
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_ACTIVE_ROWS: u32 = 1 << 3;
+#[cfg(feature = "native")]
+const FT_FUSED_OUT_MIRROR_F16: u32 = 1 << 4;
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_OUT_COMB_F16: u32 = 2 << 4;
+#[cfg(feature = "native")]
+const FT_FUSED_OUT_COMB_F32: u32 = 3 << 4;
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_ACCUMULATE_NORMS: u32 = 1 << 6;
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_OUT_PACKED_F16: u32 = 1 << 7;
+/// A few row visits per column keep enough blocks in flight for memory parallelism.
+#[cfg(feature = "native")]
+const FT_FUSED_ELEMENTS_PER_THREAD: usize = 4;
+// Must match FT_FUSED_BLOCK_THREADS in the CUDA source to respect its launch bound.
+#[cfg(feature = "native")]
+const FT_FUSED_BLOCK_THREADS: u32 = BLOCK_DIM / 4;
+
+/// Rounding blocks to a multiple of `ft_out / gcd(ft_out, BLOCK_DIM)` makes the stride
+/// (blocks × BLOCK_DIM elements) a multiple of `ft_out`, keeping each lane on its column.
+#[cfg(feature = "native")]
+pub(super) fn ft_fused_launch_config(
+    n: usize,
+    ft_out: usize,
+) -> Result<LaunchConfig, Box<dyn std::error::Error>> {
+    if ft_out == 0 || !ft_out.is_multiple_of(4) || !n.is_multiple_of(4) {
+        return Err(
+            "fused FT optimizer requires a positive width and range length divisible by 4".into(),
+        );
+    }
+    let block = BLOCK_DIM as usize;
+    let (mut a, mut b) = (ft_out, block);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let unit = ft_out / a;
+    let blocks = n
+        .div_ceil(block * FT_FUSED_ELEMENTS_PER_THREAD)
+        .div_ceil(unit)
+        * unit;
+    Ok(LaunchConfig {
+        grid_dim: (blocks as u32, 1, 1),
+        block_dim: (FT_FUSED_BLOCK_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
+/// Block shape of `ft_post_grad_from_l1*`: each thread walks this many bucket-sorted rows of one
+/// column, reloading its L1 weights only when the bucket changes. At most `kFtPostL1MaxRows` in
+/// the CUDA source (the rows staged in shared memory).
+#[cfg(feature = "native")]
+const FT_POST_FROM_L1_ROWS_PER_BLOCK: usize = 64;
+#[cfg(feature = "native")]
+const FT_POST_FROM_L1_COLUMNS_PER_BLOCK: usize = 128;
+/// `kFtPostL1MaxOutputs` in the CUDA source.
+const FT_POST_FROM_L1_MAX_OUTPUTS: usize = 32;
+
+/// Whether the FT activation backward recomputes the L1 input gradient itself
+/// (`ft_post_grad_from_l1*`) instead of reading it from `dcombined_from_l1*`.
+fn l1_input_gradient_fused(l1_out: usize) -> bool {
+    cfg!(feature = "native") && l1_out <= FT_POST_FROM_L1_MAX_OUTPUTS
+}
+
+/// Launch shape for the `gather_and_sum_per_feature*` kernels: block `x` spans columns, block `y`
+/// spans features and the grid's `y` walks column slices. Blocks sweep every feature for one
+/// column slice before the next, so a slice narrow enough for the gradient rows of the positions
+/// in flight to stay in L2 cuts DRAM traffic; on the native backend that slice is 256 bytes of a
+/// row, with several features per block so the narrow block still fills the SM. The native f16
+/// kernel covers its 128-column slice with 64 threads, 2 columns each (it derives that from the
+/// grid). The cuda-oxide kernels index features by `blockIdx.x` alone and keep one feature per
+/// 128-column block.
+fn ft_gather_launch_config(ft_in: usize, ft_out: usize, half_gradient: bool) -> LaunchConfig {
+    let (threads, features, slice) = if cfg!(feature = "native") {
+        if half_gradient {
+            (64, 2, 128)
+        } else {
+            (64, 4, 64)
+        }
+    } else {
+        (128, 1, 128)
+    };
+    debug_assert!(ft_out.is_multiple_of(slice));
+    LaunchConfig {
+        grid_dim: (ft_in.div_ceil(features) as u32, (ft_out / slice) as u32, 1),
+        block_dim: (threads as u32, features as u32, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+#[cfg(feature = "native")]
+pub(super) fn partial_ft_forward_wide_eligible(rows: usize, width: usize) -> bool {
+    // Each eight-column access must fit on one side of both packed half-width boundaries.
+    rows.is_multiple_of(16) && width.is_multiple_of(16)
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartialGather {
+    Row,
+    Tile,
+}
+
+#[cfg(feature = "native")]
+impl PartialGather {
+    fn at_start(rows: usize, width: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        match std::env::var("TATARA_PARTIAL_GATHER").as_deref() {
+            Ok("row") => Ok(Self::Row),
+            Ok("tile") => Ok(Self::Tile),
+            Ok("auto") | Err(std::env::VarError::NotPresent) => {
+                // On an RTX 5090 the row walk wins up to FT 3072 + Threat 1024 (its column tiles stay in
+                // L2) and the tiled launch wins from FT 4096 + Threat 1408 up; narrow-L2 GPUs favor
+                // the tiled launch earlier.
+                const TILE_MIN_COMBINED_WIDTH: usize = 5120;
+                Ok(if rows + width >= TILE_MIN_COMBINED_WIDTH {
+                    Self::Tile
+                } else {
+                    Self::Row
+                })
+            }
+            _ => Err("TATARA_PARTIAL_GATHER must be auto, row, or tile".into()),
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartialFold {
+    Fused,
+    Separate,
+}
+
+#[cfg(feature = "native")]
+impl PartialFold {
+    fn at_start() -> Result<Self, Box<dyn std::error::Error>> {
+        match std::env::var("TATARA_PARTIAL_FOLD").as_deref() {
+            Ok("fused") | Err(std::env::VarError::NotPresent) => Ok(Self::Fused),
+            Ok("separate") => Ok(Self::Separate),
+            _ => Err("TATARA_PARTIAL_FOLD must be fused or separate".into()),
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+pub(super) fn partial_ft_virtual_rows(
+    base_rows: usize,
+    piece_inputs: usize,
+    pair_starts: &[u32],
+) -> Vec<u32> {
+    // A row lookup avoids repeating the fold's pair search for each optimizer column tile.
+    (0..base_rows)
+        .map(|row| (row % piece_inputs) as u32)
+        .chain(
+            pair_starts
+                .windows(2)
+                .enumerate()
+                .flat_map(|(pair, bounds)| {
+                    std::iter::repeat_n(pair as u32, (bounds[1] - bounds[0]) as usize)
+                }),
+        )
+        .collect()
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn partial_ft_gather_row_config(
+    base: usize,
+    threats: usize,
+    rows: usize,
+    width: usize,
+) -> Result<LaunchConfig, std::num::TryFromIntError> {
+    const THREADS: u32 = 64;
+    let tile_width = (2 * THREADS) as usize;
+    let blocks = base * rows.div_ceil(tile_width) + threats * width.div_ceil(tile_width);
+    Ok(LaunchConfig {
+        grid_dim: (u32::try_from(blocks)?, 1, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn partial_ft_gather_tile_config(features: usize, width: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (features.div_ceil(2) as u32, width.div_ceil(128) as u32, 1),
+        block_dim: (64, 2, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+#[cfg(feature = "native")]
+impl GpuTrainer {
+    /// Whether this step updates FT weights with `ft_fused_optimizer_step` instead of the
+    /// separate norm-loss / RAdam / lookahead / fold launches. Precision-diagnostic steps keep
+    /// the separate path because they record per-element optimizer internals, and the PSQT
+    /// shortcut keeps it because its fold shares `launch_ft_fold`. `step` is the post-increment
+    /// step count the optimizer runs under.
+    fn ft_fused_optimizer_applies(&self, step: u64) -> bool {
+        let diagnostic_step = self
+            .precision_diagnostic
+            .as_ref()
+            .is_some_and(|d| d.steps.contains(&step));
+        let width = self.feature_set.threat_width(self.ws.ft_out);
+        !self.freeze_ft
+            && !diagnostic_step
+            && (!self.partial_threat()
+                || (width.is_multiple_of(8) && self.ws.ft_out.is_multiple_of(4)))
+            && self.psqt.is_none()
+            && !self.ft_fused_optimizer_disabled
+    }
+
+    fn partial_fold_fused(&self) -> bool {
+        self.partial_fold == PartialFold::Fused && self.partial_ft_w_h.is_some()
+    }
+
+    /// Leaves the per-column FT norms for this fused step in `ft_norms` and zeroes
+    /// `ft_norm_sums` for the kernel to accumulate into. The norms come from the squared sums of
+    /// the previous fused step when they describe the current weights, otherwise from a reduce
+    /// pass over `ft_w`.
+    fn prepare_ft_fused_norms(&mut self, ft_out: usize) -> Result<(), Box<dyn std::error::Error>> {
+        if self.ft_norm_sums_current {
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation (いずれも `ft_out` 要素)。
+                cuda_launch! {
+                    kernel: norm_loss_finalize_f64,
+                    stream: self.stream, module: self.module,
+                    config: cfg_1d(ft_out),
+                    args: [slice(self.ft_norm_sums), slice_mut(self.ft_norms), ft_out as u32]
+                }
+            }?;
+        } else if self.partial_threat() {
+            self.launch_partial_ft_norms(&self.ft_norms)?;
+        } else {
+            let rows = self.feature_set.train_ft_in();
+            memset_zero(&self.stream, &self.ft_norms)?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: norm_loss_reduce,
+                    stream: self.stream, module: self.module,
+                    config: cfg_norm_loss_reduce(ft_out, rows),
+                    args: [slice(self.ft_w), slice(self.ft_norms),
+                           ft_out as u32, 1u32, ft_out as u32, rows as u32]
+                }
+            }?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: norm_loss_finalize,
+                    stream: self.stream, module: self.module,
+                    config: cfg_1d(ft_out),
+                    args: [slice_mut(self.ft_norms), ft_out as u32]
+                }
+            }?;
+        }
+        memset_zero(&self.stream, &self.ft_norm_sums)?;
+        Ok(())
+    }
+
+    /// Marks the FT rows either perspective uses in this batch in `ws.ft_active_rows`.
+    fn mark_ft_active_rows(&self, b: usize) -> Result<(), Box<dyn std::error::Error>> {
+        memset_zero(&self.stream, &self.ws.ft_active_rows)?;
+        let max_active = self.ws.max_active;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。index 列は
+            // `b * max_active` 要素、`ft_active_rows` は `ft_in` 要素で、範囲外 feature は
+            // kernel が捨てる。
+            cuda_launch! {
+                kernel: mark_active_feature_rows,
+                stream: self.stream, module: self.module, config: cfg_1d(b * max_active),
+                args: [slice(self.ws.stm_idx_dev), slice(self.ws.nstm_idx_dev),
+                       slice(self.ws.nnz_dev), slice(self.ws.ft_active_rows),
+                       b as u32, max_active as u32, self.ws.ft_in as u32]
+            }
+        }?;
+        Ok(())
+    }
+
+    fn launch_ft_gradient_tiles(
+        &self,
+        b: usize,
+        perspective: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (indices, gradient) = if perspective == 0 {
+            (&self.ws.stm_idx_dev, &self.ws.dft_stm_out)
+        } else {
+            (&self.ws.nstm_idx_dev, &self.ws.dft_nstm_out)
+        };
+        let order_base = (perspective * b) as u32;
+        let tiles = b.div_ceil(16) as u32;
+        // SAFETY: each tile emits at most its positions * 40 entries into batch * 40
+        // scratch, and ceil(b / 16) <= ft_in bounds counts. ft_order holds both
+        // permutations, with nstm positions offset by b.
+        unsafe {
+            cuda_launch! {
+                kernel: ft_gradient_tiles_pack,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (tiles, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(indices), slice(self.ws.nnz_dev), slice(self.ws.ft_order),
+                       slice(self.ws.feat_positions), slice(self.ws.ft_tile_masks),
+                       slice(self.ws.feat_counts), b as u32, order_base, self.ws.ft_in as u32]
+            }
+        }?;
+        // SAFETY: the pack launch bounds IDs by ft_in and masks by 16 positions;
+        // each gradient has b * ft_out elements, and all buffers outlive the stream.
+        unsafe {
+            cuda_launch! {
+                kernel: ft_gradient_tiles_sum,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (tiles, self.ws.ft_out.div_ceil(128) as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(gradient), slice(self.ws.ft_order), slice(self.ws.feat_positions),
+                       slice(self.ws.ft_tile_masks), slice(self.ws.feat_counts),
+                       slice(self.ft_w_grad), b as u32, self.ws.ft_out as u32, order_base]
+            }
+        }?;
+        Ok(())
+    }
+
+    /// Builds `ws.ft_order`: the batch's positions grouped by stm king bucket in `[0, b)` and by
+    /// nstm king bucket in `[b, 2b)` (the latter stored as `b + position`). The order within a
+    /// bucket depends on atomic ranking, which only changes scheduling of the forward gather,
+    /// never its per-position result.
+    fn build_ft_forward_order(&self, b: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let king_buckets = self.feature_set.king_buckets();
+        let king_stride = self.feature_set.piece_inputs()
+            * self
+                .feature_set
+                .effect_bucket_config()
+                .map_or(1, |config| config.nb);
+        let bins = 2 * king_buckets;
+        memset_zero(&self.stream, &self.ws.ft_order_counts)?;
+        memset_zero(&self.stream, &self.ws.ft_order_write_ctr)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。index 列は
+            // `b * max_active` 要素、key 列は `2 * b` 要素。
+            cuda_launch! {
+                kernel: ft_king_group_keys,
+                stream: self.stream, module: self.module, config: cfg_1d(2 * b),
+                args: [slice(self.ws.stm_idx_dev), slice(self.ws.nstm_idx_dev),
+                       slice(self.ws.nnz_dev), slice(self.ws.ft_order_keys),
+                       b as u32, self.ws.max_active as u32,
+                       king_stride as u32, king_buckets as u32]
+            }
+        }?;
+        unsafe {
+            // SAFETY: 同上。key は `[0, 2 * king_buckets)` に収まり、histogram は
+            // `2 * king_buckets + 1` 要素 (末尾は範囲外 key 用で常に 0)。
+            cuda_launch! {
+                kernel: count_buckets,
+                stream: self.stream, module: self.module, config: cfg_1d(2 * b),
+                args: [slice(self.ws.ft_order_keys), slice(self.ws.ft_order_counts),
+                       (2 * b) as u32, bins as u32]
+            }
+        }?;
+        unsafe {
+            // SAFETY: 同上 (single-thread scan、offset は histogram と同じ長さ)。
+            cuda_launch! {
+                kernel: exclusive_scan_aligned,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(self.ws.ft_order_counts), slice(self.ws.ft_order_offsets),
+                       (bins + 1) as u32, 1_u32]
+            }
+        }?;
+        unsafe {
+            // SAFETY: 同上。align 1 の offset なので書き込み先は `[0, 2 * b)` に収まる。
+            cuda_launch! {
+                kernel: scatter_bucket_perm,
+                stream: self.stream, module: self.module, config: cfg_1d(2 * b),
+                args: [slice(self.ws.ft_order_keys), slice(self.ws.ft_order_offsets),
+                       slice(self.ws.ft_order_write_ctr), slice(self.ws.ft_order),
+                       slice(self.ws.ft_order_sorted_keys), (2 * b) as u32, bins as u32]
+            }
+        }?;
+        Ok(())
+    }
+
+    /// FT forward for both perspectives in the king-grouped order of `ws.ft_order`, writing the
+    /// same activations as `sparse_ft_forward*` would.
+    fn launch_ft_forward_ordered(&mut self, b: usize) -> Result<(), Box<dyn std::error::Error>> {
+        if self.partial_threat() {
+            return self.launch_partial_ft_forward(b);
+        }
+        self.build_ft_forward_order(b)?;
+        let ft_out = self.ws.ft_out;
+        let (b_u32, ft_out_u32) = (b as u32, ft_out as u32);
+        let (ft_in, max_active) = (self.ws.ft_in as u32, self.ws.max_active as u32);
+        let wide = self.feature_set.threat_profile().is_some() && ft_out.is_multiple_of(8);
+        let config = cfg_1d(b * ft_out / 4);
+        for (perspective, order_base) in [(0, 0_u32), (1, b_u32)] {
+            let indices = if perspective == 0 {
+                &self.ws.stm_idx_dev
+            } else {
+                &self.ws.nstm_idx_dev
+            };
+            if self.ft_fp16_out {
+                let ft_w_h = self
+                    .ft_w_h
+                    .as_ref()
+                    .expect("ft_w_h is Some when ft_fp16 is enabled");
+                let output = if perspective == 0 {
+                    &self.ws.ft_stm_out_h
+                } else {
+                    &self.ws.ft_nstm_out_h
+                }
+                .as_ref()
+                .expect("FT f16 activations are allocated when ft_fp16_out is enabled");
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。`ft_order` の
+                    // `[order_base, order_base + b)` は `order_base + [0, b)` の並べ替え。
+                    // The wider launch also needs rows aligned to eight halves.
+                    if wide {
+                        cuda_launch! {
+                            kernel: sparse_ft_forward_fp16_out_ordered_wide,
+                            stream: self.stream, module: self.module, config: cfg_1d(b * ft_out / 8),
+                            args: [slice(ft_w_h), slice(indices), slice(self.ws.nnz_dev),
+                                   slice(self.ws.ft_order), slice(output), order_base,
+                                   b_u32, ft_out_u32, ft_in, max_active]
+                        }
+                    } else {
+                        cuda_launch! {
+                            kernel: sparse_ft_forward_fp16_out_ordered,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [slice(ft_w_h), slice(indices), slice(self.ws.nnz_dev),
+                                   slice(self.ws.ft_order), slice(output), order_base,
+                                   b_u32, ft_out_u32, ft_in, max_active]
+                        }
+                    }
+                }?;
+            } else {
+                let output = if perspective == 0 {
+                    &self.ws.ft_stm_out
+                } else {
+                    &self.ws.ft_nstm_out
+                };
+                if self.ft_fp16 {
+                    let ft_w_h = self
+                        .ft_w_h
+                        .as_ref()
+                        .expect("ft_w_h is Some when ft_fp16 is enabled");
+                    unsafe {
+                        // SAFETY: 同上。
+                        cuda_launch! {
+                            kernel: sparse_ft_forward_fp16_ordered,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [slice(ft_w_h), slice(indices), slice(self.ws.nnz_dev),
+                                   slice(self.ws.ft_order), slice(output), order_base,
+                                   b_u32, ft_out_u32, ft_in, max_active]
+                        }
+                    }?;
+                } else {
+                    // factorizer 有効時は畳み込み済み comb (`ft_w_fold32`)、無効時は master。
+                    let ft_w_fwd = self.ft_w_fold32.as_ref().unwrap_or(&self.ft_w);
+                    unsafe {
+                        // SAFETY: 同上。
+                        cuda_launch! {
+                            kernel: sparse_ft_forward_ordered,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [slice(ft_w_fwd), slice(indices), slice(self.ws.nnz_dev),
+                                   slice(self.ws.ft_order), slice(output), order_base,
+                                   b_u32, ft_out_u32, ft_in, max_active]
+                        }
+                    }?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// FP32 L1 shared-weight input gradient `output[b, ft_out] = dl1_total @ l1_shared_weight`
+    /// with `dense_mm_bwd_input_tiled_wide` (`ft_out` is a multiple of 128).
+    fn launch_l1_shared_bwd_input_wide(
+        &self,
+        b: usize,
+        output: &DeviceBuffer<f32>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (ft_out, l1_out) = (self.ws.ft_out, self.ws.l1_out);
+        debug_assert!(ft_out.is_multiple_of(64) && b.is_multiple_of(16));
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。`output` は
+            // `b * ft_out`、`dl1_total` は `b * l1_out`、weight は `ft_out * l1_out` 要素以上。
+            cuda_launch! {
+                kernel: dense_mm_bwd_input_tiled_wide,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (((b / 16) * (ft_out / 64)) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(self.ws.dl1_total), slice(self.l1_shared_weight), slice(output),
+                       b as u32, ft_out as u32, l1_out as u32]
+            }
+        }?;
+        Ok(())
+    }
+
+    /// Runs the wide and the narrow L1 shared input-gradient kernels on the last step's
+    /// `dl1_total`, returning both outputs as bit patterns.
+    #[cfg(test)]
+    pub(crate) fn l1_shared_bwd_input_bits_for_test(
+        &self,
+        b: usize,
+    ) -> Result<(Vec<u32>, Vec<u32>), Box<dyn std::error::Error>> {
+        let (ft_out, l1_out) = (self.ws.ft_out, self.ws.l1_out);
+        let wide = DeviceBuffer::<f32>::zeroed(&self.stream, b * ft_out)?;
+        let narrow = DeviceBuffer::<f32>::zeroed(&self.stream, b * ft_out)?;
+        self.launch_l1_shared_bwd_input_wide(b, &wide)?;
+        unsafe {
+            // SAFETY: 同上 (`dense_mm_bwd_input_tiled` は 16 入力の tile)。
+            cuda_launch! {
+                kernel: dense_mm_bwd_input_tiled,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (((b / 16) * (ft_out / 16)) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(self.ws.dl1_total), slice(self.l1_shared_weight), slice(narrow),
+                       b as u32, ft_out as u32, l1_out as u32]
+            }
+        }?;
+        let bits = |buffer: &DeviceBuffer<f32>| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+            Ok(buffer
+                .to_host_vec(&self.stream)?
+                .iter()
+                .map(|v| v.to_bits())
+                .collect())
+        };
+        Ok((bits(&wide)?, bits(&narrow)?))
+    }
+
+    /// Runs the f16 sparse-backward gather kernels (overwrite, active overwrite, add) on the last
+    /// backward's nstm inverse index and gradients, once with the production launch shape and
+    /// once with one column per thread, each starting from the same nonzero pattern.
+    #[cfg(test)]
+    pub(crate) fn ft_gather_fp16_shapes_for_test(
+        &self,
+    ) -> Result<Vec<BitsCompareTestState>, Box<dyn std::error::Error>> {
+        let (ft_in, ft_out) = (self.ws.ft_in, self.ws.ft_out);
+        let dft = self
+            .ws
+            .dft_nstm_out_h
+            .as_ref()
+            .ok_or("ft_fp16_out is disabled")?;
+        let production = ft_gather_launch_config(ft_in, ft_out, true);
+        let one_column = LaunchConfig {
+            grid_dim: (ft_in as u32, (ft_out / 128) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let scale = 0.75_f32;
+        // Rows the kernels skip or add to keep this pattern, so both launches start equal.
+        let sentinel: Vec<f32> = (0..ft_in * ft_out)
+            .map(|i| (i % 7) as f32 * 0.125 - 0.25)
+            .collect();
+        let mut results = Vec::new();
+        for variant in 0..3 {
+            let mut bits = Vec::new();
+            for config in [production, one_column] {
+                let grad = DeviceBuffer::from_host(&self.stream, &sentinel)?;
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // 直後の読み出し (stream 同期) まで生存する device allocation。
+                unsafe {
+                    match variant {
+                        0 => cuda_launch! {
+                            kernel: gather_and_sum_per_feature_overwrite_fp16,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [slice(dft), slice(self.ws.feat_positions),
+                                   slice(self.ws.feat_offsets), slice(grad),
+                                   ft_in as u32, ft_out as u32, scale]
+                        },
+                        1 => cuda_launch! {
+                            kernel: gather_and_sum_per_feature_overwrite_fp16_active,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [slice(dft), slice(self.ws.feat_positions),
+                                   slice(self.ws.feat_offsets), slice(grad),
+                                   slice(self.ws.ft_active_rows), ft_in as u32, ft_out as u32,
+                                   scale]
+                        },
+                        _ => cuda_launch! {
+                            kernel: gather_and_sum_per_feature_add_fp16,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [slice(dft), slice(self.ws.feat_positions),
+                                   slice(self.ws.feat_offsets), slice(grad),
+                                   ft_in as u32, ft_out as u32, scale]
+                        },
+                    }
+                }?;
+                bits.push(
+                    grad.to_host_vec(&self.stream)?
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            let one = bits.pop().expect("two launches");
+            let prod = bits.pop().expect("two launches");
+            let changed = one
+                .iter()
+                .zip(&sentinel)
+                .filter(|&(&got, &initial)| got != initial.to_bits())
+                .count();
+            results.push((prod, one, changed));
+        }
+        Ok(results)
+    }
+
+    /// FT activation backward for both perspectives with the L1 input gradient recomputed from
+    /// `dl1_total_sorted` and the L1 / L1-shared weights (`ft_post_grad_from_l1{,_fp16}`).
+    #[cfg(feature = "native")]
+    fn launch_ft_post_grad_from_l1(
+        &mut self,
+        b: usize,
+        dft_scale: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ft_out = self.ws.ft_out;
+        let l1_out = self.ws.l1_out;
+        let padded_b = padded_sort_batch(b, self.num_buckets);
+        let config = LaunchConfig {
+            grid_dim: (
+                (ft_out / 2).div_ceil(FT_POST_FROM_L1_COLUMNS_PER_BLOCK) as u32,
+                padded_b.div_ceil(FT_POST_FROM_L1_ROWS_PER_BLOCK) as u32,
+                1,
+            ),
+            block_dim: (FT_POST_FROM_L1_COLUMNS_PER_BLOCK as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_per_block = FT_POST_FROM_L1_ROWS_PER_BLOCK as u32;
+        let num_buckets = self.num_buckets as u32;
+        for (perspective, offset) in [(0, 0_u32), (1, (ft_out / 2) as u32)] {
+            if self.ft_fp16_out {
+                let (output, gradient) = if perspective == 0 {
+                    (&self.ws.ft_stm_out_h, &self.ws.dft_stm_out_h)
+                } else {
+                    (&self.ws.ft_nstm_out_h, &self.ws.dft_nstm_out_h)
+                };
+                let output = output.as_ref().expect("f16 FT activations");
+                let gradient = gradient.as_ref().expect("f16 FT activation gradients");
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。permutation と
+                    // sorted bucket は `padded_b` 要素で、非負の permutation 値は `b` 未満の行。
+                    cuda_launch! {
+                        kernel: ft_post_grad_from_l1_fp16,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(self.ws.dl1_total_sorted), slice(self.ws.bucket_perm_dev),
+                               slice(self.ws.bucket_idx_sorted_dev), slice(self.l1_w),
+                               slice(self.l1_shared_weight), slice(output), slice(self.ft_b),
+                               slice(gradient), slice(self.ft_b_grad), slice(self.fp16_clamp_counter),
+                               padded_b as u32, ft_out as u32, l1_out as u32, num_buckets, offset,
+                               rows_per_block, FT_POST_SCALE, dft_scale]
+                    }
+                }?;
+            } else {
+                let (output, gradient) = if perspective == 0 {
+                    (&self.ws.ft_stm_out, &self.ws.dft_stm_out)
+                } else {
+                    (&self.ws.ft_nstm_out, &self.ws.dft_nstm_out)
+                };
+                unsafe {
+                    // SAFETY: 同上。
+                    cuda_launch! {
+                        kernel: ft_post_grad_from_l1,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(self.ws.dl1_total_sorted), slice(self.ws.bucket_perm_dev),
+                               slice(self.ws.bucket_idx_sorted_dev), slice(self.l1_w),
+                               slice(self.l1_shared_weight), slice(output), slice(self.ft_b),
+                               slice(gradient), slice(self.ft_b_grad),
+                               padded_b as u32, ft_out as u32, l1_out as u32, num_buckets, offset,
+                               rows_per_block, FT_POST_SCALE]
+                    }
+                }?;
+            }
+        }
+        if self.ft_fp16_out {
+            self.fp16_clamp_elems_written = self
+                .fp16_clamp_elems_written
+                .saturating_add(2_u64 * b as u64 * ft_out as u64);
+        }
+        Ok(())
+    }
+
+    /// The last backward's L1 (bucket) input gradient in original row order, `b * ft_out` values.
+    /// When `ft_post_grad_from_l1*` recomputed it in place, it is materialized here with
+    /// `dense_mm_bwd_input_bucket_tiled_sorted_scatter`.
+    #[cfg(test)]
+    pub(crate) fn l1_input_gradient_for_test(
+        &self,
+        b: usize,
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let (ft_out, l1_out) = (self.ws.ft_out, self.ws.l1_out);
+        if !l1_input_gradient_fused(l1_out) {
+            return Ok(self.ws.dcombined_from_l1.to_host_vec(&self.stream)?[..b * ft_out].to_vec());
+        }
+        let padded_b = padded_sort_batch(b, self.num_buckets);
+        let gradient = DeviceBuffer::<f32>::zeroed(&self.stream, b * ft_out)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: dense_mm_bwd_input_bucket_tiled_sorted_scatter,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: ((ft_out / 16) as u32, (padded_b / 16) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(self.ws.dl1_total_sorted), slice(self.l1_w),
+                       slice(self.ws.bucket_idx_sorted_dev), slice(self.ws.bucket_perm_dev),
+                       slice(gradient), padded_b as u32, ft_out as u32, l1_out as u32,
+                       self.num_buckets as u32]
+            }
+        }?;
+        Ok(gradient.to_host_vec(&self.stream)?)
+    }
+
+    #[cfg(test)]
+    fn combined_original_order_for_test(
+        &self,
+        b: usize,
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let sorted = self.ws.combined_sorted.to_host_vec(&self.stream)?;
+        let perm = self.ws.bucket_perm_dev.to_host_vec(&self.stream)?;
+        let dim = self.ws.ft_out;
+        let mut original = vec![0.0; b * dim];
+        for (row, &src) in perm
+            .iter()
+            .take(padded_sort_batch(b, self.num_buckets))
+            .enumerate()
+        {
+            if src >= 0 {
+                original[src as usize * dim..][..dim].copy_from_slice(&sorted[row * dim..][..dim]);
+            }
+        }
+        Ok(original)
+    }
+
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn ft_post_sorted_reference_bits_for_test(
+        &self,
+        b: usize,
+    ) -> Result<BitsCompareTestState, Box<dyn std::error::Error>> {
+        let dim = self.ws.ft_out;
+        let reference = DeviceBuffer::<f32>::zeroed(&self.stream, b * dim)?;
+        // SAFETY: FT activations have b * dim cells in the selected precision; bias has dim
+        // cells and reference owns b * dim output cells on the same stream.
+        unsafe {
+            if self.ft_fp16_out {
+                cuda_launch! {
+                    kernel: ft_post_perspective_fwd_fp16,
+                    stream: self.stream, module: self.module,
+                    config: cfg_1d(b * dim),
+                    args: [slice(self.ws.ft_stm_out_h.as_ref().unwrap()),
+                        slice(self.ws.ft_nstm_out_h.as_ref().unwrap()), slice(self.ft_b),
+                        slice_mut(reference), b as u32, dim as u32, FT_POST_SCALE]
+                }
+            } else {
+                cuda_launch! {
+                    kernel: ft_post_perspective_fwd,
+                    stream: self.stream, module: self.module,
+                    config: cfg_1d(b * dim),
+                    args: [slice(self.ws.ft_stm_out), slice(self.ws.ft_nstm_out), slice(self.ft_b),
+                        slice_mut(reference), b as u32, dim as u32, FT_POST_SCALE]
+                }
+            }
+        }?;
+        let sorted = self.ws.combined_sorted.to_host_vec(&self.stream)?;
+        let perm = self.ws.bucket_perm_dev.to_host_vec(&self.stream)?;
+        let inverse = self.ws.bucket_inverse_perm_dev.to_host_vec(&self.stream)?;
+        let mut seen = vec![false; b];
+        let mut padding = 0;
+        for (row, &original) in perm
+            .iter()
+            .take(padded_sort_batch(b, self.num_buckets))
+            .enumerate()
+        {
+            if original < 0 {
+                padding += 1;
+                assert!(sorted[row * dim..][..dim].iter().all(|&v| v.to_bits() == 0));
+            } else {
+                let original = original as usize;
+                assert!(original < b && !seen[original]);
+                seen[original] = true;
+                assert_eq!(inverse[original], row as i32);
+            }
+        }
+        assert!(padding > 0 && seen.iter().all(|&v| v));
+        let production = self.combined_original_order_for_test(b)?;
+        let reference = reference.to_host_vec(&self.stream)?;
+        let nonzero = production.iter().filter(|&&v| v != 0.0).count();
+        Ok((
+            production.iter().map(|v| v.to_bits()).collect(),
+            reference.iter().map(|v| v.to_bits()).collect(),
+            nonzero,
+        ))
+    }
+
+    /// The last forward's `l1_total`, and a host recomputation that adds each term in ascending
+    /// input order with `f32::mul_add`: `(bias + x . w[bucket]) + ((x . shared_w) + shared bias)`,
+    /// with 0 for the bucket term of an invalid bucket. Returned as `(production bits, reference
+    /// bits, nonzero production cells)`.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn l1_total_sequential_reference_bits_for_test(
+        &self,
+        b: usize,
+    ) -> Result<BitsCompareTestState, Box<dyn std::error::Error>> {
+        let (ft_out, l1_out) = (self.ws.ft_out, self.ws.l1_out);
+        let x = self.combined_original_order_for_test(b)?;
+        let w = self.l1_w.to_host_vec(&self.stream)?;
+        let bias = self.l1_b.to_host_vec(&self.stream)?;
+        let shared_w = self.l1_shared_weight.to_host_vec(&self.stream)?;
+        let shared_bias = self.l1_shared_bias.to_host_vec(&self.stream)?;
+        let buckets = self.ws.bucket_idx_dev.to_host_vec(&self.stream)?;
+        let production = self.ws.l1_total.to_host_vec(&self.stream)?[..b * l1_out].to_vec();
+        let mut reference = Vec::with_capacity(b * l1_out);
+        for row in 0..b {
+            let x = &x[row * ft_out..(row + 1) * ft_out];
+            let bucket = usize::try_from(buckets[row])
+                .ok()
+                .filter(|&g| g < self.num_buckets);
+            for o in 0..l1_out {
+                let bucket_term = bucket.map_or(0.0_f32, |g| {
+                    let w = &w[(g * l1_out + o) * ft_out..][..ft_out];
+                    x.iter()
+                        .zip(w)
+                        .fold(bias[g * l1_out + o], |acc, (&xi, &wi)| xi.mul_add(wi, acc))
+                });
+                let shared = x.iter().enumerate().fold(0.0_f32, |acc, (k, &xi)| {
+                    xi.mul_add(shared_w[k * l1_out + o], acc)
+                });
+                reference.push((bucket_term + (shared + shared_bias[o])).to_bits());
+            }
+        }
+        let nonzero = production.iter().filter(|&&v| v != 0.0).count();
+        Ok((
+            production.iter().map(|v| v.to_bits()).collect(),
+            reference,
+            nonzero,
+        ))
+    }
+
+    /// Recomputes the last backward's FT activation gradients with the materialized FP32 L1 input
+    /// gradient (`dense_mm_bwd_input_bucket_tiled_sorted_scatter` + `dense_mm_bwd_input_tiled_wide`,
+    /// then the per-element `ft_post_perspective_grad_fused{,_fp16}`) into scratch buffers,
+    /// returning `(production bits, reference bits, nonzero production cells)` with stm before
+    /// nstm.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn ft_post_grad_materialized_reference_bits_for_test(
+        &mut self,
+        b: usize,
+    ) -> Result<BitsCompareTestState, Box<dyn std::error::Error>> {
+        let (ft_out, l1_out) = (self.ws.ft_out, self.ws.l1_out);
+        let padded_b = padded_sort_batch(b, self.num_buckets);
+        let n = b * ft_out;
+        let from_l1 = DeviceBuffer::<f32>::zeroed(&self.stream, n)?;
+        let from_shared = DeviceBuffer::<f32>::zeroed(&self.stream, n)?;
+        self.launch_l1_shared_bwd_input_wide(b, &from_shared)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: dense_mm_bwd_input_bucket_tiled_sorted_scatter,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: ((ft_out / 16) as u32, (padded_b / 16) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(self.ws.dl1_total_sorted), slice(self.l1_w),
+                       slice(self.ws.bucket_idx_sorted_dev), slice(self.ws.bucket_perm_dev),
+                       slice(from_l1), padded_b as u32, ft_out as u32, l1_out as u32,
+                       self.num_buckets as u32]
+            }
+        }?;
+        let bias_grad = DeviceBuffer::<f32>::zeroed(&self.stream, ft_out)?;
+        let clamp = DeviceBuffer::<u64>::zeroed(&self.stream, 1)?;
+        let dft_scale = FT_DFT_FP16_BASE_SCALE * (b as f32);
+        let config = cfg_1d(n / 2);
+        let mut production = Vec::with_capacity(2 * n);
+        let mut reference = Vec::with_capacity(2 * n);
+        for (perspective, offset) in [(0, 0_u32), (1, (ft_out / 2) as u32)] {
+            if self.ft_fp16_out {
+                let (output, gradient) = if perspective == 0 {
+                    (&self.ws.ft_stm_out_h, &self.ws.dft_stm_out_h)
+                } else {
+                    (&self.ws.ft_nstm_out_h, &self.ws.dft_nstm_out_h)
+                };
+                let output = output.as_ref().ok_or("f16 FT activations")?;
+                let gradient = gradient.as_ref().ok_or("f16 FT activation gradients")?;
+                let scratch = DeviceBuffer::<f16>::zeroed(&self.stream, n)?;
+                unsafe {
+                    // SAFETY: 同上。
+                    cuda_launch! {
+                        kernel: ft_post_perspective_grad_fused_fp16,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(from_l1), slice(from_shared), slice(output), slice(self.ft_b),
+                               slice(scratch), slice(bias_grad), slice(clamp), b as u32,
+                               ft_out as u32, offset, ft_out as u32, FT_POST_SCALE, dft_scale]
+                    }
+                }?;
+                let bits =
+                    |buffer: &DeviceBuffer<f16>| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+                        Ok(buffer.to_host_vec(&self.stream)?[..n]
+                            .iter()
+                            .map(|v| u32::from(v.to_bits()))
+                            .collect())
+                    };
+                production.extend(bits(gradient)?);
+                reference.extend(bits(&scratch)?);
+            } else {
+                let (output, gradient) = if perspective == 0 {
+                    (&self.ws.ft_stm_out, &self.ws.dft_stm_out)
+                } else {
+                    (&self.ws.ft_nstm_out, &self.ws.dft_nstm_out)
+                };
+                let scratch = DeviceBuffer::<f32>::zeroed(&self.stream, n)?;
+                unsafe {
+                    // SAFETY: 同上。
+                    cuda_launch! {
+                        kernel: ft_post_perspective_grad_fused,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(from_l1), slice(from_shared), slice(output), slice(self.ft_b),
+                               slice(scratch), slice(bias_grad), b as u32, ft_out as u32, offset,
+                               ft_out as u32, FT_POST_SCALE]
+                    }
+                }?;
+                let bits =
+                    |buffer: &DeviceBuffer<f32>| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+                        Ok(buffer.to_host_vec(&self.stream)?[..n]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect())
+                    };
+                production.extend(bits(gradient)?);
+                reference.extend(bits(&scratch)?);
+            }
+        }
+        let changed = production
+            .iter()
+            .filter(|&&bits| bits & 0x7fff_ffff != 0)
+            .count();
+        Ok((production, reference, changed))
+    }
+
+    /// stm-side overwrite gather that skips rows outside `ws.ft_active_rows`.
+    fn launch_ft_stm_gather_active(
+        &self,
+        config: LaunchConfig,
+        dft_inv_scale: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (ft_in, ft_out) = (self.ws.ft_in as u32, self.ws.ft_out as u32);
+        if self.ft_fp16_out {
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: gather_and_sum_per_feature_overwrite_fp16_active,
+                    stream: self.stream, module: self.module, config: config,
+                    args: [slice(self.ws.dft_stm_out_h.as_ref()
+                               .expect("dft_stm_out_h is Some when ft_fp16_out is enabled")),
+                           slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                           slice(self.ft_w_grad), slice(self.ws.ft_active_rows),
+                           ft_in, ft_out, dft_inv_scale]
+                }
+            }?;
+        } else {
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: gather_and_sum_per_feature_overwrite_active,
+                    stream: self.stream, module: self.module, config: config,
+                    args: [slice(self.ws.dft_stm_out), slice(self.ws.feat_positions),
+                           slice(self.ws.feat_offsets), slice(self.ft_w_grad),
+                           slice(self.ws.ft_active_rows), ft_in, ft_out]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    /// Factorizer virtual-row gradient reduction that reads rows outside `ws.ft_active_rows`
+    /// as zero.
+    fn launch_ft_reduce_active(&self, ft_out: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let (bounds, piece_inputs, fold_mode) =
+            ft_factorize_host::fold_kernel_args(&self.feature_set);
+        let virtual_rows = self.feature_set.ft_factorize_virtual_rows();
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。勾配は train 形状、
+            // `ft_active_rows` は実行数 (`bounds` の上位 32 bit) と同じ長さ。
+            cuda_launch! {
+                kernel: ft_reduce_virtual_grad_active,
+                stream: self.stream, module: self.module, config: cfg_1d(virtual_rows * ft_out),
+                args: [slice(self.ft_w_grad), slice(self.ws.ft_active_rows),
+                       slice(self.threat_pair_starts), bounds, ft_out as u32, piece_inputs,
+                       fold_mode]
+            }
+        }?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ft_fused_optimizer_enabled_for_test(&mut self, enabled: bool) {
+        self.ft_fused_optimizer_disabled = !enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_step_count_for_test(&mut self, step_count: u64) {
+        self.step_count = step_count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_skip_optimizer_for_test(&mut self, skip: bool) {
+        self.skip_optimizer_for_test = skip;
+    }
+
+    /// FP32 FT activation gradients `(dft_stm, dft_nstm)` the last backward fed to the sparse
+    /// gather, `b * ft_out` each.
+    #[cfg(test)]
+    pub(crate) fn ft_output_grads_to_host_for_test(
+        &self,
+        b: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), Box<dyn std::error::Error>> {
+        let n = b * self.ws.ft_out;
+        Ok((
+            self.ws.dft_stm_out.to_host_vec(&self.stream)?[..n].to_vec(),
+            self.ws.dft_nstm_out.to_host_vec(&self.stream)?[..n].to_vec(),
+        ))
+    }
+
+    /// Runs the king-ordered FT forward and the unordered `sparse_ft_forward*` kernel on the
+    /// inputs of the last step, returning `(order, ordered bits, unordered bits)` with the stm
+    /// activations followed by the nstm ones.
+    #[cfg(test)]
+    pub(crate) fn ft_forward_orders_to_host_for_test(
+        &mut self,
+        b: usize,
+    ) -> Result<FtForwardOrderTestState, Box<dyn std::error::Error>> {
+        // Rows the ordered launch fails to write would otherwise still hold the last step's
+        // activations and compare equal.
+        memset_zero(&self.stream, &self.ws.ft_stm_out)?;
+        memset_zero(&self.stream, &self.ws.ft_nstm_out)?;
+        if let (Some(stm), Some(nstm)) = (&self.ws.ft_stm_out_h, &self.ws.ft_nstm_out_h) {
+            memset_zero(&self.stream, stm)?;
+            memset_zero(&self.stream, nstm)?;
+        }
+        if self.partial_threat() {
+            self.launch_partial_ft_forward(b)?;
+        } else {
+            self.launch_ft_forward_ordered(b)?;
+        }
+        let ft_out = self.ws.ft_out;
+        let n = b * ft_out;
+        let read_f32 =
+            |buffer: &DeviceBuffer<f32>| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+                Ok(buffer.to_host_vec(&self.stream)?[..n]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect())
+            };
+        let read_f16 =
+            |buffer: &DeviceBuffer<f16>| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+                Ok(buffer.to_host_vec(&self.stream)?[..n]
+                    .iter()
+                    .map(|v| u32::from(v.to_bits()))
+                    .collect())
+            };
+        let mut ordered = Vec::with_capacity(2 * n);
+        let mut unordered = Vec::with_capacity(2 * n);
+        let (b_u32, ft_out_u32) = (b as u32, ft_out as u32);
+        let (ft_in, max_active) = (self.ws.ft_in as u32, self.ws.max_active as u32);
+        for perspective in 0..2 {
+            let indices = if perspective == 0 {
+                &self.ws.stm_idx_dev
+            } else {
+                &self.ws.nstm_idx_dev
+            };
+            if self.ft_fp16_out {
+                let output = if perspective == 0 {
+                    &self.ws.ft_stm_out_h
+                } else {
+                    &self.ws.ft_nstm_out_h
+                };
+                ordered.extend(read_f16(output.as_ref().expect("f16 activations"))?);
+                let scratch = DeviceBuffer::<f16>::zeroed(&self.stream, n)?;
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // 直後の読み出し (stream 同期) まで生存する device allocation。
+                    cuda_launch! {
+                        kernel: sparse_ft_forward_fp16_out,
+                        stream: self.stream, module: self.module, config: cfg_1d(n / 4),
+                        args: [slice(self.ft_w_h.as_ref().expect("ft_w_h")), slice(indices),
+                               slice(self.ws.nnz_dev), slice(scratch),
+                               b_u32, ft_out_u32, ft_in, max_active]
+                    }
+                }?;
+                unordered.extend(read_f16(&scratch)?);
+            } else {
+                let output = if perspective == 0 {
+                    &self.ws.ft_stm_out
+                } else {
+                    &self.ws.ft_nstm_out
+                };
+                ordered.extend(read_f32(output)?);
+                let scratch = DeviceBuffer::<f32>::zeroed(&self.stream, n)?;
+                if let Some(ft_w_h) = self.ft_w_h.as_ref().filter(|_| self.ft_fp16) {
+                    unsafe {
+                        // SAFETY: 同上。
+                        cuda_launch! {
+                            kernel: sparse_ft_forward_fp16,
+                            stream: self.stream, module: self.module, config: cfg_1d(n / 4),
+                            args: [slice(ft_w_h), slice(indices), slice(self.ws.nnz_dev),
+                                   slice(scratch), b_u32, ft_out_u32, ft_in, max_active]
+                        }
+                    }?;
+                } else {
+                    let ft_w_fwd = self.ft_w_fold32.as_ref().unwrap_or(&self.ft_w);
+                    unsafe {
+                        // SAFETY: 同上。
+                        cuda_launch! {
+                            kernel: sparse_ft_forward,
+                            stream: self.stream, module: self.module, config: cfg_1d(n / 4),
+                            args: [slice(ft_w_fwd), slice(indices), slice(self.ws.nnz_dev),
+                                   slice(scratch), b_u32, ft_out_u32, ft_in, max_active]
+                        }
+                    }?;
+                }
+                unordered.extend(read_f32(&scratch)?);
+            }
+        }
+        let order = self.ws.ft_order.to_host_vec(&self.stream)?[..2 * b].to_vec();
+        Ok((order, ordered, unordered))
+    }
+
+    /// Per-column FT squared sums the last fused step accumulated for the current weights, or
+    /// `None` when the next fused step recomputes them with a reduce pass.
+    #[cfg(test)]
+    pub(crate) fn ft_fused_norm_sums_to_host_for_test(
+        &self,
+    ) -> Result<Option<Vec<f64>>, Box<dyn std::error::Error>> {
+        if !self.ft_norm_sums_current {
+            return Ok(None);
+        }
+        Ok(Some(self.ft_norm_sums.to_host_vec(&self.stream)?))
+    }
+
+    /// Device-side FT forward weights (FP16 mirror or factorizer comb, widened to `f32`) and
+    /// the FT gradient buffer, for comparing optimizer paths in tests.
+    #[cfg(test)]
+    pub(crate) fn ft_forward_state_to_host_for_test(
+        &self,
+    ) -> Result<FtForwardTestState, Box<dyn std::error::Error>> {
+        let forward = if let Some(half) = self.ft_w_h.as_ref().or(self.partial_ft_w_h.as_ref()) {
+            Some(
+                half.to_host_vec(&self.stream)?
+                    .into_iter()
+                    .map(|value| value as f32)
+                    .collect(),
+            )
+        } else if let Some(comb) = self.ft_w_fold32.as_ref() {
+            Some(comb.to_host_vec(&self.stream)?)
+        } else {
+            None
+        };
+        let mut grad = self.ft_w_grad.to_host_vec(&self.stream)?;
+        // Rows the last backward skipped hold stale values that the fused step read as zero.
+        if self.ft_grad_active_rows_only {
+            let active = self.ws.ft_active_rows.to_host_vec(&self.stream)?;
+            for (row, _) in active
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, live)| live == 0)
+            {
+                let (start, width) = self.feature_set.ft_row_layout(row, self.ws.ft_out);
+                grad[start..start + width].fill(0.0);
+            }
+        }
+        Ok((forward, grad))
+    }
+
+    /// Launches the fused FT update. With the factorizer, virtual rows are updated first and
+    /// real rows second, so the comb written by the second launch reads final virtual rows.
+    /// `norm_lr` is the scheduled LR the separate `norm_loss_apply` path uses.
+    fn launch_ft_fused_optimizer(
+        &mut self,
+        ft_out: usize,
+        norm_lr: f32,
+        step: FtFusedStep,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ft_factorize = self.feature_set.ft_factorize();
+        let train_n = self.feature_set.train_ft_weight_len(ft_out);
+        let real_n = self.feature_set.ft_weight_len(ft_out);
+        if ft_out == 0
+            || !ft_out.is_multiple_of(4)
+            || !real_n.is_multiple_of(4)
+            || !train_n.is_multiple_of(4)
+        {
+            return Err(
+                "fused FT optimizer requires a positive width and row boundaries divisible by 4"
+                    .into(),
+            );
+        }
+        let (bounds, piece_inputs, fold_mode) = if ft_factorize {
+            ft_factorize_host::fold_kernel_args(&self.feature_set)
+        } else {
+            (0, 0, 0)
+        };
+        let mut flags = 0;
+        if matches!(self.ft_w_m, MomentBuf::F16(_)) {
+            flags |= FT_FUSED_HALF_STATE;
+        }
+        let norm_factor = self.norm_loss_factor.unwrap_or(0.0);
+        if self.norm_loss_factor.is_some() {
+            flags |= FT_FUSED_NORM_LOSS | FT_FUSED_ACCUMULATE_NORMS;
+        }
+        if step.lookahead {
+            flags |= FT_FUSED_LOOKAHEAD;
+        }
+        if self.ft_grad_active_rows_only {
+            flags |= FT_FUSED_ACTIVE_ROWS;
+        }
+        let output_flags = if ft_factorize {
+            if self.ft_fp16 {
+                FT_FUSED_OUT_COMB_F16
+            } else {
+                FT_FUSED_OUT_COMB_F32
+            }
+        } else if self.ft_w_h.is_some() {
+            FT_FUSED_OUT_MIRROR_F16
+        } else {
+            0
+        };
+        let width = self.feature_set.threat_width(ft_out);
+        let piece_rows = self.feature_set.ft_in() - self.feature_set.threat_dims();
+        let real_piece_end = piece_rows * ft_out;
+        let virtual_piece_end = if ft_factorize {
+            real_n + self.feature_set.piece_inputs() * ft_out
+        } else {
+            real_n
+        };
+        let packed_output = if self.partial_fold_fused() {
+            FT_FUSED_OUT_PACKED_F16 | FT_FUSED_OUT_COMB_F16
+        } else {
+            0
+        };
+        let (piece_lr, threat_lr) = self.optim_groups.ft_row_learning_rates(step.lr);
+        // Each launch uses a uniform packed row width; virtual rows precede the real updates.
+        let ranges = if self.partial_threat() {
+            [
+                (real_n, virtual_piece_end, 0, ft_out, step.lr),
+                (virtual_piece_end, train_n, 0, width, step.lr),
+                (0, real_piece_end, packed_output, ft_out, piece_lr),
+                (real_piece_end, real_n, packed_output, width, threat_lr),
+            ]
+        } else {
+            let split = if self.optim_groups.ft_piece_lr_mult == self.optim_groups.threat_lr_mult {
+                real_n
+            } else {
+                real_piece_end
+            };
+            [
+                (real_n, train_n, 0, ft_out, step.lr),
+                (0, split, output_flags, ft_out, piece_lr),
+                (split, real_n, output_flags, ft_out, threat_lr),
+                (0, 0, 0, ft_out, step.lr),
+            ]
+        };
+        for (begin, end, out, row_width, row_lr) in ranges {
+            if begin == end {
+                continue;
+            }
+            let mut launch_flags = flags | out;
+            if begin >= real_n {
+                launch_flags &= !FT_FUSED_ACTIVE_ROWS;
+            }
+            let starts_at_threat = begin == real_piece_end && begin < real_n;
+            let active_row_base = if starts_at_threat {
+                piece_rows as u32
+            } else {
+                0
+            };
+            let packed_comb = out & FT_FUSED_OUT_PACKED_F16 != 0;
+            let fold_rows = if packed_comb && ft_factorize {
+                self.partial_ft_virtual_rows
+                    .as_ref()
+                    .expect("packed FT virtual rows")
+            } else {
+                &self.threat_pair_starts
+            };
+            let fold_bounds = if packed_comb && ft_factorize {
+                if starts_at_threat {
+                    virtual_piece_end as u64
+                } else {
+                    real_n as u64
+                }
+            } else {
+                bounds
+            };
+            // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
+            // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
+            // `out == 0`) receive a live buffer the kernel never touches.
+            macro_rules! launch {
+                ($m:expr, $v:expr, $forward:expr) => {{
+                    debug_assert!(self.ft_w.cu_deviceptr().is_multiple_of(16));
+                    debug_assert!(self.ft_w_grad.cu_deviceptr().is_multiple_of(16));
+                    debug_assert!(self.ft_w_slow.cu_deviceptr().is_multiple_of(16));
+                    let state_alignment = if flags & FT_FUSED_HALF_STATE != 0 { 8 } else { 16 };
+                    debug_assert!($m.cu_deviceptr().is_multiple_of(state_alignment));
+                    debug_assert!($v.cu_deviceptr().is_multiple_of(state_alignment));
+                    let output_alignment = if out == FT_FUSED_OUT_COMB_F32 { 16 } else { 8 };
+                    debug_assert!($forward.cu_deviceptr().is_multiple_of(output_alignment));
+                    unsafe {
+                        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                        // stream の完了を待つ同期点まで生存する device allocation。`[begin, end)` は
+                        // train 形状の `ft_w` / moment / grad / slow の範囲内で、forward output は
+                        // `out != 0` のとき `end` 以上の長さを持つ (comb は real 行、mirror は train 行)。
+                        // norm 系 buffer は `ft_out` 要素。cudaMalloc base pointers と 4 要素境界で
+                        // float4 / 4 x f16 が整列し、ft_out % 4 == 0 で vector は行を跨がない。
+                        cuda_launch! {
+                            kernel: ft_fused_optimizer_step,
+                            stream: self.stream, module: self.module,
+                            config: ft_fused_launch_config(end - begin, row_width)?,
+                            args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
+                                   slice_mut(self.ft_w_grad), slice_mut(self.ft_w_slow),
+                                   slice(self.ft_norms), slice_mut(self.ft_norm_sums),
+                                   slice(self.ws.ft_active_rows), active_row_base,
+                                   slice_mut($forward),
+                                   slice(fold_rows), fold_bounds, row_width as u32, ft_out as u32,
+                                   piece_inputs, fold_mode, begin as u64, end as u64,
+                                   norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
+                                   step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
+                                   W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
+                                   FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags]
+                        }
+                    }?
+                }};
+            }
+            macro_rules! with_forward {
+                ($m:expr, $v:expr) => {
+                    if packed_comb {
+                        let half = self.partial_ft_w_h.as_mut().expect("packed FP16 FT cache");
+                        launch!($m, $v, half)
+                    } else {
+                        match (out, self.ft_w_h.as_mut(), self.ft_w_fold32.as_mut()) {
+                            (FT_FUSED_OUT_COMB_F32, _, Some(comb)) => launch!($m, $v, comb),
+                            (FT_FUSED_OUT_MIRROR_F16 | FT_FUSED_OUT_COMB_F16, Some(half), _) => {
+                                launch!($m, $v, half)
+                            }
+                            (0, _, _) => launch!($m, $v, self.ft_w_slow),
+                            _ => unreachable!("fused FT output buffer matches the precision flags"),
+                        }
+                    }
+                };
+            }
+            match (&mut self.ft_w_m, &mut self.ft_w_v) {
+                (MomentBuf::F16(m), MomentBuf::F16(v)) => with_forward!(m, v),
+                (MomentBuf::F32(m), MomentBuf::F32(v)) => with_forward!(m, v),
+                _ => unreachable!("ft_w m and v moment buffers always share precision"),
+            }
+        }
+        if self.norm_loss_factor.is_some() {
+            self.ft_norm_sums_current = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn configure_precision_diagnostic(
+        &mut self,
+        ctx: &CudaContext,
+        steps: Vec<u64>,
+        count: usize,
+        seed: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.partial_threat() {
+            return Err("FT precision diagnostics require full Threat width".into());
+        }
+        self.precision_diagnostic = Some(crate::precision_diagnostics::Diagnostic::new(
+            &self.stream,
+            self.ft_w.len(),
+            steps,
+            count,
+            seed,
+        )?);
+        // Native zeroed allocations use the default stream rather than the compute stream.
+        ctx.synchronize()?;
+        Ok(())
+    }
+
+    fn precision_snapshot(&self, after: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let d = self
+            .precision_diagnostic
+            .as_ref()
+            .expect("configured diagnostic");
+        let mirror = self.ft_w_h.as_ref().unwrap_or(&d.dummy_mirror);
+        // SAFETY: indices are unique and bounded by the training FT allocation. Mirror reads
+        // are bounded by base_elements, and records has thirteen floats per sampled element.
+        unsafe {
+            cuda_launch! {
+                kernel: precision_snapshot,
+                stream: self.stream, module: self.module, config: cfg_1d(d.indices.len()),
+                args: [slice(self.ft_w), slice(mirror), slice(d.device_indices), slice(d.records),
+                    d.indices.len() as u32, (self.feature_set.ft_in() * self.ws.ft_out) as u32,
+                    i32::from(self.ft_w_h.is_some()), i32::from(after)]
+            }
+        }?;
+        Ok(())
+    }
+
+    fn precision_optimizer(
+        &self,
+        lr: f32,
+        step_size: f32,
+        denom: i32,
+        decay: f32,
+        beta1: f32,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(d) = self
+            .precision_diagnostic
+            .as_ref()
+            .filter(|d| d.steps.contains(&self.step_count))
+        else {
+            return Ok(false);
+        };
+        let optimizer_eps = self
+            .optimizer
+            .kernel_scalars(
+                self.step_count,
+                BETA2,
+                N_SMA_THRESHOLD,
+                EPS,
+                self.adam_bias_correction,
+            )
+            .2;
+        let mirror = self.ft_w_h.as_ref().unwrap_or(&d.dummy_mirror);
+        macro_rules! launch_precision {
+            ($m:expr, $v:expr) => {{
+                // SAFETY: indices are bounded by the FT buffers, and record capacity is
+                // thirteen floats per sample. All allocations remain live through readback.
+                unsafe {
+                    cuda_launch! {
+                        kernel: precision_radam_step,
+                        stream: self.stream, module: self.module, config: cfg_1d(self.ft_w.len()),
+                        args: [slice(self.ft_w), slice($m), slice($v), slice(self.ft_w_grad),
+                            slice(mirror), slice(d.device_indices), slice(d.records),
+                            lr, step_size, denom, decay, beta1, self.optimizer.kernel_beta2(BETA2), optimizer_eps,
+                            W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE, FT_OPT_V_SCALE,
+                            self.ft_w.len() as u32, d.indices.len() as u32,
+                            i32::from(self.fp16_opt_state),
+                            i32::from(self.ft_w_h.is_some() && !self.feature_set.ft_factorize())]
+                    }
+                }
+            }};
+        }
+        match (&self.ft_w_m, &self.ft_w_v) {
+            (MomentBuf::F16(m), MomentBuf::F16(v)) => {
+                launch_precision!(m, v)?;
+            }
+            (MomentBuf::F32(m), MomentBuf::F32(v)) => {
+                launch_precision!(m, v)?;
+            }
+            _ => unreachable!("FT moments share precision"),
+        }
+        Ok(true)
+    }
+
+    fn precision_finish(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.precision_snapshot(true)?;
+        let d = self
+            .precision_diagnostic
+            .as_ref()
+            .expect("configured diagnostic");
+        let records = d.records.to_host_vec(&self.stream)?;
+        let base_elements = (self.feature_set.ft_in() * self.ws.ft_out) as u32;
+        let groups = crate::precision_diagnostics::summarize(
+            &d.indices,
+            &records,
+            base_elements,
+            self.fp16_opt_state,
+            self.ft_w_h.is_some(),
+        );
+        let report = serde_json::json!({
+            "schema_version": 1, "step": self.step_count, "scope": "single_optimizer_step",
+            "backend": "native-cuda", "sampling": "uniform_elements_without_replacement_fixed_splitmix64",
+            "seed": d.seed, "sample_count": d.indices.len(), "population_elements": self.ft_w.len(),
+            "base_elements": base_elements, "ft_out": self.ws.ft_out,
+            "moment_storage": if self.fp16_opt_state { "scaled_fp16" } else { "fp32" },
+            "m_scale": if self.fp16_opt_state { FT_OPT_M_SCALE } else { 1.0 },
+            "v_scale": if self.fp16_opt_state { FT_OPT_V_SCALE } else { 1.0 },
+            "forward_fp16_enabled": self.ft_w_h.is_some(), "factorized_forward": self.feature_set.ft_factorize(),
+            "norm_loss_factor": self.norm_loss_factor,
+            "lookahead_applied": self.optimizer.uses_lookahead() && self.step_count.is_multiple_of(RANGER_K),
+            "base": groups[0], "virtual": groups[1],
+        });
+        println!("[precision] {report}");
+        Ok(())
+    }
+}
+
+use gpu_kernels::pointwise::wdl_jitter::WdlBlend;
 use gpu_kernels::sparse::ft_factorize::FT_FACTORIZE_BASE;
 use gpu_runtime::{CudaContext, CudaModule, CudaStream, DeviceBuffer, LaunchConfig, cuda_launch};
 use nnue_format::ArchKind;
@@ -7,18 +1598,71 @@ use nnue_format::LayerStackWeights;
 use nnue_train::dataloader::BucketMode;
 use nnue_train::init::{self, LayerStackInit, WeightShape};
 use nnue_train::optimizer::OptimizerKind;
-use nnue_train::trainer::LossKind;
+use nnue_train::trainer::{CheckpointProducer, LossKind, TILED_BATCH_ALIGNMENT};
 use shogi_features::FeatureSetSpec;
 
 use crate::ft_factorize_host::{self, FoldComb};
 use crate::*;
 use crate::{arch::*, ckpt::*, kernel_module::*, trainer_common::*};
 
+fn cfg_partial_ft_1d(elements: usize) -> LaunchConfig {
+    let mut config = cfg_1d(1);
+    config.grid_dim.0 = u32::try_from(elements.max(1).div_ceil(config.block_dim.0 as usize))
+        .expect("compact FT requires too many CUDA blocks");
+    config
+}
+
+fn validate_unfused_ft_optimizer_len(elements: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if u32::try_from(elements).is_err() {
+        return Err(format!(
+            "The unfused FT optimizer supports at most {} weights, but this configuration has \
+             {elements}. Reduce --ft-out or --threat-width, or use the native fused FT optimizer.",
+            u32::MAX
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn ft_moment(
+    stream: &CudaStream,
+    n: usize,
+    fp16: bool,
+    host: bool,
+) -> Result<MomentBuf, Box<dyn std::error::Error>> {
+    if !host {
+        return MomentBuf::zeroed(stream, n, fp16);
+    }
+    #[cfg(feature = "native")]
+    return MomentBuf::zeroed_mapped(stream, n, fp16);
+    #[cfg(not(feature = "native"))]
+    {
+        Err("--ft-state-host requires the native backend".into())
+    }
+}
+
+fn ft_slow(
+    stream: &CudaStream,
+    n: usize,
+    host: bool,
+) -> Result<DeviceBuffer<f32>, Box<dyn std::error::Error>> {
+    if !host {
+        return Ok(DeviceBuffer::<f32>::zeroed(stream, n)?);
+    }
+    #[cfg(feature = "native")]
+    return Ok(DeviceBuffer::<f32>::zeroed_mapped(stream, n)?);
+    #[cfg(not(feature = "native"))]
+    {
+        Err("--ft-state-host requires the native backend".into())
+    }
+}
+
 struct StepContext<'a> {
     lr: f32,
-    wdl_lambda: f32,
+    wdl_lambda: WdlBlend,
     loss: LossKind,
     validate: bool,
+    forward_output: bool,
     profile_step: bool,
     prof_t0: &'a mut std::time::Instant,
     b: usize,
@@ -38,16 +1682,26 @@ struct StepContext<'a> {
 
 pub(crate) struct StepOptions<'a> {
     lr: f32,
-    wdl_lambda: f32,
+    wdl_lambda: WdlBlend,
     loss: LossKind,
     validate: bool,
+    /// true なら loss kernel を launch せず、forward 完了時点で `net_output` を
+    /// 読んで early return する ([`GpuTrainer::forward_step`] 用)。
+    forward_output: bool,
     profile_step: bool,
     prof_t0: &'a mut std::time::Instant,
 }
 
-#[cfg(all(test, any(feature = "native-cuda", feature = "native-cuda-host")))]
+#[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
 pub(crate) type LayerStackRawCheckpointState =
     (u64, Vec<(&'static str, crate::ckpt::RawCkptGroup)>);
+
+#[cfg(all(test, feature = "native"))]
+pub(crate) struct DenseWeightGradTestData {
+    pub(crate) input: Vec<f32>,
+    pub(crate) output_grad: Vec<f32>,
+    pub(crate) weight_grad: Vec<f32>,
+}
 
 struct SharedDenseLayerState {
     w: DeviceBuffer<f32>,
@@ -76,16 +1730,13 @@ impl<'a> StepContext<'a> {
         options: StepOptions<'a>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let b = batch.n_pos;
-        if !b.is_multiple_of(16) {
+        if !b.is_multiple_of(TILED_BATCH_ALIGNMENT) {
             return Err(format!(
-                "batch.n_pos must be a multiple of 16 (got {}); tiled dense matmul kernels \
-                 require b % 16 == 0 — partial last batch will silently truncate via grid=b/16",
-                b
+                "tiled dense kernels require a position count divisible by {TILED_BATCH_ALIGNMENT} (got {b})"
             )
             .into());
         }
-        // batch `b` が workspace 容量に収まることを検証する (固定 batch 前提、
-        // 起動時の `GpuWorkspace::new` で確保済)。
+        // 検証の末尾は workspace 容量未満でも tile が揃っていれば実行できる。
         trainer.ws.check_batch_capacity(b)?;
         // FT 出力次元 (`--ft-out`)。post-FT buffer の幅と FT kernel の launch arg。
         let ft_out = trainer.ws.ft_out;
@@ -100,6 +1751,7 @@ impl<'a> StepContext<'a> {
             wdl_lambda: options.wdl_lambda,
             loss: options.loss,
             validate: options.validate,
+            forward_output: options.forward_output,
             profile_step: options.profile_step,
             prof_t0: options.prof_t0,
             b,
@@ -115,19 +1767,29 @@ impl<'a> StepContext<'a> {
             // とき `n_out_tiles == 1` で out-tile 軸は長さ 1 に縮退する。
             n_out_tiles: l1_out.div_ceil(16),
             padded_b: padded_sort_batch(b, trainer.num_buckets),
-            bucket_segments: trainer.l1_bucket_segments(batch),
+            bucket_segments: if trainer.tf32 {
+                trainer.l1_bucket_segments(batch)
+            } else {
+                [(0, 0); MAX_SUPPORTED_NUM_BUCKETS]
+            },
         })
     }
 }
 
 // ===========================================================================
-// GpuTrainer (LayerStack: FT ft_out → L1 l1_out → L2 l2_out + progress8kpabs 9 buckets)
+// GpuTrainer (LayerStack: FT ft_out → L1 l1_out → L2 l2_out)
 //
 // 10 weight groups × {w, m, v, slow, grad} = 50 device buffers + loss_acc + step_count。
 // Forward は 15 kernel launch、backward は ~16 kernel launch、optimizer は 10×{radam+lerp}。
 // ===========================================================================
 
 pub(crate) struct GpuTrainer {
+    #[cfg(feature = "native")]
+    ft_gradient_tiles_supported: bool,
+    pub(crate) qat_mode: crate::qat::QatMode,
+    #[cfg(feature = "native")]
+    qat_workspace: Option<qat_impl::QatWorkspace>,
+    pub(crate) wdl_ignore_draws: bool,
     stream: std::sync::Arc<CudaStream>,
     module: std::sync::Arc<CudaModule>,
     device_occupancy: DeviceOccupancy,
@@ -150,6 +1812,18 @@ pub(crate) struct GpuTrainer {
     /// 代わりに読む。それ以外の構成では `None` (FP32 forward は `ft_w` を直接読む)。
     ft_w_fold32: Option<DeviceBuffer<f32>>,
     threat_pair_starts: DeviceBuffer<u32>,
+    #[cfg(feature = "native")]
+    partial_ft_w_h: Option<DeviceBuffer<f16>>,
+    partial_ft_shape: DeviceBuffer<u32>,
+    #[cfg(feature = "native")]
+    partial_forward_wide: bool,
+    #[cfg(feature = "native")]
+    partial_gather: PartialGather,
+    #[cfg(feature = "native")]
+    partial_fold: PartialFold,
+    #[cfg(feature = "native")]
+    partial_ft_virtual_rows: Option<DeviceBuffer<u32>>,
+    partial_norm_sums: DeviceBuffer<f64>,
     empty_threat_pair_starts: DeviceBuffer<u32>,
     ft_b: DeviceBuffer<f32>,
     ft_b_m: DeviceBuffer<f32>,
@@ -241,6 +1915,7 @@ pub(crate) struct GpuTrainer {
     loss_ring: AsyncLossRing,
     /// step 先頭の入力 H2D を専用 copy stream で直前 step の compute と overlap させる ring。
     input_ring: InputUploadRing,
+    input_step_poisoned: bool,
     /// L1 shared weight backward の `dense_mm_bwd_weight_tiled` を `cublasSgemm_v2` に置換するための
     /// cuBLAS handle。stream は `self.stream` に bind 済 (cuBLAS の launch は same-stream で
     /// in-order に走る)。
@@ -255,6 +1930,7 @@ pub(crate) struct GpuTrainer {
     /// (`--fp16-opt-state`)。`ft_w_m` / `ft_w_v` が [`MomentBuf::F16`] になり、optimizer
     /// step は [`radam_step_f16state`] 系を使う。false で従来の `f32` path。
     fp16_opt_state: bool,
+    ft_state_host: bool,
     /// true なら L1 forward (per-bucket dense) と L1 shared input backward を手書き tiled
     /// kernel ではなく `self.cublas` の TF32 Sgemm で計算する (`--tf32`)。false では
     /// 手書き kernel の純 FP32 path と bit-identical。`self.cublas` の math mode も同
@@ -286,8 +1962,44 @@ pub(crate) struct GpuTrainer {
     /// 起動時に決まり、以降不変。
     num_buckets: usize,
     bucket_mode: BucketMode,
+    freeze_ft: bool,
     optimizer: OptimizerKind,
+    pub(crate) adam_bias_correction: bool,
     step_count: u64,
+    pub(crate) qat_warmup_steps: Option<u64>,
+    pub(crate) lr_total_steps: Option<u64>,
+    #[cfg(feature = "native")]
+    precision_diagnostic: Option<crate::precision_diagnostics::Diagnostic>,
+    /// Forces the separate norm-loss / RAdam / lookahead / fold launches for FT weights so
+    /// tests can compare them against the fused kernel. Always `false` outside tests.
+    #[cfg(feature = "native")]
+    ft_fused_optimizer_disabled: bool,
+    /// Makes `step` return after the backward pass so tests can read the gradients the
+    /// optimizer kernels would consume and clear.
+    #[cfg(test)]
+    skip_optimizer_for_test: bool,
+    /// The last backward wrote FT gradient rows only for features in `ws.ft_active_rows`; the
+    /// other real rows hold stale values, so only the fused FT optimizer may consume the step.
+    #[cfg(feature = "native")]
+    ft_grad_active_rows_only: bool,
+    /// Per-column FT norms read by the fused FT optimizer (`ft_out` floats).
+    #[cfg(feature = "native")]
+    ft_norms: DeviceBuffer<f32>,
+    /// Per-column squared sums of the weights the fused FT optimizer wrote (`ft_out` doubles).
+    #[cfg(feature = "native")]
+    ft_norm_sums: DeviceBuffer<f64>,
+    /// `ft_norm_sums` describes the current `ft_w`. Every write to `ft_w` outside the fused
+    /// kernel must clear it.
+    #[cfg(feature = "native")]
+    ft_norm_sums_current: bool,
+    /// true なら forward + loss (`validate`) 専用 trainer。optimizer state
+    /// (`m` / `v` / `slow`)・全 `*_grad`・backward workspace を 0-byte で確保して
+    /// device memory を forward 経路の分だけに抑える ([`GpuTrainer::new_forward_only`])。
+    /// 学習 (`step`) と resume checkpoint 書き出し (`save_raw_checkpoint`) は
+    /// 0-byte buffer を読み書きしてしまうため明示エラーで拒否し、weight load 経路
+    /// (`load_layerstack_weights` / `load_raw_checkpoint`) は optimizer state の
+    /// 確保・upload を行わない。
+    forward_only: bool,
 }
 
 /// PSQT shortcut の weight + optimizer state を集約した sub-struct。
@@ -310,14 +2022,16 @@ pub(crate) struct PsqtState {
 
 impl PsqtState {
     /// 与えた初期 weight (長さ `train_ft_in * num_buckets`) で確保する。optimizer state
-    /// は `m`/`v` = 0、`slow` = 0、`grad` = 0。`fold_len` が `Some(base_ft_in *
-    /// num_buckets)` のとき forward 用 comb (`w_fold`) を確保する (factorizer 有効時)。
+    /// は `m`/`v` = 0、`slow` = 0、`grad` = 0 (forward-only trainer では 0-byte)。
+    /// `fold_len` が `Some(base_ft_in * num_buckets)` のとき forward 用 comb
+    /// (`w_fold`) を確保する (factorizer 有効時)。
     fn new(
         stream: &CudaStream,
         initial_w: &[f32],
         fold_len: Option<usize>,
+        forward_only: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let n = initial_w.len();
+        let n = if forward_only { 0 } else { initial_w.len() };
         Ok(Self {
             w: DeviceBuffer::from_host(stream, initial_w)?,
             w_m: DeviceBuffer::<f32>::zeroed(stream, n)?,
@@ -330,6 +2044,19 @@ impl PsqtState {
             },
         })
     }
+}
+
+/// [`GpuTrainer::zero_factorizer_virtual_block_for_test`] が 0 化する仮想 block。
+#[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
+#[derive(Clone, Copy)]
+pub(crate) enum FactorizerVirtualBlock {
+    /// piece-input 仮想行 (全 factorizer 構成が持つ。effect-bucket mode では
+    /// mode ごとの行数)。
+    Piece,
+    /// threat within-pair 仮想行 (threat profile + factorizer 構成のみ)。
+    ThreatPairs,
+    /// PSQT (`psqt.w`) 側の仮想 block (PSQT + factorizer 構成のみ)。
+    Psqt,
 }
 
 impl Drop for GpuTrainer {
@@ -380,12 +2107,13 @@ pub(crate) struct GpuWorkspace {
     max_active: usize,
     /// FT 出力次元 (1 perspective あたり)。`--ft-out` から起動時に決まる。
     /// post-FT activation buffer の幅と FT forward/backward kernel の launch arg。
-    /// post-FT の `combined` buffer もこの幅 (pairwise で半減後に 2 perspective 連結)。
+    /// post-FT の `combined_sorted` buffer もこの幅 (pairwise で半減後に 2 perspective 連結)。
     ft_out: usize,
     /// L1 (per-bucket dense) 層の出力次元。`--l1` から起動時に決まる。L1 系
     /// activation buffer の幅と L1 forward/backward kernel の launch arg。`l1_effective`
     /// / `l2_in` はここから導出する ([`GpuWorkspace::l1_effective`])。
     l1_out: usize,
+    pub(super) head: LayerStackHead,
     /// L2 (per-bucket dense) 層の出力次元。`--l2` から起動時に決まる。L2 系
     /// activation buffer の幅と L2 / L3 forward/backward kernel の launch arg。
     l2_out: usize,
@@ -393,9 +2121,7 @@ pub(crate) struct GpuWorkspace {
     // -- forward activations --
     ft_stm_out: DeviceBuffer<f32>,    // b × ft_out
     ft_nstm_out: DeviceBuffer<f32>,   // b × ft_out
-    combined: DeviceBuffer<f32>,      // b × ft_out (post-FT、pairwise 後 2 perspective 連結)
-    l1_bucket: DeviceBuffer<f32>,     // b × l1_out
-    l1_shared_out: DeviceBuffer<f32>, // b × l1_out
+    l1_shared_out: DeviceBuffer<f32>, // padded batch × l1_out
     l1_total: DeviceBuffer<f32>,      // b × l1_out
     l1_main: DeviceBuffer<f32>,       // b × l1_effective
     l1_skip: DeviceBuffer<f32>,       // b × L1_SKIP
@@ -403,13 +2129,13 @@ pub(crate) struct GpuWorkspace {
     l2_pre: DeviceBuffer<f32>,        // b × l2_in
     l2_input: DeviceBuffer<f32>,      // b × l2_in
     l2_dense_out: DeviceBuffer<f32>,  // b × l2_out (L2 dense matmul output, pre-CReLU)
-    l2_acted: DeviceBuffer<f32>,      // b × l2_out
+    l2_acted: DeviceBuffer<f32>,      // b × l3_in
     l3_out: DeviceBuffer<f32>,        // b
     net_output: DeviceBuffer<f32>,    // b
     dy_net_output: DeviceBuffer<f32>, // b (loss kernel が書き込む dnet)
 
     // -- backward activation-grads --
-    dl2_acted: DeviceBuffer<f32>,                // b × l2_out
+    dl2_acted: DeviceBuffer<f32>,                // b × l3_in
     dl2_out: DeviceBuffer<f32>,                  // b × l2_out
     dl2_input: DeviceBuffer<f32>,                // b × l2_in
     dl2_pre: DeviceBuffer<f32>,                  // b × l2_in
@@ -433,38 +2159,59 @@ pub(crate) struct GpuWorkspace {
 
     // -- inverse-index sparse_ft_backward scratch (sized by feature set) --
     feat_counts: DeviceBuffer<u32>, // ft_in: per-feature histogram (atomic build)
+    #[cfg(feature = "native")]
+    ft_tile_masks: DeviceBuffer<u32>,
     feat_offsets: DeviceBuffer<u32>, // ft_in + 1: exclusive prefix sum (multi-block scan)
     feat_block_sums: DeviceBuffer<u32>, // ceil(ft_in/1024): scan level 1 per-block total
     feat_block_offsets: DeviceBuffer<u32>, // ceil(ft_in/1024)+1: scan level 2 (block totals)
     feat_write_ctr: DeviceBuffer<u32>, // ft_in: scatter atomic counter
-    feat_positions: DeviceBuffer<u32>, // up to batch * max_active: sorted positions
+    feat_positions: DeviceBuffer<u32>, // up to batch * max_active, grouped by feature
+    #[cfg(feature = "native")]
+    ft_active_rows: DeviceBuffer<u32>, // ft_in: 1 when either perspective uses the feature
+
+    // -- king-grouped position order for the FT forward (stm entries, then nstm + batch) --
+    #[cfg(feature = "native")]
+    ft_order_keys: DeviceBuffer<i32>, // 2 * batch
+    #[cfg(feature = "native")]
+    ft_order_sorted_keys: DeviceBuffer<i32>, // 2 * batch (scatter output, unused afterwards)
+    #[cfg(feature = "native")]
+    ft_order: DeviceBuffer<i32>, // 2 * batch
+    #[cfg(feature = "native")]
+    ft_order_counts: DeviceBuffer<u32>, // 2 * king_buckets + 1
+    #[cfg(feature = "native")]
+    ft_order_offsets: DeviceBuffer<u32>, // 2 * king_buckets + 1
+    #[cfg(feature = "native")]
+    ft_order_write_ctr: DeviceBuffer<u32>, // 2 * king_buckets + 1
 
     // -- pre-allocated input buffers (per-step `from_host` の cudaMalloc/Free を排除) --
-    // `*_dev` が現 step の active、`*_dev_back` が double-buffer の back。`step_impl` が
-    // 毎 step `mem::swap` し、直前 step が読んでいない back 側へ次 step 入力を copy
-    // stream で先行 H2D する ([`InputUploadRing`])。
-    stm_idx_dev: DeviceBuffer<i32>,         // batch * max_active
-    nstm_idx_dev: DeviceBuffer<i32>,        // batch * max_active
-    nnz_dev: DeviceBuffer<i32>,             // batch
-    bucket_idx_dev: DeviceBuffer<i32>,      // batch
-    score_dev: DeviceBuffer<f32>,           // batch
-    wdl_dev: DeviceBuffer<f32>,             // batch
-    stm_idx_dev_back: DeviceBuffer<i32>,    // batch * max_active
-    nstm_idx_dev_back: DeviceBuffer<i32>,   // batch * max_active
-    nnz_dev_back: DeviceBuffer<i32>,        // batch
+    // Double-buffered H2D uploads packed indices into `compact_inputs` in compact mode.
+    // Expansion writes a single pair of dense buffers on the compute stream.
+    // Compact partial-width Threat appends STM/NSTM piece-limit planes to both count buffers.
+    stm_idx_dev: DeviceBuffer<i32>,    // batch * max_active
+    nstm_idx_dev: DeviceBuffer<i32>,   // batch * max_active
+    nnz_dev: DeviceBuffer<i32>, // batch (including full-width compact), or 3 * batch for compact partial-width Threat
+    bucket_idx_dev: DeviceBuffer<i32>, // batch
+    score_dev: DeviceBuffer<f32>, // batch
+    wdl_dev: DeviceBuffer<f32>, // batch
+    compact_inputs: Option<[(DeviceBuffer<i32>, DeviceBuffer<i32>); 2]>, // two H2D slots
+    stm_idx_dev_back: DeviceBuffer<i32>, // batch * max_active (empty when compact)
+    nstm_idx_dev_back: DeviceBuffer<i32>, // batch * max_active (empty when compact)
+    nnz_dev_back: DeviceBuffer<i32>, // same count and piece-limit layout as nnz_dev
     bucket_idx_dev_back: DeviceBuffer<i32>, // batch
-    score_dev_back: DeviceBuffer<f32>,      // batch
-    wdl_dev_back: DeviceBuffer<f32>,        // batch
+    score_dev_back: DeviceBuffer<f32>, // batch
+    wdl_dev_back: DeviceBuffer<f32>, // batch
 
     // -- bucket sort scratch (fwd_L1 用 sorted layout 切換) --
     bucket_counts_dev: DeviceBuffer<u32>, // num_buckets + 1 (histogram + invalid bin)
     bucket_offsets_dev: DeviceBuffer<u32>, // num_buckets + 1 (exclusive scan)
     bucket_write_ctr_dev: DeviceBuffer<u32>, // num_buckets + 1 (scatter ranking counter)
     bucket_perm_dev: DeviceBuffer<i32>, // padded_sort_batch 長、perm[sorted i] = original row index (padding は -1)
+    bucket_inverse_perm_dev: DeviceBuffer<i32>, // batch; original row -> sorted row
     bucket_idx_sorted_dev: DeviceBuffer<i32>, // batch (sorted bucket values)
-    combined_sorted: DeviceBuffer<f32>, // batch × ft_out (combined を perm で gather)
-    l1_bucket_sorted: DeviceBuffer<f32>, // batch × l1_out (sorted fwd_L1 出力)
-    dl1_total_sorted: DeviceBuffer<f32>, // batch × l1_out (dl1_total を perm で gather)
+    combined_sorted: DeviceBuffer<f32>, // padded batch × ft_out (post-FT sorted rows)
+    l1_total_sorted: DeviceBuffer<f32>, // padded batch × l1_out; TF32 sum before scatter
+    l1_bucket_sorted: DeviceBuffer<f32>, // padded batch × l1_out (sorted fwd_L1 出力)
+    dl1_total_sorted: DeviceBuffer<f32>, // padded batch × l1_out (dl1_total を perm で gather)
     dcombined_from_l1_sorted: DeviceBuffer<f32>, // batch × ft_out (per-bucket L1 input bwd の sorted dx、tf32 経路のみ使用)
     dl2_out_sorted: DeviceBuffer<f32>, // batch × l2_out (dl2_out を perm で gather、L2 bias 用)
 }
@@ -486,10 +2233,13 @@ impl GpuWorkspace {
         ft_out: usize,
         l1_out: usize,
         l2_out: usize,
+        head: LayerStackHead,
         num_buckets: usize,
         ft_fp16_out: bool,
         tf32: bool,
         feature_set: FeatureSetSpec,
+        forward_only: bool,
+        compact_indices: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         assert!(
             (1..=MAX_SUPPORTED_NUM_BUCKETS).contains(&num_buckets),
@@ -499,14 +2249,31 @@ impl GpuWorkspace {
         let max_active = feature_set.max_active();
         // L1 出力のうち skip 1 dim を除いた main 次元と、その平方 + main を連結した
         // L2 入力次元。どちらも `l1_out` から導出する (struct method と同式)。
-        let l1_effective = l1_out - L1_SKIP;
-        let l2_in = l1_effective * 2;
+        let split_skip_l1 = match head {
+            LayerStackHead::SplitSkip => l1_out - 1,
+            LayerStackHead::DenseConcat => 0,
+        };
+        let l2_in = head.l2_inputs(l1_out);
+        let l3_in = head.output_inputs(l1_out, l2_out);
         let z = |n: usize| -> Result<DeviceBuffer<f32>, Box<dyn std::error::Error>> {
             DeviceBuffer::<f32>::zeroed(stream, n).map_err(Into::into)
         };
         // FT activation の f32 buffer size。ft_fp16_out 時は f16 版を使うので f32 版は
         // placeholder (`ft_out` 要素) のみ。
         let ft_act_f32_n = if ft_fp16_out { ft_out } else { batch * ft_out };
+        // forward-only では backward 専用 buffer (activation-grad / inverse-index
+        // scratch / sorted-grad) を 0-byte で確保する (tf32 off の
+        // `dcombined_from_l1_sorted` と同じ dead-allocation 回避手法)。forward と
+        // loss kernel が触る buffer (`dy_net_output` 含む) は実長のまま。
+        let bwd_len = |n: usize| if forward_only { 0 } else { n };
+        // `ft_post_grad_from_l1*` recomputes the L1 input gradient, so its buffers stay empty.
+        let l1_input_grad_len = |n: usize| {
+            if forward_only || l1_input_gradient_fused(l1_out) {
+                0
+            } else {
+                n
+            }
+        };
         let alloc_h = |on: bool| -> Result<Option<DeviceBuffer<f16>>, Box<dyn std::error::Error>> {
             if on {
                 Ok(Some(DeviceBuffer::<f16>::zeroed(stream, batch * ft_out)?))
@@ -514,61 +2281,112 @@ impl GpuWorkspace {
                 Ok(None)
             }
         };
+        let compact_inputs = if compact_indices {
+            let allocate = || DeviceBuffer::<i32>::zeroed(stream, batch * (max_active + 1));
+            Some([(allocate()?, allocate()?), (allocate()?, allocate()?)])
+        } else {
+            None
+        };
+        let dense_back_len = if compact_indices {
+            0
+        } else {
+            batch * max_active
+        };
+        let nnz_len = if compact_indices && feature_set.threat_width(ft_out) != ft_out {
+            3 * batch
+        } else {
+            batch
+        };
         Ok(Self {
             len_batch: batch,
             ft_in,
             max_active,
             ft_out,
             l1_out,
+            head,
             l2_out,
             ft_stm_out: z(ft_act_f32_n)?,
             ft_nstm_out: z(ft_act_f32_n)?,
             ft_stm_out_h: alloc_h(ft_fp16_out)?,
             ft_nstm_out_h: alloc_h(ft_fp16_out)?,
-            dft_stm_out_h: alloc_h(ft_fp16_out)?,
-            dft_nstm_out_h: alloc_h(ft_fp16_out)?,
-            combined: z(batch * ft_out)?,
-            l1_bucket: z(batch * l1_out)?,
-            l1_shared_out: z(batch * l1_out)?,
+            dft_stm_out_h: alloc_h(ft_fp16_out && !forward_only)?,
+            dft_nstm_out_h: alloc_h(ft_fp16_out && !forward_only)?,
+            l1_shared_out: z(padded_sort_batch(batch, num_buckets) * l1_out)?,
             l1_total: z(batch * l1_out)?,
-            l1_main: z(batch * l1_effective)?,
-            l1_skip: z(batch * L1_SKIP)?,
-            l1_sqr: z(batch * l1_effective)?,
-            l2_pre: z(batch * l2_in)?,
+            l1_main: z(batch * split_skip_l1)?,
+            l1_skip: z(batch * usize::from(head == LayerStackHead::SplitSkip))?,
+            l1_sqr: z(batch * split_skip_l1)?,
+            l2_pre: z(batch * 2 * split_skip_l1)?,
             l2_input: z(batch * l2_in)?,
             l2_dense_out: z(batch * l2_out)?,
-            l2_acted: z(batch * l2_out)?,
+            l2_acted: z(batch * l3_in)?,
             l3_out: z(batch)?,
             net_output: z(batch)?,
             dy_net_output: z(batch)?,
-            dl2_acted: z(batch * l2_out)?,
-            dl2_out: z(batch * l2_out)?,
-            dl2_input: z(batch * l2_in)?,
-            dl2_pre: z(batch * l2_in)?,
-            dl1_sqr: z(batch * l1_effective)?,
-            dl1_main_from_concat: z(batch * l1_effective)?,
-            dl1_main_from_sqr: z(batch * l1_effective)?,
-            dl1_main: z(batch * l1_effective)?,
-            dl1_total: z(batch * l1_out)?,
-            dcombined_from_l1_shared: z(batch * ft_out)?,
-            dcombined_from_l1: z(batch * ft_out)?,
-            dft_stm_out: z(ft_act_f32_n)?,
-            dft_nstm_out: z(ft_act_f32_n)?,
-            feat_counts: DeviceBuffer::<u32>::zeroed(stream, ft_in)?,
-            feat_offsets: DeviceBuffer::<u32>::zeroed(stream, ft_in + 1)?,
-            feat_block_sums: DeviceBuffer::<u32>::zeroed(stream, ft_in.div_ceil(1024))?,
-            feat_block_offsets: DeviceBuffer::<u32>::zeroed(stream, ft_in.div_ceil(1024) + 1)?,
-            feat_write_ctr: DeviceBuffer::<u32>::zeroed(stream, ft_in)?,
-            feat_positions: DeviceBuffer::<u32>::zeroed(stream, batch * max_active)?,
+            dl2_acted: z(bwd_len(batch * l3_in))?,
+            dl2_out: z(bwd_len(batch * l2_out))?,
+            dl2_input: z(bwd_len(batch * l2_in))?,
+            dl2_pre: z(bwd_len(batch * 2 * split_skip_l1))?,
+            dl1_sqr: z(bwd_len(batch * split_skip_l1))?,
+            dl1_main_from_concat: z(bwd_len(batch * split_skip_l1))?,
+            dl1_main_from_sqr: z(bwd_len(batch * split_skip_l1))?,
+            dl1_main: z(bwd_len(batch * split_skip_l1))?,
+            dl1_total: z(bwd_len(batch * l1_out))?,
+            dcombined_from_l1_shared: z(l1_input_grad_len(batch * ft_out))?,
+            dcombined_from_l1: z(l1_input_grad_len(batch * ft_out))?,
+            dft_stm_out: z(bwd_len(ft_act_f32_n))?,
+            dft_nstm_out: z(bwd_len(ft_act_f32_n))?,
+            feat_counts: DeviceBuffer::<u32>::zeroed(stream, bwd_len(ft_in))?,
+            #[cfg(feature = "native")]
+            ft_tile_masks: DeviceBuffer::<u32>::zeroed(
+                stream,
+                if ft_gradient_tiles_eligible(feature_set, batch, ft_out, ft_fp16_out) {
+                    bwd_len(batch * max_active)
+                } else {
+                    0
+                },
+            )?,
+            feat_offsets: DeviceBuffer::<u32>::zeroed(stream, bwd_len(ft_in + 1))?,
+            feat_block_sums: DeviceBuffer::<u32>::zeroed(stream, bwd_len(ft_in.div_ceil(1024)))?,
+            feat_block_offsets: DeviceBuffer::<u32>::zeroed(
+                stream,
+                bwd_len(ft_in.div_ceil(1024) + 1),
+            )?,
+            feat_write_ctr: DeviceBuffer::<u32>::zeroed(stream, bwd_len(ft_in))?,
+            feat_positions: DeviceBuffer::<u32>::zeroed(stream, bwd_len(batch * max_active))?,
+            #[cfg(feature = "native")]
+            ft_active_rows: DeviceBuffer::<u32>::zeroed(stream, bwd_len(ft_in))?,
+            #[cfg(feature = "native")]
+            ft_order_keys: DeviceBuffer::<i32>::zeroed(stream, 2 * batch)?,
+            #[cfg(feature = "native")]
+            ft_order_sorted_keys: DeviceBuffer::<i32>::zeroed(stream, 2 * batch)?,
+            #[cfg(feature = "native")]
+            ft_order: DeviceBuffer::<i32>::zeroed(stream, 2 * batch)?,
+            #[cfg(feature = "native")]
+            ft_order_counts: DeviceBuffer::<u32>::zeroed(
+                stream,
+                2 * feature_set.king_buckets() + 1,
+            )?,
+            #[cfg(feature = "native")]
+            ft_order_offsets: DeviceBuffer::<u32>::zeroed(
+                stream,
+                2 * feature_set.king_buckets() + 1,
+            )?,
+            #[cfg(feature = "native")]
+            ft_order_write_ctr: DeviceBuffer::<u32>::zeroed(
+                stream,
+                2 * feature_set.king_buckets() + 1,
+            )?,
             stm_idx_dev: DeviceBuffer::<i32>::zeroed(stream, batch * max_active)?,
             nstm_idx_dev: DeviceBuffer::<i32>::zeroed(stream, batch * max_active)?,
-            nnz_dev: DeviceBuffer::<i32>::zeroed(stream, batch)?,
+            nnz_dev: DeviceBuffer::<i32>::zeroed(stream, nnz_len)?,
             bucket_idx_dev: DeviceBuffer::<i32>::zeroed(stream, batch)?,
             score_dev: DeviceBuffer::<f32>::zeroed(stream, batch)?,
             wdl_dev: DeviceBuffer::<f32>::zeroed(stream, batch)?,
-            stm_idx_dev_back: DeviceBuffer::<i32>::zeroed(stream, batch * max_active)?,
-            nstm_idx_dev_back: DeviceBuffer::<i32>::zeroed(stream, batch * max_active)?,
-            nnz_dev_back: DeviceBuffer::<i32>::zeroed(stream, batch)?,
+            compact_inputs,
+            stm_idx_dev_back: DeviceBuffer::<i32>::zeroed(stream, dense_back_len)?,
+            nstm_idx_dev_back: DeviceBuffer::<i32>::zeroed(stream, dense_back_len)?,
+            nnz_dev_back: DeviceBuffer::<i32>::zeroed(stream, nnz_len)?,
             bucket_idx_dev_back: DeviceBuffer::<i32>::zeroed(stream, batch)?,
             score_dev_back: DeviceBuffer::<f32>::zeroed(stream, batch)?,
             wdl_dev_back: DeviceBuffer::<f32>::zeroed(stream, batch)?,
@@ -579,21 +2397,29 @@ impl GpuWorkspace {
                 stream,
                 padded_sort_batch(batch, num_buckets),
             )?,
+            bucket_inverse_perm_dev: DeviceBuffer::<i32>::zeroed(stream, batch)?,
             bucket_idx_sorted_dev: DeviceBuffer::<i32>::zeroed(
                 stream,
                 padded_sort_batch(batch, num_buckets),
             )?,
             combined_sorted: z(padded_sort_batch(batch, num_buckets) * ft_out)?,
+            l1_total_sorted: z(if tf32 {
+                padded_sort_batch(batch, num_buckets) * l1_out
+            } else {
+                0
+            })?,
             l1_bucket_sorted: z(padded_sort_batch(batch, num_buckets) * l1_out)?,
-            dl1_total_sorted: z(padded_sort_batch(batch, num_buckets) * l1_out)?,
+            dl1_total_sorted: z(bwd_len(padded_sort_batch(batch, num_buckets) * l1_out))?,
             // tf32 の per-bucket L1 input-bwd 経路のみが使う (bs65536/ft1536 で ~400MB)。
             // tf32 off では参照されないため 0-byte で確保し dead allocation を避ける。
             dcombined_from_l1_sorted: if tf32 {
-                z(padded_sort_batch(batch, num_buckets) * ft_out)?
+                z(l1_input_grad_len(
+                    padded_sort_batch(batch, num_buckets) * ft_out,
+                ))?
             } else {
                 z(0)?
             },
-            dl2_out_sorted: z(padded_sort_batch(batch, num_buckets) * l2_out)?,
+            dl2_out_sorted: z(bwd_len(padded_sort_batch(batch, num_buckets) * l2_out))?,
         })
     }
 
@@ -623,7 +2449,7 @@ impl GpuWorkspace {
     /// L1 出力のうち skip-connection ([`L1_SKIP`]) を除いた main 次元。`l1_total` は
     /// `l1_main` (この幅) と `l1_skip` ([`L1_SKIP`] 幅) に slice される。
     pub(crate) fn l1_effective(&self) -> usize {
-        self.l1_out - L1_SKIP
+        self.head.l1_activated(self.l1_out)
     }
 
     /// L2 dense 層の入力次元 = `l1_sqr` (`l1_effective` 幅) と `l1_main`
@@ -631,76 +2457,9 @@ impl GpuWorkspace {
     pub(crate) fn l2_in(&self) -> usize {
         self.l1_effective() * 2
     }
-}
 
-/// optimizer の param-group。全学習対象テンソルを規模と役割でこの 3 分類に静的に
-/// 割り当て、group ごとに weight_decay と lr 倍率を変える。`ft` は入力側 weight
-/// (`ft_w` / `psqt_w`)、`dense` は hidden dense weight (`l1_w` / `l1_shared_weight` / `l2_w`
-/// / `l3_w`)、`bias` は全層の bias (`ft_b` / `l1_b` / `l1_shared_bias` / `l2_b` / `l3_b`)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OptimGroupKind {
-    Ft,
-    Dense,
-    Bias,
-}
-
-/// 1 param-group の weight_decay (絶対値) と lr_mult (scheduled lr への倍率)。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OptimGroupParams {
-    pub(crate) weight_decay: f32,
-    pub(crate) lr_mult: f32,
-}
-
-/// FT / dense / bias 3 group それぞれの [`OptimGroupParams`]。`radam_step` の
-/// per-launch scalar (lr / decay) に group の値を流す静的 config で、optimizer
-/// state とは独立 (stateful ではない)。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OptimGroupConfig {
-    pub(crate) ft: OptimGroupParams,
-    pub(crate) dense: OptimGroupParams,
-    pub(crate) bias: OptimGroupParams,
-}
-
-impl OptimGroupConfig {
-    /// 大域 weight_decay と per-group override (いずれも `Option`) から resolve する。
-    /// override 未指定の group は weight_decay = 大域値・lr_mult = 1.0 にフォール
-    /// バックする。全 override が `None` なら 3 group とも (大域 wd, 1.0) になり、
-    /// `effective` の lr は `scheduled_lr × 1.0 == scheduled_lr` で baseline と
-    /// bit-identical。
-    pub(crate) fn resolve(
-        global_weight_decay: f32,
-        ft_weight_decay: Option<f32>,
-        dense_weight_decay: Option<f32>,
-        bias_weight_decay: Option<f32>,
-        ft_lr_mult: Option<f32>,
-        dense_lr_mult: Option<f32>,
-        bias_lr_mult: Option<f32>,
-    ) -> Self {
-        let group = |wd: Option<f32>, lr_mult: Option<f32>| OptimGroupParams {
-            weight_decay: wd.unwrap_or(global_weight_decay),
-            lr_mult: lr_mult.unwrap_or(1.0),
-        };
-        OptimGroupConfig {
-            ft: group(ft_weight_decay, ft_lr_mult),
-            dense: group(dense_weight_decay, dense_lr_mult),
-            bias: group(bias_weight_decay, bias_lr_mult),
-        }
-    }
-
-    fn params(&self, kind: OptimGroupKind) -> OptimGroupParams {
-        match kind {
-            OptimGroupKind::Ft => self.ft,
-            OptimGroupKind::Dense => self.dense,
-            OptimGroupKind::Bias => self.bias,
-        }
-    }
-
-    /// group の `radam_step` launch に渡す `(weight_decay, lr)` を返す。lr は
-    /// schedule が決めた毎 step の `scheduled_lr` に group の lr_mult を掛けた値
-    /// (`lr_for(group) = scheduled_lr × lr_mult`)。
-    fn effective(&self, kind: OptimGroupKind, scheduled_lr: f32) -> (f32, f32) {
-        let p = self.params(kind);
-        (p.weight_decay, scheduled_lr * p.lr_mult)
+    pub(super) fn l3_in(&self) -> usize {
+        self.head.output_inputs(self.l1_out, self.l2_out)
     }
 }
 
@@ -733,19 +2492,17 @@ struct UniformOptimGroup<'a> {
 /// buffer を束ねる [`UniformOptimGroup`] 配列の組立てはこの表と同順・同 kind・同
 /// clamp でなければならず、`step_impl` の `debug_assert` と
 /// `uniform_optim_group_layout_matches_handwritten_order` test が照合する。
-/// `kind` は radam の weight_decay / lr を resolve する param-group: dense weight は
-/// `Dense`、全 bias は `Bias`、PSQT shortcut weight は入力側 weight なので `Ft`。
 /// dense weight (L1/L1 shared/L2/L3 weight + L1/L1 shared/L2 bias) は i8@QB 量子化由来の対称 clamp、
 /// clamp 不要なテンソル (FT bias / L3 bias / PSQT) は sentinel を渡す。
 fn uniform_optim_group_layout(psqt_enabled: bool) -> Vec<(&'static str, OptimGroupKind, f32, f32)> {
-    use OptimGroupKind::{Bias, Dense, Ft};
+    use OptimGroupKind::{Bias, Dense, Ft, L1, L1Shared};
     let mut groups = vec![
         ("ft_b", Bias, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX),
-        ("l1_w", Dense, W_CLAMP_QUANT_MIN, W_CLAMP_QUANT_MAX),
+        ("l1_w", L1, W_CLAMP_QUANT_MIN, W_CLAMP_QUANT_MAX),
         ("l1_b", Bias, W_CLAMP_QUANT_MIN, W_CLAMP_QUANT_MAX),
         (
             "l1_shared_weight",
-            Dense,
+            L1Shared,
             W_CLAMP_QUANT_MIN,
             W_CLAMP_QUANT_MAX,
         ),
@@ -784,6 +2541,7 @@ impl GpuTrainer {
         ft_out: usize,
         l1_out: usize,
         l2_out: usize,
+        head: LayerStackHead,
         num_buckets: usize,
         bucket_mode: BucketMode,
         precision: PrecisionFlags,
@@ -794,18 +2552,161 @@ impl GpuTrainer {
         psqt_init: Option<&[f32]>,
         init_spec: &LayerStackInit,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_impl(
+            ctx,
+            batch_size,
+            ft_out,
+            l1_out,
+            l2_out,
+            head,
+            num_buckets,
+            bucket_mode,
+            precision,
+            feature_set,
+            optimizer,
+            optim_groups,
+            norm_loss_factor,
+            psqt_init,
+            init_spec,
+            false,
+        )
+    }
+
+    /// forward + loss 専用 trainer を構築する ([`Self::new`] の forward-only 版)。
+    ///
+    /// optimizer state (`m` / `v` / `slow`)・全 `*_grad`・backward 専用 workspace を
+    /// 0-byte で確保するため、同一構成の学習 trainer より device memory 使用量が
+    /// 大幅に小さい。FT weight 系では `m` / `v` / `slow` / `grad` の companion
+    /// buffer 4 本が消える (`--fp16-opt-state` 時の `m` / `v` は f16 なので削減量は
+    /// f32 換算 3 本分)。batch 比例の backward activation-grad も `dft_*` /
+    /// `dcombined_*` の `batch × ft_out` 級 4 本を筆頭に確保しない。`validate` /
+    /// `validate_step` と weight load 経路のみ使用可で、`step` と
+    /// `save_raw_checkpoint` は明示エラーになる。held-out 評価 (`--eval-only`) が
+    /// 使う。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_forward_only(
+        ctx: &std::sync::Arc<CudaContext>,
+        batch_size: usize,
+        ft_out: usize,
+        l1_out: usize,
+        l2_out: usize,
+        head: LayerStackHead,
+        num_buckets: usize,
+        bucket_mode: BucketMode,
+        precision: PrecisionFlags,
+        feature_set: FeatureSetSpec,
+        optimizer: OptimizerKind,
+        optim_groups: OptimGroupConfig,
+        norm_loss_factor: Option<f32>,
+        psqt_init: Option<&[f32]>,
+        init_spec: &LayerStackInit,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_impl(
+            ctx,
+            batch_size,
+            ft_out,
+            l1_out,
+            l2_out,
+            head,
+            num_buckets,
+            bucket_mode,
+            precision,
+            feature_set,
+            optimizer,
+            optim_groups,
+            norm_loss_factor,
+            psqt_init,
+            init_spec,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_impl(
+        ctx: &std::sync::Arc<CudaContext>,
+        batch_size: usize,
+        ft_out: usize,
+        l1_out: usize,
+        l2_out: usize,
+        head: LayerStackHead,
+        num_buckets: usize,
+        bucket_mode: BucketMode,
+        precision: PrecisionFlags,
+        feature_set: FeatureSetSpec,
+        optimizer: OptimizerKind,
+        optim_groups: OptimGroupConfig,
+        norm_loss_factor: Option<f32>,
+        psqt_init: Option<&[f32]>,
+        init_spec: &LayerStackInit,
+        forward_only: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         assert!(
-            (2..=MAX_SUPPORTED_NUM_BUCKETS).contains(&num_buckets),
-            "GpuTrainer requires num_buckets in [2, {MAX_SUPPORTED_NUM_BUCKETS}]"
+            (1..=MAX_SUPPORTED_NUM_BUCKETS).contains(&num_buckets),
+            "GpuTrainer requires num_buckets in [1, {MAX_SUPPORTED_NUM_BUCKETS}]"
         );
         // `precision.ft_fp16_out` は `precision.ft_fp16` を必要とする。CLI validation は
         // 無効な組み合わせを拒否するが、smoke/test は constructor を直接呼べるため、ここでも検査する。
         if precision.ft_fp16_out && !precision.ft_fp16 {
             return Err("--ft-fp16-out requires --ft-fp16".into());
         }
+        let width = feature_set.threat_width(ft_out);
+        if width == 0 || !width.is_multiple_of(2) || width > ft_out {
+            return Err("Threat width must be positive, even and <= FT output width".into());
+        }
+        #[cfg(feature = "native")]
+        let partial_forward_wide = if precision.ft_fp16_out && width < ft_out {
+            let wide = match std::env::var("TATARA_PARTIAL_FORWARD").as_deref() {
+                Ok("wide") | Err(std::env::VarError::NotPresent) => true,
+                Ok("narrow") => false,
+                _ => return Err("TATARA_PARTIAL_FORWARD must be wide or narrow".into()),
+            } && partial_ft_forward_wide_eligible(ft_out, width);
+            let mode = if wide { "wide" } else { "narrow" };
+            println!("[threat] partial-width forward: {mode}");
+            wide
+        } else {
+            false
+        };
+        #[cfg(feature = "native")]
+        let partial_gather = if !forward_only
+            && precision.ft_fp16_out
+            && width < ft_out
+            && ft_out.is_multiple_of(4)
+            && width.is_multiple_of(4)
+        {
+            let mode = PartialGather::at_start(ft_out, width)?;
+            println!("[threat] partial-width gather: {mode:?}");
+            mode
+        } else {
+            PartialGather::Row
+        };
+        #[cfg(feature = "native")]
+        let partial_fold = if !forward_only && width < ft_out && precision.ft_fp16 {
+            let requested = PartialFold::at_start()?;
+            let mode = if width.is_multiple_of(8) && ft_out.is_multiple_of(4) {
+                requested
+            } else {
+                PartialFold::Separate
+            };
+            let name = match mode {
+                PartialFold::Fused => "fused",
+                PartialFold::Separate => "separate",
+            };
+            println!("[threat] partial-width fold: {name}");
+            mode
+        } else {
+            PartialFold::Separate
+        };
+        let compact_h2d = cfg!(feature = "native") && feature_set.threat_profile().is_some();
+        let ft_w_n = feature_set.train_ft_weight_len(ft_out);
+        #[cfg(not(feature = "native"))]
+        if !forward_only {
+            validate_unfused_ft_optimizer_len(ft_w_n)?;
+        }
         let stream = gpu_runtime::create_compute_stream(ctx)?;
         let module = load_kernel_module_with_fallback(ctx, "nnue_train")?;
         let device_occupancy = DeviceOccupancy::query(ctx)?;
+        #[cfg(feature = "native")]
+        let ft_gradient_tiles_supported = ft_gradient_tiles_supported(&ctx.device_name()?);
 
         // 各 weight group の element 数 (FT 入力次元は feature set 依存、FT 出力次元は
         // `--ft-out`、L1 出力次元は `--l1`、L2 出力次元は `--l2`、bucket 数は
@@ -817,9 +2718,10 @@ impl GpuTrainer {
         // (threat 行を跨がないため両者は別物)。
         let base_ft_in = feature_set.ft_in();
         let train_ft_in = feature_set.train_ft_in();
-        let l1_effective = l1_out - L1_SKIP;
-        let l2_in = l1_effective * 2;
-        let ft_w_n = train_ft_in * ft_out;
+
+        head.validate_dimensions(l1_out, l2_out)?;
+        let l2_in = head.l2_inputs(l1_out);
+        let l3_in = head.output_inputs(l1_out, l2_out);
         let ft_b_n = ft_out;
         let l1_w_n = num_buckets * l1_out * ft_out;
         let l1_b_n = num_buckets * l1_out;
@@ -827,8 +2729,13 @@ impl GpuTrainer {
         let l1_shared_bias_n = l1_out;
         let l2_w_n = num_buckets * l2_out * l2_in;
         let l2_b_n = num_buckets * l2_out;
-        let l3_w_n = num_buckets * l2_out;
+        let l3_w_n = num_buckets * l3_in;
         let l3_b_n = num_buckets;
+
+        // forward-only では optimizer state (`m` / `v` / `slow`) と `*_grad` を
+        // 0-byte で確保する (tf32 off の `dcombined_from_l1_sorted` と同じ
+        // dead-allocation 回避手法)。学習 trainer では実長。
+        let opt_len = |n: usize| if forward_only { 0 } else { n };
 
         // weight / bias の初期値を `init_spec` から生成する。fan_in は各層の入力次元
         // (FT=ft_in、L1/L1 shared=ft_out、L2=l2_in、L3=l2_out)、bias は対応 weight と同じ
@@ -842,7 +2749,7 @@ impl GpuTrainer {
         // 実 row の半値幅がずれる、(c) RNG 消費数が変わり実 row の乱数列が OFF と
         // 不一致になる。bias に仮想部は無いが fan_in は同じ理由で base を使う。
         let mut ft_w_init = init::sample(
-            WeightShape::flat(base_ft_in * ft_out, base_ft_in),
+            WeightShape::flat(feature_set.ft_weight_len(ft_out), base_ft_in),
             &init_spec.ft_w,
         );
         ft_w_init.resize(ft_w_n, 0.0);
@@ -872,10 +2779,10 @@ impl GpuTrainer {
             &init_spec.l2_b,
         );
         let l3_w_init = init::sample(
-            WeightShape::bucketed(l3_w_n, num_buckets, l2_out),
+            WeightShape::bucketed(l3_w_n, num_buckets, l3_in),
             &init_spec.l3_w,
         );
-        let l3_b_init = init::sample(WeightShape::flat(l3_b_n, l2_out), &init_spec.l3_b);
+        let l3_b_init = init::sample(WeightShape::flat(l3_b_n, l3_in), &init_spec.l3_b);
 
         assert!(
             psqt_init.is_none() || feature_set.threat_profile().is_none(),
@@ -899,9 +2806,14 @@ impl GpuTrainer {
                 if feature_set.ft_factorize() {
                     let mut w = init.to_vec();
                     w.resize(train_ft_in * num_buckets, 0.0);
-                    Some(PsqtState::new(&stream, &w, Some(base_expected))?)
+                    Some(PsqtState::new(
+                        &stream,
+                        &w,
+                        Some(base_expected),
+                        forward_only,
+                    )?)
                 } else {
-                    Some(PsqtState::new(&stream, init, None)?)
+                    Some(PsqtState::new(&stream, init, None, forward_only)?)
                 }
             }
             None => None,
@@ -932,24 +2844,54 @@ impl GpuTrainer {
             threat_pair_starts_host.push(0);
         }
 
+        #[cfg(feature = "native")]
+        let partial_ft_virtual_rows =
+            if partial_fold == PartialFold::Fused && feature_set.ft_factorize() {
+                let rows = partial_ft_virtual_rows(
+                    feature_set.base_ft_in(),
+                    feature_set.piece_inputs(),
+                    &threat_pair_starts_host,
+                );
+                assert_eq!(rows.len(), feature_set.ft_in());
+                Some(DeviceBuffer::from_host(&stream, &rows)?)
+            } else {
+                None
+            };
+
         // lookahead slow weight は **0 初期化**。ranger の初回 lerp (`step % k == 0`)
         // で `weights = alpha*weights + (1-alpha)*0 = alpha*weights` となる。
         let mut trainer = Self {
+            qat_mode: crate::qat::QatMode::Off,
+            #[cfg(feature = "native")]
+            qat_workspace: None,
+            wdl_ignore_draws: false,
             stream: stream.clone(),
             module,
             device_occupancy,
+            #[cfg(feature = "native")]
+            ft_gradient_tiles_supported,
             // FT
             ft_w: DeviceBuffer::from_host(&stream, &ft_w_init)?,
-            ft_w_m: MomentBuf::zeroed(&stream, ft_w_n, precision.fp16_opt_state)?,
-            ft_w_v: MomentBuf::zeroed(&stream, ft_w_n, precision.fp16_opt_state)?,
-            ft_w_slow: DeviceBuffer::<f32>::zeroed(&stream, ft_w_n)?,
-            ft_w_grad: DeviceBuffer::<f32>::zeroed(&stream, ft_w_n)?,
+            ft_w_m: ft_moment(
+                &stream,
+                opt_len(ft_w_n),
+                precision.fp16_opt_state,
+                precision.ft_state_host,
+            )?,
+            ft_w_v: ft_moment(
+                &stream,
+                opt_len(ft_w_n),
+                precision.fp16_opt_state,
+                precision.ft_state_host,
+            )?,
+            ft_w_slow: ft_slow(&stream, opt_len(ft_w_n), precision.ft_state_host)?,
+            ft_w_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(ft_w_n))?,
             // factorizer 有効時の `ft_w_h` / `ft_w_fold32` は forward 用 comb
             // (base 形状)、無効時の `ft_w_h` は master の cast mirror (train 形状
             // = base と同値)。いずれも `sync_ft_forward_weights` が初期同期する。
-            ft_w_h: if precision.ft_fp16 {
+            ft_w_h: if precision.ft_fp16 && feature_set.threat_width(ft_out) == ft_out {
                 let n = if feature_set.ft_factorize() {
-                    base_ft_in * ft_out
+                    feature_set.ft_weight_len(ft_out)
                 } else {
                     ft_w_n
                 };
@@ -957,62 +2899,118 @@ impl GpuTrainer {
             } else {
                 None
             },
-            ft_w_fold32: if feature_set.ft_factorize() && !precision.ft_fp16 {
-                Some(DeviceBuffer::<f32>::zeroed(&stream, base_ft_in * ft_out)?)
+            ft_w_fold32: if (feature_set.ft_factorize() && !precision.ft_fp16)
+                || (feature_set.threat_width(ft_out) != ft_out
+                    && !cfg!(feature = "native")
+                    && precision.ft_fp16)
+            {
+                Some(DeviceBuffer::<f32>::zeroed(
+                    &stream,
+                    feature_set.ft_weight_len(ft_out),
+                )?)
+            } else {
+                None
+            },
+            #[cfg(feature = "native")]
+            partial_ft_w_h: if precision.ft_fp16 && feature_set.threat_width(ft_out) != ft_out {
+                Some(DeviceBuffer::<f16>::zeroed(
+                    &stream,
+                    feature_set.ft_weight_len(ft_out),
+                )?)
             } else {
                 None
             },
             threat_pair_starts: DeviceBuffer::from_host(&stream, &threat_pair_starts_host)?,
+            #[cfg(feature = "native")]
+            partial_forward_wide,
+            #[cfg(feature = "native")]
+            partial_gather,
+            #[cfg(feature = "native")]
+            partial_fold,
+            #[cfg(feature = "native")]
+            partial_ft_virtual_rows,
+            partial_ft_shape: DeviceBuffer::from_host(
+                &stream,
+                &[
+                    ft_out as u32,
+                    feature_set.base_ft_in() as u32,
+                    feature_set.threat_dims() as u32,
+                    feature_set.threat_width(ft_out) as u32,
+                    feature_set.max_active() as u32,
+                    feature_set.piece_inputs() as u32,
+                    feature_set.ft_factorize() as u32,
+                    precision.ft_fp16 as u32,
+                    if feature_set.ft_factorize() {
+                        feature_set.threat_factorize_pair_count() as u32
+                    } else {
+                        0
+                    },
+                ],
+            )?,
+            partial_norm_sums: DeviceBuffer::<f64>::zeroed(
+                &stream,
+                if feature_set.threat_width(ft_out) != ft_out {
+                    ft_out * 256
+                } else {
+                    1
+                },
+            )?,
             empty_threat_pair_starts: DeviceBuffer::from_host(&stream, &[0_u32])?,
             ft_b: DeviceBuffer::from_host(&stream, &ft_b_init)?,
-            ft_b_m: DeviceBuffer::<f32>::zeroed(&stream, ft_b_n)?,
-            ft_b_v: DeviceBuffer::<f32>::zeroed(&stream, ft_b_n)?,
-            ft_b_slow: DeviceBuffer::<f32>::zeroed(&stream, ft_b_n)?,
-            ft_b_grad: DeviceBuffer::<f32>::zeroed(&stream, ft_b_n)?,
+            ft_b_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(ft_b_n))?,
+            ft_b_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(ft_b_n))?,
+            ft_b_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(ft_b_n))?,
+            ft_b_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(ft_b_n))?,
             // L1
             l1_w: DeviceBuffer::from_host(&stream, &l1_w_init)?,
-            l1_w_m: DeviceBuffer::<f32>::zeroed(&stream, l1_w_n)?,
-            l1_w_v: DeviceBuffer::<f32>::zeroed(&stream, l1_w_n)?,
-            l1_w_slow: DeviceBuffer::<f32>::zeroed(&stream, l1_w_n)?,
-            l1_w_grad: DeviceBuffer::<f32>::zeroed(&stream, l1_w_n)?,
+            l1_w_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_w_n))?,
+            l1_w_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_w_n))?,
+            l1_w_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_w_n))?,
+            l1_w_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_w_n))?,
             l1_b: DeviceBuffer::from_host(&stream, &l1_b_init)?,
-            l1_b_m: DeviceBuffer::<f32>::zeroed(&stream, l1_b_n)?,
-            l1_b_v: DeviceBuffer::<f32>::zeroed(&stream, l1_b_n)?,
-            l1_b_slow: DeviceBuffer::<f32>::zeroed(&stream, l1_b_n)?,
-            l1_b_grad: DeviceBuffer::<f32>::zeroed(&stream, l1_b_n)?,
+            l1_b_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_b_n))?,
+            l1_b_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_b_n))?,
+            l1_b_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_b_n))?,
+            l1_b_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_b_n))?,
             // L1 shared
             l1_shared_weight: DeviceBuffer::from_host(&stream, &l1_shared_weight_init)?,
-            l1_shared_weight_m: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_weight_n)?,
-            l1_shared_weight_v: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_weight_n)?,
-            l1_shared_weight_slow: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_weight_n)?,
-            l1_shared_weight_grad: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_weight_n)?,
+            l1_shared_weight_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_shared_weight_n))?,
+            l1_shared_weight_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_shared_weight_n))?,
+            l1_shared_weight_slow: DeviceBuffer::<f32>::zeroed(
+                &stream,
+                opt_len(l1_shared_weight_n),
+            )?,
+            l1_shared_weight_grad: DeviceBuffer::<f32>::zeroed(
+                &stream,
+                opt_len(l1_shared_weight_n),
+            )?,
             l1_shared_bias: DeviceBuffer::from_host(&stream, &l1_shared_bias_init)?,
-            l1_shared_bias_m: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_bias_n)?,
-            l1_shared_bias_v: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_bias_n)?,
-            l1_shared_bias_slow: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_bias_n)?,
-            l1_shared_bias_grad: DeviceBuffer::<f32>::zeroed(&stream, l1_shared_bias_n)?,
+            l1_shared_bias_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_shared_bias_n))?,
+            l1_shared_bias_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_shared_bias_n))?,
+            l1_shared_bias_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_shared_bias_n))?,
+            l1_shared_bias_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l1_shared_bias_n))?,
             // L2
             l2_w: DeviceBuffer::from_host(&stream, &l2_w_init)?,
-            l2_w_m: DeviceBuffer::<f32>::zeroed(&stream, l2_w_n)?,
-            l2_w_v: DeviceBuffer::<f32>::zeroed(&stream, l2_w_n)?,
-            l2_w_slow: DeviceBuffer::<f32>::zeroed(&stream, l2_w_n)?,
-            l2_w_grad: DeviceBuffer::<f32>::zeroed(&stream, l2_w_n)?,
+            l2_w_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_w_n))?,
+            l2_w_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_w_n))?,
+            l2_w_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_w_n))?,
+            l2_w_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_w_n))?,
             l2_b: DeviceBuffer::from_host(&stream, &l2_b_init)?,
-            l2_b_m: DeviceBuffer::<f32>::zeroed(&stream, l2_b_n)?,
-            l2_b_v: DeviceBuffer::<f32>::zeroed(&stream, l2_b_n)?,
-            l2_b_slow: DeviceBuffer::<f32>::zeroed(&stream, l2_b_n)?,
-            l2_b_grad: DeviceBuffer::<f32>::zeroed(&stream, l2_b_n)?,
+            l2_b_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_b_n))?,
+            l2_b_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_b_n))?,
+            l2_b_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_b_n))?,
+            l2_b_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l2_b_n))?,
             // L3
             l3_w: DeviceBuffer::from_host(&stream, &l3_w_init)?,
-            l3_w_m: DeviceBuffer::<f32>::zeroed(&stream, l3_w_n)?,
-            l3_w_v: DeviceBuffer::<f32>::zeroed(&stream, l3_w_n)?,
-            l3_w_slow: DeviceBuffer::<f32>::zeroed(&stream, l3_w_n)?,
-            l3_w_grad: DeviceBuffer::<f32>::zeroed(&stream, l3_w_n)?,
+            l3_w_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_w_n))?,
+            l3_w_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_w_n))?,
+            l3_w_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_w_n))?,
+            l3_w_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_w_n))?,
             l3_b: DeviceBuffer::from_host(&stream, &l3_b_init)?,
-            l3_b_m: DeviceBuffer::<f32>::zeroed(&stream, l3_b_n)?,
-            l3_b_v: DeviceBuffer::<f32>::zeroed(&stream, l3_b_n)?,
-            l3_b_slow: DeviceBuffer::<f32>::zeroed(&stream, l3_b_n)?,
-            l3_b_grad: DeviceBuffer::<f32>::zeroed(&stream, l3_b_n)?,
+            l3_b_m: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_b_n))?,
+            l3_b_v: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_b_n))?,
+            l3_b_slow: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_b_n))?,
+            l3_b_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(l3_b_n))?,
             stack_shared_delta: None,
             psqt,
             // 中間 activation workspace (`batch_size` 分。最低 1 で確保して
@@ -1024,10 +3022,13 @@ impl GpuTrainer {
                 ft_out,
                 l1_out,
                 l2_out,
+                head,
                 num_buckets,
                 precision.ft_fp16_out,
                 precision.tf32,
                 feature_set,
+                forward_only,
+                compact_h2d,
             )?,
             // loss + step
             loss_acc: DeviceBuffer::<f64>::zeroed(&stream, 1)?,
@@ -1035,20 +3036,46 @@ impl GpuTrainer {
             fp16_clamp_counter: DeviceBuffer::<u64>::zeroed(&stream, 1)?,
             fp16_clamp_elems_written: 0,
             loss_ring: AsyncLossRing::new(ctx)?,
-            input_ring: InputUploadRing::new(ctx, batch_size.max(1), feature_set.max_active())?,
+            input_ring: InputUploadRing::new(
+                ctx,
+                batch_size.max(1),
+                feature_set.max_active(),
+                compact_h2d,
+            )?,
+            input_step_poisoned: false,
             cublas: CublasHandle::new(&stream, precision.tf32)?,
             ft_fp16: precision.ft_fp16,
             ft_fp16_out: precision.ft_fp16_out,
             fp16_opt_state: precision.fp16_opt_state,
+            ft_state_host: precision.ft_state_host,
             tf32: precision.tf32,
             feature_set,
             optim_groups,
+            adam_bias_correction: false,
             norm_loss_factor,
             norm_scratch: DeviceBuffer::<f32>::zeroed(&stream, norm_scratch_len)?,
             num_buckets,
             bucket_mode,
+            freeze_ft: false,
             optimizer,
             step_count: 0,
+            qat_warmup_steps: None,
+            lr_total_steps: None,
+            #[cfg(feature = "native")]
+            precision_diagnostic: None,
+            #[cfg(feature = "native")]
+            ft_fused_optimizer_disabled: false,
+            #[cfg(test)]
+            skip_optimizer_for_test: false,
+            #[cfg(feature = "native")]
+            ft_grad_active_rows_only: false,
+            #[cfg(feature = "native")]
+            ft_norms: DeviceBuffer::<f32>::zeroed(&stream, ft_out)?,
+            #[cfg(feature = "native")]
+            ft_norm_sums: DeviceBuffer::<f64>::zeroed(&stream, ft_out)?,
+            #[cfg(feature = "native")]
+            ft_norm_sums_current: false,
+            forward_only,
         };
         // forward 用 FT weight (mirror / comb) を初期重みと同期し、構築直後から
         // step / validate 可能にする (zero のままの buffer を初回 forward が読む
@@ -1067,6 +3094,9 @@ impl GpuTrainer {
             return Ok(());
         }
         let z = |n| DeviceBuffer::<f32>::zeroed(&self.stream, n);
+        // forward-only trainer では optimizer state (`m` / `v` / `slow`) と grad を
+        // 0-byte で確保する。master (`w` / `b`) と forward が読む folded は実長。
+        let opt_len = |n: usize| if self.forward_only { 0 } else { n };
         let layer = |w_n: usize,
                      b_n: usize,
                      bucket_w_n: usize,
@@ -1074,22 +3104,22 @@ impl GpuTrainer {
          -> Result<SharedDenseLayerState, Box<dyn std::error::Error>> {
             Ok(SharedDenseLayerState {
                 w: z(w_n)?,
-                w_m: z(w_n)?,
-                w_v: z(w_n)?,
-                w_slow: z(w_n)?,
-                w_grad: z(w_n)?,
+                w_m: z(opt_len(w_n))?,
+                w_v: z(opt_len(w_n))?,
+                w_slow: z(opt_len(w_n))?,
+                w_grad: z(opt_len(w_n))?,
                 b: z(b_n)?,
-                b_m: z(b_n)?,
-                b_v: z(b_n)?,
-                b_slow: z(b_n)?,
-                b_grad: z(b_n)?,
+                b_m: z(opt_len(b_n))?,
+                b_v: z(opt_len(b_n))?,
+                b_slow: z(opt_len(b_n))?,
+                b_grad: z(opt_len(b_n))?,
                 folded_w: z(bucket_w_n)?,
                 folded_b: z(bucket_b_n)?,
             })
         };
         let l2_w_n = self.ws.l2_out * self.ws.l2_in();
         let l2_b_n = self.ws.l2_out;
-        let l3_w_n = self.ws.l2_out;
+        let l3_w_n = self.ws.l3_in();
         self.stack_shared_delta = Some(StackSharedDelta {
             l2: layer(
                 l2_w_n,
@@ -1102,7 +3132,59 @@ impl GpuTrainer {
         self.sync_stack_forward_weights()
     }
 
-    #[cfg(all(test, any(feature = "native-cuda", feature = "native-cuda-host")))]
+    /// FT factorizer の仮想行のうち **指定 block だけ** を 0 化する。base 実行と
+    /// dense 層、指定外の仮想 block は変えないため、その block の fold 寄与
+    /// (block の仮想行が forward 出力を変えること) だけを分離して検証できる。
+    /// 呼び出し後は `sync_ft_forward_weights` で forward 用 comb を再生成する
+    /// こと。仮想行の layout は `[実行 | virtual piece rows | virtual
+    /// threat-pair rows]` ([`FeatureSetSpec::train_ft_in`] の並び)。
+    #[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
+    pub(crate) fn zero_factorizer_virtual_block_for_test(
+        &mut self,
+        block: FactorizerVirtualBlock,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.feature_set.ft_factorize() {
+            return Err("the trainer has no factorizer virtual rows".into());
+        }
+        let ft_out = self.ws.ft_out;
+        let ft_in = self.feature_set.ft_in();
+        let threat_pair_rows = self.feature_set.threat_factorize_pair_count();
+        let piece_rows = self.feature_set.ft_factorize_virtual_rows() - threat_pair_rows;
+        let (row_start, row_end) = match block {
+            FactorizerVirtualBlock::Piece => (ft_in, ft_in + piece_rows),
+            FactorizerVirtualBlock::ThreatPairs => {
+                if threat_pair_rows == 0 {
+                    return Err("the trainer has no threat-pair virtual rows".into());
+                }
+                (ft_in + piece_rows, ft_in + piece_rows + threat_pair_rows)
+            }
+            FactorizerVirtualBlock::Psqt => {
+                let psqt = self
+                    .psqt
+                    .as_mut()
+                    .ok_or("the trainer has no PSQT virtual block")?;
+                let base_len = ft_in * self.num_buckets;
+                let mut host = psqt.w.to_host_vec(&self.stream)?;
+                for value in &mut host[base_len..] {
+                    *value = 0.0;
+                }
+                psqt.w = DeviceBuffer::from_host(&self.stream, &host)?;
+                return Ok(());
+            }
+        };
+        let mut host = self.ft_w.to_host_vec(&self.stream)?;
+        for value in &mut host[row_start * ft_out..row_end * ft_out] {
+            *value = 0.0;
+        }
+        self.ft_w = DeviceBuffer::from_host(&self.stream, &host)?;
+        #[cfg(feature = "native")]
+        {
+            self.ft_norm_sums_current = false;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
     pub(crate) fn set_stack_shared_delta_for_test(
         &mut self,
         l2_w: &[f32],
@@ -1121,7 +3203,7 @@ impl GpuTrainer {
         self.sync_stack_forward_weights()
     }
 
-    #[cfg(all(test, any(feature = "native-cuda", feature = "native-cuda-host")))]
+    #[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
     pub(crate) fn reduce_l2_weight_grad_for_test(
         &mut self,
         bucketed_grad: &[f32],
@@ -1180,9 +3262,46 @@ impl GpuTrainer {
             self.ws.l2_out * self.ws.l2_in(),
         )?;
         fold(&self.l2_b, &f.l2.b, &mut f.l2.folded_b, self.ws.l2_out)?;
-        fold(&self.l3_w, &f.l3.w, &mut f.l3.folded_w, self.ws.l2_out)?;
+        fold(&self.l3_w, &f.l3.w, &mut f.l3.folded_w, self.ws.l3_in())?;
         fold(&self.l3_b, &f.l3.b, &mut f.l3.folded_b, 1)?;
         Ok(())
+    }
+
+    pub(crate) fn set_freeze_ft(&mut self, freeze: bool) {
+        self.freeze_ft = freeze;
+        #[cfg(feature = "native")]
+        if freeze {
+            self.ft_grad_active_rows_only = false;
+        }
+    }
+
+    pub(crate) fn load_ft_weights(
+        &mut self,
+        source: &LayerStackWeights,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ft_out = self.ws.ft_out;
+        if source.feature_set != self.feature_set
+            || source.ft_b.len() != ft_out
+            || source.ft_w.len() != self.feature_set.ft_weight_len(ft_out)
+        {
+            return Err("FT source feature set or packed dimensions do not match trainer".into());
+        }
+        if self.feature_set.ft_factorize() {
+            return Err("FT-only import requires FT factorization to be disabled".into());
+        }
+        // Without a bucket spec, the source weights carry no routing identity for PSQT.
+        if source.psqt_w.is_some()
+            && (source.num_buckets != self.num_buckets
+                || !matches!(
+                    (self.bucket_mode, source.bucket_spec),
+                    (BucketMode::Spec(target), Some(source)) if target == source
+                ))
+        {
+            return Err(
+                "FT-only import with PSQT requires matching bucket mode, count and spec".into(),
+            );
+        }
+        self.load_feature_transform_weights(source)
     }
 
     /// `LayerStackWeights` から weight buffer を device に upload (pretrained 注入、`--init-from`)。
@@ -1209,6 +3328,9 @@ impl GpuTrainer {
         &mut self,
         w: &LayerStackWeights,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if w.head != self.ws.head {
+            return Err("input network head does not match --layerstack-head".into());
+        }
         // 本経路は companion buffer (`ft_w_m`/`v`/`grad`/`slow`) を base 長で
         // 再確保するため、factorize 有効 trainer (train 長の `ft_w`) には適用
         // できない (spec 等値性でも弾かれるが、長さ不変条件をここで閉じる)。
@@ -1232,8 +3354,7 @@ impl GpuTrainer {
                 self.feature_set.ft_factorize()
             )));
         }
-        self.ft_w = DeviceBuffer::from_host(&self.stream, &w.ft_w)?;
-        self.ft_b = DeviceBuffer::from_host(&self.stream, &w.ft_b)?;
+        self.load_feature_transform_weights(w)?;
         self.l1_w = DeviceBuffer::from_host(&self.stream, &w.l1_w)?;
         self.l1_b = DeviceBuffer::from_host(&self.stream, &w.l1_b)?;
         self.l1_shared_weight = DeviceBuffer::from_host(&self.stream, &w.l1_shared_weight)?;
@@ -1242,102 +3363,136 @@ impl GpuTrainer {
         self.l2_b = DeviceBuffer::from_host(&self.stream, &w.l2_b)?;
         self.l3_w = DeviceBuffer::from_host(&self.stream, &w.l3_w)?;
         self.l3_b = DeviceBuffer::from_host(&self.stream, &w.l3_b)?;
-        // Optimizer state reset:
+        // Optimizer state reset (forward-only trainer は optimizer state を持たない
+        // ため skip し、0-byte のまま維持する):
         // - m, v: 0 (fresh start)
         // - slow: loaded weights と同値 (warm-start anchor: 初回 lookahead lerp が
         //   0 でなく読み込んだ重みの方へ寄る。`slow = 0` だと alpha 倍に縮む)
         // - grad: 0
-        let zeros_f32 = |n: usize| -> Result<DeviceBuffer<f32>, Box<dyn std::error::Error>> {
-            DeviceBuffer::<f32>::zeroed(&self.stream, n).map_err(Into::into)
-        };
-        let ft_out = self.ws.ft_out;
-        let l1_out = self.ws.l1_out;
-        let l2_out = self.ws.l2_out;
-        let l2_in = self.ws.l2_in();
-        let ft_w_n = self.feature_set.ft_in() * ft_out;
-        let ft_b_n = ft_out;
-        let l1_w_n = self.num_buckets * l1_out * ft_out;
-        let l1_b_n = self.num_buckets * l1_out;
-        let l1_shared_weight_n = ft_out * l1_out;
-        let l1_shared_bias_n = l1_out;
-        let l2_w_n = self.num_buckets * l2_out * l2_in;
-        let l2_b_n = self.num_buckets * l2_out;
-        let l3_w_n = self.num_buckets * l2_out;
-        let l3_b_n = self.num_buckets;
-        self.ft_w_m = MomentBuf::zeroed(&self.stream, ft_w_n, self.fp16_opt_state)?;
-        self.ft_w_v = MomentBuf::zeroed(&self.stream, ft_w_n, self.fp16_opt_state)?;
-        self.ft_w_slow = DeviceBuffer::from_host(&self.stream, &w.ft_w)?;
-        self.ft_w_grad = zeros_f32(ft_w_n)?;
-        self.ft_b_m = zeros_f32(ft_b_n)?;
-        self.ft_b_v = zeros_f32(ft_b_n)?;
-        self.ft_b_slow = DeviceBuffer::from_host(&self.stream, &w.ft_b)?;
-        self.ft_b_grad = zeros_f32(ft_b_n)?;
-        self.l1_w_m = zeros_f32(l1_w_n)?;
-        self.l1_w_v = zeros_f32(l1_w_n)?;
-        self.l1_w_slow = DeviceBuffer::from_host(&self.stream, &w.l1_w)?;
-        self.l1_w_grad = zeros_f32(l1_w_n)?;
-        self.l1_b_m = zeros_f32(l1_b_n)?;
-        self.l1_b_v = zeros_f32(l1_b_n)?;
-        self.l1_b_slow = DeviceBuffer::from_host(&self.stream, &w.l1_b)?;
-        self.l1_b_grad = zeros_f32(l1_b_n)?;
-        self.l1_shared_weight_m = zeros_f32(l1_shared_weight_n)?;
-        self.l1_shared_weight_v = zeros_f32(l1_shared_weight_n)?;
-        self.l1_shared_weight_slow = DeviceBuffer::from_host(&self.stream, &w.l1_shared_weight)?;
-        self.l1_shared_weight_grad = zeros_f32(l1_shared_weight_n)?;
-        self.l1_shared_bias_m = zeros_f32(l1_shared_bias_n)?;
-        self.l1_shared_bias_v = zeros_f32(l1_shared_bias_n)?;
-        self.l1_shared_bias_slow = DeviceBuffer::from_host(&self.stream, &w.l1_shared_bias)?;
-        self.l1_shared_bias_grad = zeros_f32(l1_shared_bias_n)?;
-        self.l2_w_m = zeros_f32(l2_w_n)?;
-        self.l2_w_v = zeros_f32(l2_w_n)?;
-        self.l2_w_slow = DeviceBuffer::from_host(&self.stream, &w.l2_w)?;
-        self.l2_w_grad = zeros_f32(l2_w_n)?;
-        self.l2_b_m = zeros_f32(l2_b_n)?;
-        self.l2_b_v = zeros_f32(l2_b_n)?;
-        self.l2_b_slow = DeviceBuffer::from_host(&self.stream, &w.l2_b)?;
-        self.l2_b_grad = zeros_f32(l2_b_n)?;
-        self.l3_w_m = zeros_f32(l3_w_n)?;
-        self.l3_w_v = zeros_f32(l3_w_n)?;
-        self.l3_w_slow = DeviceBuffer::from_host(&self.stream, &w.l3_w)?;
-        self.l3_w_grad = zeros_f32(l3_w_n)?;
-        self.l3_b_m = zeros_f32(l3_b_n)?;
-        self.l3_b_v = zeros_f32(l3_b_n)?;
-        self.l3_b_slow = DeviceBuffer::from_host(&self.stream, &w.l3_b)?;
-        self.l3_b_grad = zeros_f32(l3_b_n)?;
-        // PSQT (任意): trainer 側で psqt が enabled なら weight 側も `Some` を要求。
-        // load 側で `Some` でも trainer が `None` の組合せ (誤って PSQT 無し trainer に
-        // PSQT 含む weights を入れる) も同じく reject する。
-        match (self.psqt.as_mut(), w.psqt_w.as_ref()) {
-            (Some(psqt), Some(w_psqt)) => {
-                let n = self.feature_set.ft_in() * self.num_buckets;
-                if w_psqt.len() != n {
-                    return Err(invalid_data(format!(
-                        "weight psqt_w length {} != expected {n}",
-                        w_psqt.len()
-                    )));
-                }
-                psqt.w = DeviceBuffer::from_host(&self.stream, w_psqt)?;
-                psqt.w_m = zeros_f32(n)?;
-                psqt.w_v = zeros_f32(n)?;
-                psqt.w_slow = DeviceBuffer::from_host(&self.stream, w_psqt)?;
-                psqt.w_grad = zeros_f32(n)?;
+        if !self.forward_only {
+            let zeros_f32 = |n: usize| -> Result<DeviceBuffer<f32>, Box<dyn std::error::Error>> {
+                DeviceBuffer::<f32>::zeroed(&self.stream, n).map_err(Into::into)
+            };
+            let ft_out = self.ws.ft_out;
+            let l1_out = self.ws.l1_out;
+            let l2_out = self.ws.l2_out;
+            let l2_in = self.ws.l2_in();
+            let l1_w_n = self.num_buckets * l1_out * ft_out;
+            let l1_b_n = self.num_buckets * l1_out;
+            let l1_shared_weight_n = ft_out * l1_out;
+            let l1_shared_bias_n = l1_out;
+            let l2_w_n = self.num_buckets * l2_out * l2_in;
+            let l2_b_n = self.num_buckets * l2_out;
+            let l3_w_n = self.num_buckets * self.ws.l3_in();
+            let l3_b_n = self.num_buckets;
+            self.l1_w_m = zeros_f32(l1_w_n)?;
+            self.l1_w_v = zeros_f32(l1_w_n)?;
+            self.l1_w_slow = DeviceBuffer::from_host(&self.stream, &w.l1_w)?;
+            self.l1_w_grad = zeros_f32(l1_w_n)?;
+            self.l1_b_m = zeros_f32(l1_b_n)?;
+            self.l1_b_v = zeros_f32(l1_b_n)?;
+            self.l1_b_slow = DeviceBuffer::from_host(&self.stream, &w.l1_b)?;
+            self.l1_b_grad = zeros_f32(l1_b_n)?;
+            self.l1_shared_weight_m = zeros_f32(l1_shared_weight_n)?;
+            self.l1_shared_weight_v = zeros_f32(l1_shared_weight_n)?;
+            self.l1_shared_weight_slow =
+                DeviceBuffer::from_host(&self.stream, &w.l1_shared_weight)?;
+            self.l1_shared_weight_grad = zeros_f32(l1_shared_weight_n)?;
+            self.l1_shared_bias_m = zeros_f32(l1_shared_bias_n)?;
+            self.l1_shared_bias_v = zeros_f32(l1_shared_bias_n)?;
+            self.l1_shared_bias_slow = DeviceBuffer::from_host(&self.stream, &w.l1_shared_bias)?;
+            self.l1_shared_bias_grad = zeros_f32(l1_shared_bias_n)?;
+            self.l2_w_m = zeros_f32(l2_w_n)?;
+            self.l2_w_v = zeros_f32(l2_w_n)?;
+            self.l2_w_slow = DeviceBuffer::from_host(&self.stream, &w.l2_w)?;
+            self.l2_w_grad = zeros_f32(l2_w_n)?;
+            self.l2_b_m = zeros_f32(l2_b_n)?;
+            self.l2_b_v = zeros_f32(l2_b_n)?;
+            self.l2_b_slow = DeviceBuffer::from_host(&self.stream, &w.l2_b)?;
+            self.l2_b_grad = zeros_f32(l2_b_n)?;
+            self.l3_w_m = zeros_f32(l3_w_n)?;
+            self.l3_w_v = zeros_f32(l3_w_n)?;
+            self.l3_w_slow = DeviceBuffer::from_host(&self.stream, &w.l3_w)?;
+            self.l3_w_grad = zeros_f32(l3_w_n)?;
+            self.l3_b_m = zeros_f32(l3_b_n)?;
+            self.l3_b_v = zeros_f32(l3_b_n)?;
+            self.l3_b_slow = DeviceBuffer::from_host(&self.stream, &w.l3_b)?;
+            self.l3_b_grad = zeros_f32(l3_b_n)?;
+        }
+        self.step_count = 0;
+        self.sync_stack_forward_weights()?;
+        Ok(())
+    }
+
+    fn load_feature_transform_weights(
+        &mut self,
+        w: &LayerStackWeights,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let psqt_len = self.feature_set.ft_in() * self.num_buckets;
+        match (self.psqt.is_some(), w.psqt_w.as_ref()) {
+            (true, Some(weights)) if weights.len() != psqt_len => {
+                return Err(invalid_data(format!(
+                    "weight psqt_w length {} != expected {psqt_len}",
+                    weights.len()
+                )));
             }
-            (Some(_), None) => {
+            (true, None) => {
                 return Err(invalid_data(
                     "trainer has PSQT enabled but weights have no psqt_w (use a PSQT-trained .bin)"
                         .to_string(),
                 ));
             }
-            (None, Some(_)) => {
+            (false, Some(_)) => {
                 return Err(invalid_data(
                     "weights carry psqt_w but trainer has PSQT disabled (rerun with --psqt)"
                         .to_string(),
                 ));
             }
-            (None, None) => {}
+            _ => {}
         }
-        self.step_count = 0;
-        self.sync_stack_forward_weights()?;
+        self.ft_w = DeviceBuffer::from_host(&self.stream, &w.ft_w)?;
+        self.ft_b = DeviceBuffer::from_host(&self.stream, &w.ft_b)?;
+        #[cfg(feature = "native")]
+        {
+            self.ft_norm_sums_current = false;
+        }
+        if !self.forward_only {
+            let ft_b_n = self.ws.ft_out;
+            let ft_w_n = self.feature_set.ft_weight_len(ft_b_n);
+            self.ft_w_m = ft_moment(
+                &self.stream,
+                ft_w_n,
+                self.fp16_opt_state,
+                self.ft_state_host,
+            )?;
+            self.ft_w_v = ft_moment(
+                &self.stream,
+                ft_w_n,
+                self.fp16_opt_state,
+                self.ft_state_host,
+            )?;
+            self.ft_w_slow = if self.ft_state_host {
+                let mut slow = ft_slow(&self.stream, w.ft_w.len(), true)?;
+                slow.copy_from_host(&self.stream, &w.ft_w)?;
+                slow
+            } else {
+                DeviceBuffer::from_host(&self.stream, &w.ft_w)?
+            };
+            self.ft_w_grad = DeviceBuffer::zeroed(&self.stream, ft_w_n)?;
+            self.ft_b_m = DeviceBuffer::zeroed(&self.stream, ft_b_n)?;
+            self.ft_b_v = DeviceBuffer::zeroed(&self.stream, ft_b_n)?;
+            self.ft_b_slow = DeviceBuffer::from_host(&self.stream, &w.ft_b)?;
+            self.ft_b_grad = DeviceBuffer::zeroed(&self.stream, ft_b_n)?;
+        }
+        if let Some((psqt, weights)) = self.psqt.as_mut().zip(w.psqt_w.as_ref()) {
+            psqt.w = DeviceBuffer::from_host(&self.stream, weights)?;
+            if !self.forward_only {
+                psqt.w_m = DeviceBuffer::<f32>::zeroed(&self.stream, psqt_len)?;
+                psqt.w_v = DeviceBuffer::<f32>::zeroed(&self.stream, psqt_len)?;
+                psqt.w_slow = DeviceBuffer::from_host(&self.stream, weights)?;
+                psqt.w_grad = DeviceBuffer::<f32>::zeroed(&self.stream, psqt_len)?;
+            }
+        }
         Ok(())
     }
 
@@ -1346,6 +3501,24 @@ impl GpuTrainer {
     #[cfg(test)]
     pub(crate) fn l3_b_m_to_host(&self) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
         self.l3_b_m.to_host_vec(&self.stream).map_err(Into::into)
+    }
+
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn l2_l3_weight_grads_to_host_for_test(
+        &self,
+    ) -> Result<[DenseWeightGradTestData; 2], Box<dyn std::error::Error>> {
+        Ok([
+            DenseWeightGradTestData {
+                input: self.ws.l2_input.to_host_vec(&self.stream)?,
+                output_grad: self.ws.dl2_out.to_host_vec(&self.stream)?,
+                weight_grad: self.l2_w_grad.to_host_vec(&self.stream)?,
+            },
+            DenseWeightGradTestData {
+                input: self.ws.l2_acted.to_host_vec(&self.stream)?,
+                output_grad: self.ws.dy_net_output.to_host_vec(&self.stream)?,
+                weight_grad: self.l3_w_grad.to_host_vec(&self.stream)?,
+            },
+        ])
     }
 
     /// device buffer を host に download し `LayerStackWeights` を返す (save_quantised 前)。
@@ -1370,7 +3543,8 @@ impl GpuTrainer {
             }
             None => None,
         };
-        Ok(LayerStackWeights {
+        let weights = LayerStackWeights {
+            head: self.ws.head,
             // factorizer 有効時は ft_w を畳み込んで返すため export spec から
             // factorizer modifier を外す (consumer が train 次元を観測しない不変
             // 条件)。ただし **threat profile は保持する**: threat real 行は coalesce
@@ -1380,7 +3554,14 @@ impl GpuTrainer {
             feature_set: if self.feature_set.ft_factorize() {
                 let base = self.feature_set.feature_set().spec();
                 if let Some(profile) = self.feature_set.threat_profile() {
-                    base.with_threat_profile(profile)
+                    {
+                        let spec = base.with_threat_profile(profile);
+                        if self.partial_threat() {
+                            spec.with_threat_width(self.feature_set.threat_width(self.ws.ft_out))
+                        } else {
+                            spec
+                        }
+                    }
                 } else if let Some(config) = self.feature_set.effect_bucket_config() {
                     base.with_effect_bucket_config(config)
                 } else {
@@ -1390,6 +3571,10 @@ impl GpuTrainer {
                 self.feature_set
             },
             num_buckets: self.num_buckets,
+            bucket_spec: match self.bucket_mode {
+                BucketMode::Spec(s) => Some(s),
+                _ => None,
+            },
             ft_w: {
                 // factorizer 有効時はpiece-input 仮想行を実行へ畳み込み、base 形状で返す
                 // (`save_quantised` の飽和検査・量子化は畳み込み後の値に掛かる)。
@@ -1426,7 +3611,8 @@ impl GpuTrainer {
                 None => self.l3_b.to_host_vec(&self.stream)?,
             },
             psqt_w,
-        })
+        };
+        Ok(weights)
     }
 
     /// raw checkpoint format の全 weight group を format の group 順 (= ft_w, ft_b,
@@ -1456,7 +3642,7 @@ impl GpuTrainer {
         let l1_out = self.ws.l1_out;
         let l2_out = self.ws.l2_out;
         let l2_in = self.ws.l2_in();
-        let ft_w_n = self.feature_set.train_ft_in() * ft_out;
+        let ft_w_n = self.feature_set.train_ft_weight_len(ft_out);
         let ft_b_n = ft_out;
         let l1_w_n = self.num_buckets * l1_out * ft_out;
         let l1_b_n = self.num_buckets * l1_out;
@@ -1464,7 +3650,8 @@ impl GpuTrainer {
         let l1_shared_bias_n = l1_out;
         let l2_w_n = self.num_buckets * l2_out * l2_in;
         let l2_b_n = self.num_buckets * l2_out;
-        let l3_w_n = self.num_buckets * l2_out;
+        let l3_in = self.ws.l3_in();
+        let l3_w_n = self.num_buckets * l3_in;
         let l3_b_n = self.num_buckets;
         let mut groups = vec![
             RawCkptGroupSource {
@@ -1519,7 +3706,7 @@ impl GpuTrainer {
             groups.extend([
                 shared!("l2_shared_weight", l2_out * l2_in, l2, w, w_m, w_v, w_slow),
                 shared!("l2_shared_bias", l2_out, l2, b, b_m, b_v, b_slow),
-                shared!("l3_shared_weight", l2_out, l3, w, w_m, w_v, w_slow),
+                shared!("l3_shared_weight", l3_in, l3, w, w_m, w_v, w_slow),
                 shared!("l3_shared_bias", 1, l3, b, b_m, b_v, b_slow),
             ]);
         }
@@ -1542,7 +3729,7 @@ impl GpuTrainer {
     /// bucket index (padding 行は `-1`) を host へ download する。TF32 経路は有効 bucket segment
     /// だけを cuBLAS で上書きするため、padding 行の 0 初期化が無いと prior step の残差が残る。
     /// その 0 初期化を直接固定する test に使う。
-    #[cfg(all(test, feature = "native-cuda"))]
+    #[cfg(all(test, feature = "oxide-parity"))]
     pub(crate) fn l1_bucket_sorted_and_index_to_host_for_test(
         &self,
     ) -> Result<(Vec<f32>, Vec<i32>), Box<dyn std::error::Error>> {
@@ -1552,7 +3739,12 @@ impl GpuTrainer {
         ))
     }
 
-    #[cfg(all(test, any(feature = "native-cuda", feature = "native-cuda-host")))]
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn ft_state_mapped(&self) -> bool {
+        self.ft_w_m.is_mapped() && self.ft_w_v.is_mapped() && self.ft_w_slow.is_mapped()
+    }
+
+    #[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
     pub(crate) fn raw_checkpoint_state_to_host(
         &self,
     ) -> Result<LayerStackRawCheckpointState, Box<dyn std::error::Error>> {
@@ -1562,6 +3754,27 @@ impl GpuTrainer {
             .map(|source| Ok((source.name, source.to_host(&self.stream)?)))
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         Ok((self.step_count, groups))
+    }
+
+    fn checkpoint_topology(&self) -> Vec<u64> {
+        let (ft, l1, l2, buckets) = (
+            self.ws.ft_out,
+            self.ws.l1_out,
+            self.ws.l2_out,
+            self.num_buckets,
+        );
+        let mut topology = if self.psqt.is_some() {
+            layerstack_topology_with_psqt(ft, l1, l2, buckets).to_vec()
+        } else {
+            layerstack_topology(ft, l1, l2, buckets).to_vec()
+        };
+        if self.ws.head == LayerStackHead::DenseConcat {
+            if self.psqt.is_none() {
+                topology.push(0);
+            }
+            topology.push(nnue_train::raw_checkpoint::DENSE_CONCAT_TOPOLOGY_TAG);
+        }
+        topology
     }
 
     /// `--resume` 用 **raw f32 checkpoint** を atomic に書き出す。
@@ -1579,32 +3792,46 @@ impl GpuTrainer {
         &self,
         path: &Path,
         superbatch: usize,
-        run_id: &str,
+        producer: &CheckpointProducer,
         lr_horizon: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // forward-only trainer の optimizer state は 0-byte のため、resume 可能な
+        // checkpoint を構成できない (D2H が group 長と食い違う)。
+        if self.forward_only {
+            return Err(
+                "save_raw_checkpoint is not available on a forward-only trainer (it has no \
+                 optimizer state to save)"
+                    .into(),
+            );
+        }
         let ft_out = self.ws.ft_out;
         // PSQT 有り ckpt は `[..., num_buckets, num_buckets]` (5 dims) で PSQT 無し
         // (4 dims) と弁別する。PSQT 無し ckpt を PSQT 有り設定で `--resume` すると
         // `topo_count` 不一致で reject される (PSQT bootstrap path は `--init-from`)。
-        let topo4 = layerstack_topology(ft_out, self.ws.l1_out, self.ws.l2_out, self.num_buckets);
-        let topo5 =
-            layerstack_topology_with_psqt(ft_out, self.ws.l1_out, self.ws.l2_out, self.num_buckets);
-        let topology: &[u64] = if self.psqt.is_some() { &topo5 } else { &topo4 };
+        let topology = self.checkpoint_topology();
         save_raw_checkpoint_file(
             path,
             &self.stream,
             &RawCkptArch {
                 feature_set: self.feature_set,
                 arch_kind: ArchKind::LayerStack,
-                bucket_mode: Some(self.bucket_mode.canonical_name()),
+                bucket_mode: Some(&self.bucket_mode.identity()),
                 ft_out: ft_out as u64,
-                topology,
+                topology: &topology,
             },
             &RawCkptMeta {
-                run_id,
+                optimizer: self.optimizer,
+                qat_dense: self.qat_mode == crate::qat::QatMode::Dense,
+                run_id: producer.run_id,
+                net_id: producer.net_id,
+                recipe_fingerprint: producer.recipe_fingerprint,
                 superbatch,
                 step_count: self.step_count,
                 lr_horizon,
+                qat_warmup_steps: self.qat_warmup_steps,
+                lr_total_steps: self.lr_total_steps,
+                adam_bias_correction: self.adam_bias_correction,
+                fv_scale: None,
             },
             &self.raw_ckpt_group_sources(),
         )
@@ -1629,47 +3856,83 @@ impl GpuTrainer {
     pub(crate) fn load_raw_checkpoint(
         &mut self,
         path: &Path,
+        transfer_radam_momentum: bool,
     ) -> Result<RawCkptResumeState, Box<dyn std::error::Error>> {
         let ft_out = self.ws.ft_out;
-        let topo4 = layerstack_topology(ft_out, self.ws.l1_out, self.ws.l2_out, self.num_buckets);
-        let topo5 =
-            layerstack_topology_with_psqt(ft_out, self.ws.l1_out, self.ws.l2_out, self.num_buckets);
-        let topology: &[u64] = if self.psqt.is_some() { &topo5 } else { &topo4 };
+        let topology = self.checkpoint_topology();
         let expected_groups: Vec<(&'static str, usize)> = self
             .raw_ckpt_group_sources()
             .iter()
             .map(|g| (g.name, g.len))
             .collect();
-        let (header, loaded) = load_raw_checkpoint_file(
+        let (mut header, mut loaded) = load_raw_checkpoint_file(
             path,
             &RawCkptArch {
                 feature_set: self.feature_set,
                 arch_kind: ArchKind::LayerStack,
-                bucket_mode: Some(self.bucket_mode.canonical_name()),
+                bucket_mode: Some(&self.bucket_mode.identity()),
                 ft_out: ft_out as u64,
-                topology,
+                topology: &topology,
             },
             &expected_groups,
         )?;
 
+        if !transfer_radam_momentum && !self.forward_only {
+            header.validate_adam_bias_correction(self.adam_bias_correction)?;
+        }
+
+        let forward_only = self.forward_only;
+        if !forward_only {
+            header.prepare_optimizer_state(
+                path,
+                &mut loaded,
+                self.optimizer,
+                transfer_radam_momentum,
+            )?;
+        }
+
+        self.qat_mode = if header.qat_dense {
+            crate::qat::QatMode::Dense
+        } else {
+            crate::qat::QatMode::Off
+        };
+
         // host → device upload (`loaded` の順序は `raw_ckpt_group_sources` = format の
         // group 順)。ft_w の m / v は当該 run の精度 (`fp16_opt_state`) へ量子化して
-        // 載せ直す (checkpoint は真値 f32、mode 非依存)。
+        // 載せ直す (checkpoint は真値 f32、mode 非依存)。forward-only trainer は
+        // optimizer state (`m` / `v` / `slow`) を持たないため weight のみ載せ、
+        // state は 0-byte のまま維持する (file 側は全 group を読了・検証済み)。
         let (ftw_w, ftw_m, ftw_v, ftw_slow) = &loaded[0];
-        self.ft_w = DeviceBuffer::from_host(&self.stream, ftw_w)?;
-        self.ft_w_m =
-            MomentBuf::from_host_f32(&self.stream, ftw_m, self.fp16_opt_state, FT_OPT_M_SCALE)?;
-        self.ft_w_v =
-            MomentBuf::from_host_f32(&self.stream, ftw_v, self.fp16_opt_state, FT_OPT_V_SCALE)?;
-        self.ft_w_slow = DeviceBuffer::from_host(&self.stream, ftw_slow)?;
+        upload_into(&self.stream, &mut self.ft_w, ftw_w)?;
+        #[cfg(feature = "native")]
+        {
+            self.ft_norm_sums_current = false;
+        }
+        if !forward_only {
+            self.ft_w_m.copy_from_host_f32(
+                &self.stream,
+                ftw_m,
+                self.fp16_opt_state,
+                FT_OPT_M_SCALE,
+            )?;
+            self.ft_w_v.copy_from_host_f32(
+                &self.stream,
+                ftw_v,
+                self.fp16_opt_state,
+                FT_OPT_V_SCALE,
+            )?;
+            upload_into(&self.stream, &mut self.ft_w_slow, ftw_slow)?;
+        }
 
         macro_rules! up {
             ($idx:expr, $w:ident, $m:ident, $v:ident, $slow:ident) => {{
                 let (w, m, v, s) = &loaded[$idx];
-                self.$w = DeviceBuffer::from_host(&self.stream, w)?;
-                self.$m = DeviceBuffer::from_host(&self.stream, m)?;
-                self.$v = DeviceBuffer::from_host(&self.stream, v)?;
-                self.$slow = DeviceBuffer::from_host(&self.stream, s)?;
+                upload_into(&self.stream, &mut self.$w, w)?;
+                if !forward_only {
+                    upload_into(&self.stream, &mut self.$m, m)?;
+                    upload_into(&self.stream, &mut self.$v, v)?;
+                    upload_into(&self.stream, &mut self.$slow, s)?;
+                }
             }};
         }
         up!(1, ft_b, ft_b_m, ft_b_v, ft_b_slow);
@@ -1698,10 +3961,12 @@ impl GpuTrainer {
             macro_rules! up_shared {
                 ($idx:expr, $layer:ident, $w:ident, $m:ident, $v:ident, $slow:ident) => {{
                     let (w, m, v, s) = &loaded[$idx];
-                    f.$layer.$w = DeviceBuffer::from_host(&self.stream, w)?;
-                    f.$layer.$m = DeviceBuffer::from_host(&self.stream, m)?;
-                    f.$layer.$v = DeviceBuffer::from_host(&self.stream, v)?;
-                    f.$layer.$slow = DeviceBuffer::from_host(&self.stream, s)?;
+                    upload_into(&self.stream, &mut f.$layer.$w, w)?;
+                    if !forward_only {
+                        upload_into(&self.stream, &mut f.$layer.$m, m)?;
+                        upload_into(&self.stream, &mut f.$layer.$v, v)?;
+                        upload_into(&self.stream, &mut f.$layer.$slow, s)?;
+                    }
                 }};
             }
             up_shared!(10, l2, w, w_m, w_v, w_slow);
@@ -1715,15 +3980,19 @@ impl GpuTrainer {
         // PSQT (任意): 末尾 group (save 側と対称)。
         if let Some(psqt) = self.psqt.as_mut() {
             let (w_host, m_host, v_host, slow_host) = &loaded[psqt_idx];
-            psqt.w = DeviceBuffer::from_host(&self.stream, w_host)?;
-            psqt.w_m = DeviceBuffer::from_host(&self.stream, m_host)?;
-            psqt.w_v = DeviceBuffer::from_host(&self.stream, v_host)?;
-            psqt.w_slow = DeviceBuffer::from_host(&self.stream, slow_host)?;
+            upload_into(&self.stream, &mut psqt.w, w_host)?;
+            if !forward_only {
+                upload_into(&self.stream, &mut psqt.w_m, m_host)?;
+                upload_into(&self.stream, &mut psqt.w_v, v_host)?;
+                upload_into(&self.stream, &mut psqt.w_slow, slow_host)?;
+            }
         }
 
         self.step_count = header.step_count;
+        self.qat_warmup_steps = header.qat_warmup_steps;
+        self.lr_total_steps = header.lr_total_steps;
         self.sync_stack_forward_weights()?;
-        Ok((header.superbatch, header.producer_run_id, header.lr_horizon))
+        Ok((header.superbatch, header.producer(), header.lr_horizon))
     }
 
     /// 全 weight buffer を host に読み出して NaN/Inf がないことを assert する smoke 用 helper。
@@ -1784,12 +4053,282 @@ impl GpuTrainer {
     /// factorizer 有効時の comb は毎 step 末の
     /// [`launch_ft_fold`](Self::launch_ft_fold) が維持する。どちらにも該当しない
     /// 構成 (FP32 + factorizer 無効) は forward が master を直接読むため no-op。
+    fn partial_threat(&self) -> bool {
+        self.feature_set.threat_width(self.ws.ft_out) != self.ws.ft_out
+    }
+
+    fn launch_partial_ft_forward(&self, batch: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = self.ws.ft_out;
+        let forward = self.ft_w_fold32.as_ref().unwrap_or(&self.ft_w);
+        #[cfg(feature = "native")]
+        self.build_ft_forward_order(batch)?;
+        #[cfg(feature = "native")]
+        let wide = self.partial_forward_wide;
+        #[cfg(not(feature = "native"))]
+        let wide = false;
+        let lanes = if wide {
+            8
+        } else if cfg!(feature = "native")
+            && rows.is_multiple_of(8)
+            && self.feature_set.threat_width(rows).is_multiple_of(8)
+        {
+            4
+        } else {
+            1
+        };
+        debug_assert!((batch as u64) < PARTIAL_FT_PIECE_LIMITS);
+        let piece_limits = if self.ws.compact_inputs.is_some() {
+            PARTIAL_FT_PIECE_LIMITS
+        } else {
+            0
+        };
+        for perspective in 0..2 {
+            let indices = if perspective == 0 {
+                &self.ws.stm_idx_dev
+            } else {
+                &self.ws.nstm_idx_dev
+            };
+            #[cfg(feature = "native")]
+            let (order, order_base) = (&self.ws.ft_order, (perspective * batch) as u32);
+            #[cfg(not(feature = "native"))]
+            let (order, order_base) = (indices, u32::MAX);
+            let batch_order = batch as u64 | ((order_base as u64) << 32) | piece_limits;
+            let config = cfg_partial_ft_1d(batch * rows / lanes);
+            // SAFETY: weights use the packed FT layout; order maps each position
+            // exactly once and the output buffer covers all batch columns.
+            if self.ft_fp16_out {
+                let output = if perspective == 0 {
+                    self.ws.ft_stm_out_h.as_ref()
+                } else {
+                    self.ws.ft_nstm_out_h.as_ref()
+                }
+                .expect("FP16 output allocated");
+                #[cfg(feature = "native")]
+                if let Some(half) = &self.partial_ft_w_h {
+                    // SAFETY: wide selection ensures both half-widths are aligned to eight FP16 elements.
+                    unsafe {
+                        if wide {
+                            cuda_launch! {
+                                kernel: partial_ft_forward_fp16_weights_out_wide, stream: self.stream, module: self.module, config: config,
+                                args: [slice(half), slice(indices), slice(self.ws.nnz_dev), slice(output),
+                                       slice(self.partial_ft_shape), batch_order, slice(order)]
+                            }
+                        } else {
+                            cuda_launch! {
+                                kernel: partial_ft_forward_fp16_weights_out, stream: self.stream, module: self.module, config: config,
+                                args: [slice(half), slice(indices), slice(self.ws.nnz_dev), slice(output),
+                                       slice(self.partial_ft_shape), batch_order, slice(order)]
+                            }
+                        }
+                    }?;
+                    continue;
+                }
+                unsafe {
+                    cuda_launch! {
+                        kernel: partial_ft_forward_fp16_out, stream: self.stream, module: self.module, config: config,
+                        args: [slice(forward), slice(indices), slice(self.ws.nnz_dev), slice(output),
+                               slice(self.partial_ft_shape), batch_order, slice(order)]
+                    }
+                }?;
+            } else {
+                let output = if perspective == 0 {
+                    &self.ws.ft_stm_out
+                } else {
+                    &self.ws.ft_nstm_out
+                };
+                #[cfg(feature = "native")]
+                if let Some(half) = &self.partial_ft_w_h {
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_forward_fp16_weights, stream: self.stream, module: self.module, config: config,
+                            args: [slice(half), slice(indices), slice(self.ws.nnz_dev), slice(output),
+                                   slice(self.partial_ft_shape), batch_order, slice(order)]
+                        }
+                    }?;
+                    continue;
+                }
+                unsafe {
+                    cuda_launch! {
+                        kernel: partial_ft_forward, stream: self.stream, module: self.module, config: config,
+                        args: [slice(forward), slice(indices), slice(self.ws.nnz_dev), slice(output),
+                               slice(self.partial_ft_shape), batch_order, slice(order)]
+                    }
+                }?;
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_partial_ft_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(feature = "native")]
+        if let Some(comb) = &self.partial_ft_w_h {
+            // SAFETY: one block writes each real row; virtual partners are in the master.
+            return unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_fold_to_fp16, stream: self.stream, module: self.module,
+                    config: LaunchConfig {
+                        grid_dim: (self.ws.ft_in as u32, 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                           slice(self.partial_ft_shape), slice(comb)]
+                }
+            }
+            .map_err(Into::into);
+        }
+        if let Some(comb) = self.ft_w_fold32.as_ref() {
+            // SAFETY: the cache has the real packed length; virtual partners lie in the master.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_fold, stream: self.stream, module: self.module,
+                    config: cfg_partial_ft_1d(comb.len()),
+                    args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                           slice(self.partial_ft_shape), slice(comb)]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    fn launch_partial_ft_norms(
+        &self,
+        norms: &DeviceBuffer<f32>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = self.ws.ft_out;
+        // SAFETY: 256 disjoint partial sums per column cover all packed real and virtual rows.
+        unsafe {
+            cuda_launch! {
+                kernel: partial_ft_norm, stream: self.stream, module: self.module,
+                config: cfg_partial_ft_1d(rows * 256),
+                args: [slice(self.ft_w), slice(self.partial_ft_shape), slice(self.partial_norm_sums)]
+            }
+        }?;
+        // SAFETY: the reduction reads all partitions and writes one norm per FT column.
+        unsafe {
+            cuda_launch! {
+                kernel: partial_ft_norm_finalize, stream: self.stream, module: self.module,
+                config: cfg_1d(rows),
+                args: [slice(self.partial_norm_sums), slice(norms), rows as u32]
+            }
+        }?;
+        Ok(())
+    }
+
+    fn launch_partial_ft_gather(
+        &self,
+        perspective: usize,
+        scale: f32,
+        active_rows_only: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(not(feature = "native"))]
+        let _ = active_rows_only;
+        let spec = self.feature_set;
+        let rows = self.ws.ft_out;
+        let config = cfg_partial_ft_1d(spec.ft_weight_len(rows));
+        if self.ft_fp16_out {
+            let gradient = if perspective == 0 {
+                self.ws.dft_stm_out_h.as_ref()
+            } else {
+                self.ws.dft_nstm_out_h.as_ref()
+            }
+            .expect("FP16 gradients allocated");
+            #[cfg(feature = "native")]
+            if rows.is_multiple_of(4) && spec.threat_width(rows).is_multiple_of(4) {
+                let base = spec.base_ft_in();
+                let threats = spec.threat_dims();
+                let width = spec.threat_width(rows);
+                if active_rows_only && self.partial_gather == PartialGather::Tile {
+                    // Separate the widths so the grid needs no empty Threat column tiles.
+                    for (first, count, packed_width) in [(0, base, rows), (base, threats, width)] {
+                        if count == 0 {
+                            continue;
+                        }
+                        // SAFETY: each launch owns its section of the packed real block.
+                        // Both half-boundaries are even and the mask covers both sections.
+                        unsafe {
+                            cuda_launch! {
+                                kernel: partial_ft_gather_fp16_pairs_active_tile, stream: self.stream, module: self.module,
+                                config: partial_ft_gather_tile_config(count, packed_width),
+                                args: [slice(gradient), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                                       slice(self.ft_w_grad), slice(self.ws.ft_active_rows), first as u32,
+                                       count as u32, rows as u32, packed_width as u32, perspective as u32, scale]
+                            }
+                        }?;
+                    }
+                    return Ok(());
+                }
+                let config = partial_ft_gather_row_config(base, threats, rows, width)?;
+                // SAFETY: both half-boundaries are even, so each aligned pair stays in
+                // one half of a row. The grid and active mask cover the packed real block.
+                return unsafe {
+                    if active_rows_only {
+                        cuda_launch! {
+                            kernel: partial_ft_gather_fp16_pairs_active_row, stream: self.stream, module: self.module,
+                            config: config,
+                            args: [slice(gradient), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                                   slice(self.ft_w_grad), slice(self.partial_ft_shape), perspective as u32, scale,
+                                   slice(self.ws.ft_active_rows)]
+                        }
+                    } else {
+                        cuda_launch! {
+                            kernel: partial_ft_gather_fp16_pairs, stream: self.stream, module: self.module,
+                            config: config,
+                            args: [slice(gradient), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                                   slice(self.ft_w_grad), slice(self.partial_ft_shape), perspective as u32, scale]
+                        }
+                    }
+                }
+                .map_err(Into::into);
+            }
+            // SAFETY: inverse-index offsets address valid batch rows; one thread owns each compact parameter.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_gather_fp16, stream: self.stream, module: self.module, config: config,
+                    args: [slice(gradient), slice(self.ws.feat_positions), slice(self.ws.feat_offsets), slice(self.ft_w_grad),
+                           slice(self.partial_ft_shape), perspective as u32, scale]
+                }
+            }?;
+        } else {
+            let gradient = if perspective == 0 {
+                &self.ws.dft_stm_out
+            } else {
+                &self.ws.dft_nstm_out
+            };
+            #[cfg(feature = "native")]
+            if active_rows_only {
+                // SAFETY: the mask covers every real feature addressed by the inverse index.
+                return unsafe {
+                    cuda_launch! {
+                        kernel: partial_ft_gather_active, stream: self.stream, module: self.module, config: config,
+                        args: [slice(gradient), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                               slice(self.ft_w_grad), slice(self.partial_ft_shape), perspective as u32, 1.0_f32,
+                               slice(self.ws.ft_active_rows)]
+                    }
+                }
+                .map_err(Into::into);
+            }
+            // SAFETY: same bounds and ownership as the FP16-gradient variant.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_gather, stream: self.stream, module: self.module, config: config,
+                    args: [slice(gradient), slice(self.ws.feat_positions), slice(self.ws.feat_offsets), slice(self.ft_w_grad),
+                           slice(self.partial_ft_shape), perspective as u32, 1.0_f32]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn sync_ft_forward_weights(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.partial_threat() {
+            return self.launch_partial_ft_fold();
+        }
         if self.feature_set.ft_factorize() {
             return self.launch_ft_fold();
         }
         if let Some(mut ft_w_h) = self.ft_w_h.as_mut() {
-            let ft_w_n = self.feature_set.train_ft_in() * self.ws.ft_out;
+            let ft_w_n = self.feature_set.train_ft_weight_len(self.ws.ft_out);
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                 // stream の完了を待つ同期点まで生存する device allocation。
@@ -1813,6 +4352,9 @@ impl GpuTrainer {
     /// (constructor が「factorize ⇒ comb buffer がちょうど 1 つ」を確立済みで、
     /// buffer 欠落は配線バグなので silent skip せず fail-fast にする)。
     fn launch_ft_fold(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.partial_threat() {
+            return self.launch_partial_ft_fold();
+        }
         // release でも検査する: 非 factorize で誤呼び出しされると ft_fp16 構成
         // では train 形状 mirror へ base 想定の fold が走り OOB read になるため、
         // 入口で止める (呼び出し 2 箇所はどちらも factorize を gate 済み)。
@@ -1886,26 +4428,34 @@ impl GpuTrainer {
         &mut self,
         batch: &BatchData,
         lr: f32,
-        wdl_lambda: f32,
+        wdl_lambda: impl Into<WdlBlend>,
         loss: LossKind,
     ) -> Result<f64, Box<dyn std::error::Error>> {
+        // forward-only trainer は optimizer state と backward workspace を 0-byte で
+        // 確保しているため、backward / optimizer kernel の launch は out-of-bounds に
+        // なる。学習経路への直入りをここで閉じる。
+        if self.forward_only {
+            return Err(
+                "step is not available on a forward-only trainer (it has no optimizer state); \
+                 construct the trainer with GpuTrainer::new to train"
+                    .into(),
+            );
+        }
         // 環境変数 `NNUE_TRAIN_STEP_PROFILE` がセットされていれば各 phase の境界で
         // `synchronize()` + 経過時間を stderr に出す (粗い h2d / forward / backward /
         // optimizer / teardown breakdown 用)。未設定なら追加の sync ゼロ。
         // WSL2 では ncu の GPU perf counter が使えず nsys も GPU-side kernel trace を
         // 取れないため、この粗い event timing が代替手段。
         let profile_step = std::env::var_os("NNUE_TRAIN_STEP_PROFILE").is_some();
-        if profile_step {
-            self.stream.synchronize()?;
-        }
         let mut prof_t0 = std::time::Instant::now();
         let result = self.step_impl(
             batch,
             StepOptions {
                 lr,
-                wdl_lambda,
+                wdl_lambda: wdl_lambda.into(),
                 loss,
                 validate: false,
+                forward_output: false,
                 profile_step,
                 prof_t0: &mut prof_t0,
             },
@@ -1922,6 +4472,97 @@ impl GpuTrainer {
         Ok(result.loss)
     }
 
+    #[cfg(feature = "native")]
+    fn launch_ft_post_qat_sorted(&self, b: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let (b_u32, ft_out) = (b as u32, self.ws.ft_out);
+        if self.ft_fp16_out {
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: ft_post_perspective_fwd_fp16_qat_sorted,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * ft_out),
+                    args: [
+                        slice(self.ws.ft_stm_out_h.as_ref()
+                            .expect("ft_stm_out_h is Some when ft_fp16_out is enabled")),
+                        slice(self.ws.ft_nstm_out_h.as_ref()
+                            .expect("ft_nstm_out_h is Some when ft_fp16_out is enabled")),
+                        slice(self.ft_b),
+                        slice(self.ws.bucket_inverse_perm_dev),
+                        slice_mut(self.ws.combined_sorted),
+                        b_u32, ft_out as u32, FT_POST_SCALE
+                    ]
+                }
+            }?;
+        } else {
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: ft_post_perspective_fwd_qat_sorted,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * ft_out),
+                    args: [
+                        slice(self.ws.ft_stm_out),
+                        slice(self.ws.ft_nstm_out),
+                        slice(self.ft_b),
+                        slice(self.ws.bucket_inverse_perm_dev),
+                        slice_mut(self.ws.combined_sorted),
+                        b_u32, ft_out as u32, FT_POST_SCALE
+                    ]
+                }
+            }?;
+        }
+
+        Ok(())
+    }
+
+    /// FP32 L1 forward of the per-bucket and shared layers into `l1_total` (original row order),
+    /// reading the bucket-sorted `combined_sorted` and permutation built by the same forward.
+    fn launch_l1_fwd_with_shared_sorted(
+        &self,
+        padded_b: usize,
+        n_out_tiles: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (ft_out, l1_out) = (self.ws.ft_out, self.ws.l1_out);
+        debug_assert!(padded_b.is_multiple_of(16) && ft_out.is_multiple_of(16));
+        // SAFETY: `combined_sorted` holds `padded_b * ft_out` floats and the sorted bucket /
+        // permutation arrays `padded_b` entries; every non-padding permutation entry is a row
+        // below the real batch, which `l1_total` (`batch * l1_out`) covers. The weights match
+        // `l1_w` `[num_buckets, l1_out, ft_out]` and `l1_shared_weight` `[ft_out, l1_out]`.
+        unsafe {
+            cuda_launch! {
+                kernel: dense_mm_fwd_l1_with_shared_sorted,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: ((padded_b / 16) as u32, n_out_tiles as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(self.ws.combined_sorted), slice(self.l1_w), slice(self.l1_b),
+                       slice(self.l1_shared_weight), slice(self.l1_shared_bias),
+                       slice(self.ws.bucket_idx_sorted_dev), slice(self.ws.bucket_perm_dev),
+                       slice(self.ws.l1_total), padded_b as u32, ft_out as u32,
+                       l1_out as u32, self.num_buckets as u32]
+            }
+        }?;
+        Ok(())
+    }
+
+    fn bucket_weight_grad_chunks(&self, batch: u32, padded_batch: usize, block: u32) -> (u32, u32) {
+        // Round the chunk size down so power-of-two alignment preserves the target parallelism.
+        let row_shift = batch
+            .div_ceil(self.device_occupancy.fill_blocks(block))
+            .max(16)
+            .ilog2();
+        // The end offset is bounded by padded_batch, including alignment gaps.
+        let chunks = ((padded_batch as u32) >> row_shift) + self.num_buckets as u32;
+        (chunks, row_shift)
+    }
+
     /// tf32 per-bucket cuBLAS 経路が使う、各 bucket の sorted 開始行と real row 数を host
     /// で求める。device の `count_buckets` + `exclusive_scan_aligned` (align 16) と同一手順で
     /// `batch.bucket_idx` (original order、有効値 `[0, num_buckets)`) を走査するため、結果は
@@ -1930,21 +4571,20 @@ impl GpuTrainer {
     /// `count == 0` の bucket は空 (呼び出し側で skip)。
     fn l1_bucket_segments(&self, batch: &BatchData) -> [(u32, u32); MAX_SUPPORTED_NUM_BUCKETS] {
         let nb = self.num_buckets;
-        let mut counts = [0_u32; MAX_SUPPORTED_NUM_BUCKETS];
+        let mut segs = [(0_u32, 0_u32); MAX_SUPPORTED_NUM_BUCKETS];
         for &bk in batch.bucket_idx.iter() {
             if bk >= 0 && (bk as usize) < nb {
-                counts[bk as usize] += 1;
+                segs[bk as usize].1 += 1;
             }
         }
-        let mut segs = [(0_u32, 0_u32); MAX_SUPPORTED_NUM_BUCKETS];
         let mut acc: u32 = 0;
-        for (g, &m) in counts.iter().enumerate().take(nb) {
+        for (start, count) in &mut segs[..nb] {
             let rem = acc % 16;
             if rem != 0 {
                 acc += 16 - rem;
             }
-            segs[g] = (acc, m);
-            acc += m;
+            *start = acc;
+            acc += *count;
         }
         segs
     }
@@ -1966,9 +4606,6 @@ impl GpuTrainer {
         wdl_lambda: f32,
         loss: LossKind,
     ) -> Result<StepOutput, Box<dyn std::error::Error>> {
-        // 直前の training step の GPU work 完了を待つ。検証 forward の H2D / kernel が
-        // in-flight な training compute と input buffer を取り合わないことを保証する。
-        self.stream.synchronize()?;
         let profile_step = std::env::var_os("NNUE_TRAIN_STEP_PROFILE").is_some();
         let mut prof_t0 = std::time::Instant::now();
         // lr は validate モードでは optimizer を呼ばないため未使用 (0.0 を渡す)。
@@ -1976,13 +4613,51 @@ impl GpuTrainer {
             batch,
             StepOptions {
                 lr: 0.0,
-                wdl_lambda,
+                wdl_lambda: wdl_lambda.into(),
                 loss,
                 validate: true,
+                forward_output: false,
                 profile_step,
                 prof_t0: &mut prof_t0,
             },
         )
+    }
+
+    /// forward だけを実行して per-position の net 出力を返す (loss kernel を
+    /// launch しない)。weight / optimizer state は一切更新しないため forward-only
+    /// trainer でも使える。リスコア driver が i16 score sidecar のラベル値を
+    /// 作るための入口で、forward 部の数値は [`GpuTrainer::validate`] と同一
+    /// (同じ kernel 列の loss 手前まで)。
+    pub(crate) fn forward_step(
+        &mut self,
+        batch: &nnue_train::dataloader::Batch,
+        bucket_idx: &[i32],
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        if batch.feature_set != self.feature_set {
+            return Err(format!(
+                "batch feature set '{}' does not match trainer feature set '{}'",
+                batch.feature_set.canonical_name(),
+                self.feature_set.canonical_name(),
+            )
+            .into());
+        }
+        let data = BatchData::from_batch_ref(batch, bucket_idx);
+        let profile_step = std::env::var_os("NNUE_TRAIN_STEP_PROFILE").is_some();
+        let mut prof_t0 = std::time::Instant::now();
+        let out = self.step_impl(
+            &data,
+            StepOptions {
+                lr: 0.0,
+                wdl_lambda: WdlBlend::default(),
+                // forward_output 経路は loss kernel を launch しないため未使用。
+                loss: LossKind::Sigmoid { scale: 1.0 },
+                validate: true,
+                forward_output: true,
+                profile_step,
+                prof_t0: &mut prof_t0,
+            },
+        )?;
+        Ok(out.net_output)
     }
 
     /// `step` の実体。`loss` が [`LossKind::Sigmoid`] なら `loss_wdl` (plain sigmoid-MSE)、
@@ -1991,7 +4666,8 @@ impl GpuTrainer {
     /// Forward path (15 step) は本 file の `#[kernel]` 群で実装する。中間
     /// activation は `GpuTrainer` 上の永続 workspace
     /// (`self.ws.*`) を使い回す — forward の各 activation は読まれる前に kernel が
-    /// 全 cell を上書きするので memset 不要。Backward path (~16 step): forward 逆順、`*_grad`
+    /// 全 cell を上書きするので memset 不要 (`combined_sorted` の padding 行だけは毎 step 0 に戻す)。
+    /// Backward path (~16 step): forward 逆順、`*_grad`
     /// buffer は本 method 冒頭で `memset_async(0)` で reset してから kernel が書き込む
     /// (per-bucket weight grad は sorted + split-K kernel の atomicAdd、FT / L1 shared / bias の
     /// grad も atomic accumulate なので reset 必須。`dl1_total` も `slice_scatter_2d` の
@@ -2014,6 +4690,15 @@ impl GpuTrainer {
         batch: &BatchData,
         options: StepOptions<'_>,
     ) -> Result<StepOutput, Box<dyn std::error::Error>> {
+        if self.input_step_poisoned {
+            return Err(
+                "a previous step failed after switching input buffers; recreate the trainer".into(),
+            );
+        }
+        if options.validate || options.profile_step {
+            self.stream.synchronize()?;
+            *options.prof_t0 = std::time::Instant::now();
+        }
         let b = batch.n_pos;
         if b == 0 {
             return Ok(StepOutput {
@@ -2021,18 +4706,97 @@ impl GpuTrainer {
                 net_output: Vec::new(),
             });
         }
-        // defense-in-depth: tiled kernels (grid=b/16) は b % 16 == 0 を要求する。
-        // CLI で `--batch-size` を 16 倍数に reject 済 (`run_training`)、`BucketedPrefetchedLoader`
-        // も `n_positions == batch_size` を保証する (`BucketedPrefetchedLoader::next_batch` の
-        // 契約) ため通常到達しない。
-        // release で debug_assert! が消えるので、ここで `step_impl` 直入りされた場合の保険として
-        // 明示的な runtime check を入れる。
         let mut context = StepContext::new(self, batch, options)?;
-        if let Some(output) = self.forward(batch, &mut context)? {
+        if self.qat_active() {
+            self.configure_qat(None)?;
+        }
+        #[cfg(feature = "native")]
+        if self.qat_active() {
+            self.qat_prepare()?;
+        }
+        let result: Result<Option<StepOutput>, Box<dyn std::error::Error>> = (|| {
+            if let Some(output) = self.forward(batch, &mut context)? {
+                return Ok(Some(output));
+            }
+            self.backward(&mut context)?;
+            Ok(None)
+        })();
+        #[cfg(feature = "native")]
+        if self.qat_active() {
+            self.qat_swap();
+        }
+        if let Some(output) = result? {
+            self.complete_input_step()?;
             return Ok(output);
         }
-        self.backward(&mut context)?;
+        #[cfg(test)]
+        if self.skip_optimizer_for_test {
+            self.complete_input_step()?;
+            return Ok(StepOutput {
+                loss: 0.0,
+                net_output: Vec::new(),
+            });
+        }
         self.optimizer_step(&mut context)
+    }
+
+    fn complete_input_step(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.input_ring.mark_step_done(&self.stream)?;
+        self.input_step_poisoned = false;
+        Ok(())
+    }
+
+    fn dense_concat_activations(
+        &mut self,
+        batch: usize,
+        include_l2: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let l2_out = if include_l2 { self.ws.l2_out } else { 0 };
+        #[cfg(feature = "native")]
+        if self.qat_active() {
+            let output = if include_l2 {
+                &self.ws.l2_acted
+            } else {
+                &self.ws.l2_input
+            };
+            return self.dense_concat_qat_activations(batch, l2_out, output);
+        }
+        let output = if include_l2 {
+            &mut self.ws.l2_acted
+        } else {
+            &mut self.ws.l2_input
+        };
+        // SAFETY: both input rows cover the batch, and output matches the requested concatenation.
+        unsafe {
+            cuda_launch! {
+                kernel: dense_concat_activations, stream: self.stream, module: self.module,
+                config: cfg_1d(batch * 2 * (self.ws.l1_out + l2_out)),
+                args: [
+                    slice(self.ws.l1_total), slice(self.ws.l2_dense_out), slice_mut(*output),
+                    batch as u32, self.ws.l1_out as u32, l2_out as u32, L1_SQR_SCALE
+                ]
+            }
+        }?;
+        Ok(())
+    }
+
+    fn dense_concat_output(&mut self, batch: usize) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(feature = "native")]
+        if self.qat_active() {
+            return self.dense_concat_qat_output(batch);
+        }
+        // SAFETY: the L1 buffer has two or more values per row and each output row is unique.
+        unsafe {
+            cuda_launch! {
+                kernel: dense_concat_output, stream: self.stream, module: self.module,
+                config: cfg_1d(batch),
+                args: [
+                    slice(self.ws.l1_total), slice(self.ws.l3_out), slice_mut(self.ws.net_output),
+                    batch as u32, self.ws.l1_out as u32
+                ]
+            }
+        }?;
+        Ok(())
     }
 
     fn forward(
@@ -2044,6 +4808,7 @@ impl GpuTrainer {
             wdl_lambda,
             loss,
             validate,
+            forward_output,
             profile_step,
             b,
             b_u32,
@@ -2079,8 +4844,16 @@ impl GpuTrainer {
         // する。H2D は直前 step の compute と並走し、compute stream は H2D 完了 event を
         // 待ってから forward に進む ([`InputUploadRing`])。pageable な dataloader `Vec`
         // は ring 内の pinned host buffer 経由で copy engine の DMA に載る。
-        std::mem::swap(&mut self.ws.stm_idx_dev, &mut self.ws.stm_idx_dev_back);
-        std::mem::swap(&mut self.ws.nstm_idx_dev, &mut self.ws.nstm_idx_dev_back);
+        // A failed swap/upload sequence leaves the physical slots out of sync with the ring.
+        self.input_step_poisoned = true;
+        let (upload_stm, upload_nstm) = if let Some(slots) = &mut self.ws.compact_inputs {
+            slots.swap(0, 1);
+            (&slots[0].0, &slots[0].1)
+        } else {
+            std::mem::swap(&mut self.ws.stm_idx_dev, &mut self.ws.stm_idx_dev_back);
+            std::mem::swap(&mut self.ws.nstm_idx_dev, &mut self.ws.nstm_idx_dev_back);
+            (&self.ws.stm_idx_dev, &self.ws.nstm_idx_dev)
+        };
         std::mem::swap(&mut self.ws.nnz_dev, &mut self.ws.nnz_dev_back);
         std::mem::swap(
             &mut self.ws.bucket_idx_dev,
@@ -2090,9 +4863,9 @@ impl GpuTrainer {
         std::mem::swap(&mut self.ws.wdl_dev, &mut self.ws.wdl_dev_back);
         self.input_ring.upload(
             &self.stream,
-            &self.ws.stm_idx_dev,
+            upload_stm,
             batch.stm_indices,
-            &self.ws.nstm_idx_dev,
+            upload_nstm,
             batch.nstm_indices,
             &self.ws.nnz_dev,
             batch.nnz,
@@ -2102,7 +4875,24 @@ impl GpuTrainer {
             batch.score,
             &self.ws.wdl_dev,
             batch.wdl,
+            self.feature_set.threat_width(ft_out) != ft_out,
         )?;
+        #[cfg(feature = "native")]
+        if let Some([(packed_stm, packed_nstm), _]) = &self.ws.compact_inputs {
+            // SAFETY: pack_sparse_index_rows slices each stride-sized row by count, so count
+            // <= stride. Each offset + count ends within the appended values uploaded after
+            // the offset table. The compute stream waits for H2D before expansion and dense reads.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_expand_indices, stream: self.stream, module: self.module,
+                    config: cfg_1d(b * 32),
+                    args: [slice(packed_stm), slice(packed_nstm), slice_mut(self.ws.nnz_dev),
+                           slice_mut(self.ws.stm_idx_dev), slice_mut(self.ws.nstm_idx_dev),
+                           b_u32, self.ws.max_active as u32,
+                           if self.partial_threat() { self.feature_set.base_ft_in() as u32 } else { 0 }]
+                }
+            }?;
+        }
         // per_pos_norm は scalar (1/n_pos) として直接 kernel arg に渡す。
 
         // loss_acc / weight_sum_acc reset (accumulate semantics、再 alloc せず memset)
@@ -2113,19 +4903,25 @@ impl GpuTrainer {
         // -- Forward step 1-2: sparse_ft_forward × 2 (stm, nstm) --
         // 中間 activation は workspace (`self.ws.*`) を使い回す (再 alloc 無し)。
         // forward の各 activation は読まれる前に kernel が全 cell を上書きするので memset 不要。
-        // sparse_ft_forward は 1 thread = 4 row (output cell) なので grid は b * ft_out / 4。
-        // ft_out は `--ft-out` 検証で 128 の倍数 (= 4 の倍数) を保証済。
+        // ft_out は `--ft-out` 検証で 128 の倍数を保証済。
         // forward kernel は 3 通り:
         //  - `ft_fp16_out`: `sparse_ft_forward_fp16_out` — f16 weight read + f16 出力
         //    (`ft_*_out_h`)。書き出し DRAM 帯域も半減。
         //  - `ft_fp16` のみ: `sparse_ft_forward_fp16` — f16 weight read + f32 出力。
         //  - どちらも無し: `sparse_ft_forward` — FP32 path、bit-identical。
-        // いずれも累算は f32、1 thread = 4 row なので grid は b * ft_out / 4。
+        // 累算は f32。全幅の forward は通常 1 thread で 4 出力列を処理する (grid は b * ft_out / 4)。
+        // native の全幅 Threat の wide FP16-out は 1 thread で 8 出力列を処理する (grid は b * ft_out / 8)。
         // factorizer 有効時は weight 入力が畳み込み済み comb (`ft_w_h` / `ft_w_fold32`、
         // base 形状) になるだけで、kernel・launch 次元 (`ws.ft_in` / `ws.max_active`
         // は base 値) とも無効時と同一。
+        // native backend は同じ 3 通りを玉 bucket 順に並べた `*_ordered` で起動する。
         debug_assert!(ft_out.is_multiple_of(4));
-        if self.ft_fp16_out {
+        #[cfg(feature = "native")]
+        self.launch_ft_forward_ordered(b)?;
+        #[cfg(not(feature = "native"))]
+        if self.partial_threat() {
+            self.launch_partial_ft_forward(b)?;
+        } else if self.ft_fp16_out {
             let ft_w_h = self
                 .ft_w_h
                 .as_ref()
@@ -2245,59 +5041,12 @@ impl GpuTrainer {
         }
         prof_tick!("fwd_ft");
 
-        // -- Forward step 3: ft_post_perspective_fwd → combined (B × ft_out) --
-        // `ft_fp16_out` 時は f16 入力版 (`ft_post_perspective_fwd_fp16`)。`combined` 出力は
-        // 両 path とも f32 (後続 dense L1 path が f32 で読む)。
-        if self.ft_fp16_out {
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: ft_post_perspective_fwd_fp16,
-                    stream: self.stream,
-                    module: self.module,
-                    config: cfg_1d(b * ft_out),
-                    args: [
-                        slice(self.ws.ft_stm_out_h.as_ref()
-                            .expect("ft_stm_out_h is Some when ft_fp16_out is enabled")),
-                        slice(self.ws.ft_nstm_out_h.as_ref()
-                            .expect("ft_nstm_out_h is Some when ft_fp16_out is enabled")),
-                        slice(self.ft_b),
-                        slice_mut(self.ws.combined),
-                        b_u32, ft_out as u32, FT_POST_SCALE
-                    ]
-                }
-            }?;
-        } else {
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: ft_post_perspective_fwd,
-                    stream: self.stream,
-                    module: self.module,
-                    config: cfg_1d(b * ft_out),
-                    args: [
-                        slice(self.ws.ft_stm_out),
-                        slice(self.ws.ft_nstm_out),
-                        slice(self.ft_b),
-                        slice_mut(self.ws.combined),
-                        b_u32, ft_out as u32, FT_POST_SCALE
-                    ]
-                }
-            }?;
-        }
-
-        prof_tick!("fwd_ftpost");
-
         // Forward L1 (per-bucket dense)。bucket sort で row を bucket_idx 昇順に並べ替え、
-        // 各 bucket の sorted 開始 offset を TILE_B=16 境界に align してから
-        // `dense_mm_fwd_bucket_tiled_l1_sorted` を 1-bucket-per-block で走らせ (per-K-tile の
-        // W_TILE shared-mem load は 1 bucket 分のみ)、inverse permute で `l1_bucket` を
-        // original order に戻す。出力次元 `l1_out` は 16 幅の out-tile (grid_y = n_out_tiles)
-        // で消化するため任意の値に対応する。
-        // 数値同等性: fwd_L1 は per-row independent (k 加算順保持) のため baseline と bit-exact、
-        // sort stability に依らない。
+        // 各 bucket の sorted 開始 offset を TILE_B=16 境界に align する。FP32 は
+        // `dense_mm_fwd_l1_with_shared_sorted` を 1-bucket-per-block で走らせ、L1 shared 層と
+        // 合わせた `l1_total` を元の行順へ直接書く。出力次元 `l1_out` は 16 幅の out-tile
+        // (grid_y = n_out_tiles) で消化するため任意の値に対応する。
+        // 数値同等性: per-row independent (k 加算順保持) のため sort stability に依らない。
         let padded_b = padded_sort_batch(b, self.num_buckets);
         debug_assert!(
             ft_out.is_multiple_of(16)
@@ -2305,10 +5054,11 @@ impl GpuTrainer {
                 && b.is_multiple_of(16)
         );
 
-        // a) histogram + 16-aligned scan + scatter。aligned offset で各 bucket が 16-row
+        // histogram + 16-aligned scan + scatter。aligned offset で各 bucket が 16-row
         // 境界に整列し、bucket 末端 / 次 bucket 開始間に padding 行ができる。padding 行は
         // bucket=-1 で initialise (sorted kernel 側で skip)、perm も -1 sentinel (inverse
-        // permute が skip)。
+        // permute が skip)。L2/L3 の weight backward は同じ stream 上で perm と
+        // offset を再利用し、count で各 bucket の実データ行だけを読む。
         memset_zero(&self.stream, &self.ws.bucket_counts_dev)?;
         memset_zero(&self.stream, &self.ws.bucket_write_ctr_dev)?;
         memset_minus_one_i32(&self.stream, &self.ws.bucket_perm_dev)?;
@@ -2350,7 +5100,7 @@ impl GpuTrainer {
             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
             // stream の完了を待つ同期点まで生存する device allocation。
             cuda_launch! {
-                kernel: scatter_bucket_perm,
+                kernel: scatter_bucket_perm_inverse,
                 stream: self.stream, module: self.module,
                 config: cfg_1d(b),
                 args: [
@@ -2359,36 +5109,92 @@ impl GpuTrainer {
                     slice(self.ws.bucket_write_ctr_dev),
                     slice(self.ws.bucket_perm_dev),
                     slice(self.ws.bucket_idx_sorted_dev),
-                    b_u32, self.num_buckets as u32
+                    slice_mut(self.ws.bucket_inverse_perm_dev),
+                    b_u32
                 ]
             }
         }?;
 
-        // b) combined を perm で gather → combined_sorted。padding 行 (perm=-1) は
-        // permute kernel が 0 fill (sorted kernel 側で bucket=-1 で skip するので値不問)。
+        // Shared weight-gradient GEMM reads padding too; zero gradients must multiply finite inputs.
+        // Clear only padding because real rows are fully overwritten by FT post.
         unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
+            // SAFETY: one block owns each sorted row; perm and output span padded_b rows.
             cuda_launch! {
-                kernel: permute_rows_f32,
+                kernel: clear_padding_rows_f32,
                 stream: self.stream, module: self.module,
-                config: cfg_1d(padded_b * ft_out),
-                args: [
-                    slice(self.ws.combined),
-                    slice(self.ws.bucket_perm_dev),
-                    slice_mut(self.ws.combined_sorted),
-                    padded_b as u32, ft_out as u32
-                ]
+                config: LaunchConfig {
+                    grid_dim: (padded_b as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [slice(self.ws.bucket_perm_dev), slice_mut(self.ws.combined_sorted), ft_out as u32]
             }
         }?;
 
-        // c) sorted fwd_L1 → l1_bucket_sorted。`self.tf32` で per-bucket cuBLAS Sgemm と
-        // 手書き tiled kernel を分岐する。手書き kernel は bias を fuse するが、cuBLAS は
-        // matmul のみなので step e) で bias を別 pass する。
-        if self.tf32 {
-            // cuBLAS 経路は有効 bucket segment のみ上書きするため、invalid bucket や segment 外の
-            // sorted 行には前 step の値が残る。手書き kernel 経路は同じ行を 0 で埋めるので、
-            // inverse-scatter (d) 後の l1_bucket を両経路で一致させるため出力を 0 初期化する。
+        let fused_qat = cfg!(feature = "native") && self.qat_active();
+        #[cfg(feature = "native")]
+        if fused_qat {
+            self.launch_ft_post_qat_sorted(b)?;
+        }
+        if !fused_qat {
+            if self.ft_fp16_out {
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。
+                    cuda_launch! {
+                        kernel: ft_post_perspective_fwd_fp16_sorted,
+                        stream: self.stream,
+                        module: self.module,
+                        config: cfg_1d(b * ft_out),
+                        args: [
+                            slice(self.ws.ft_stm_out_h.as_ref()
+                                .expect("ft_stm_out_h is Some when ft_fp16_out is enabled")),
+                            slice(self.ws.ft_nstm_out_h.as_ref()
+                                .expect("ft_nstm_out_h is Some when ft_fp16_out is enabled")),
+                            slice(self.ft_b),
+                            slice(self.ws.bucket_inverse_perm_dev),
+                            slice_mut(self.ws.combined_sorted),
+                            b_u32, ft_out as u32, FT_POST_SCALE
+                        ]
+                    }
+                }?;
+            } else {
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。
+                    cuda_launch! {
+                        kernel: ft_post_perspective_fwd_sorted,
+                        stream: self.stream,
+                        module: self.module,
+                        config: cfg_1d(b * ft_out),
+                        args: [
+                            slice(self.ws.ft_stm_out),
+                            slice(self.ws.ft_nstm_out),
+                            slice(self.ft_b),
+                            slice(self.ws.bucket_inverse_perm_dev),
+                            slice_mut(self.ws.combined_sorted),
+                            b_u32, ft_out as u32, FT_POST_SCALE
+                        ]
+                    }
+                }?;
+            }
+        }
+        prof_tick!("fwd_ftpost");
+
+        // Dense QAT recomputes the whole of `l1_total` from `combined_sorted` with the integer
+        // kernel below, so the floating L1 / L1-shared products would only be overwritten.
+        let qat_l1 = cfg!(feature = "native") && self.qat_active();
+        // FP32 without the integer QAT L1 computes the per-bucket and shared L1 products and their
+        // sum in one kernel from `combined_sorted`, writing `l1_total` in the original row order.
+        // Backward reads only `l1_total`, so `l1_bucket_sorted` / `l1_shared_out` are not materialized.
+        // TF32 keeps the per-bucket cuBLAS path: even at L1 width 16 the tensor-core GEMMs were
+        // faster (RTX 3080 Ti) or equal (RTX 5090) to this FP32-FMA kernel despite its fewer launches.
+        let fused_l1 = !qat_l1 && !self.tf32;
+        if fused_l1 {
+            self.launch_l1_fwd_with_shared_sorted(padded_b, n_out_tiles)?;
+            prof_tick!("fwd_L1");
+        } else if !qat_l1 {
+            // cuBLAS only overwrites valid bucket segments; invalid buckets need a zero bucket term.
             memset_zero(&self.stream, &self.ws.l1_bucket_sorted)?;
             // bucket g の real row `[row0, row0 + count)` は 16-align 済で combined_sorted 上に
             // 連続する (segment は host で device と同一手順に算出、GPU 同期なし)。
@@ -2418,54 +5224,8 @@ impl GpuTrainer {
                     )?;
                 }
             }
-        } else {
-            // grid = (padded_b/16 batch-tile, n_out_tiles out-tile)、各 block uniform-bucket 保証。
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: dense_mm_fwd_bucket_tiled_l1_sorted,
-                    stream: self.stream,
-                    module: self.module,
-                    config: LaunchConfig {
-                        grid_dim: ((padded_b / 16) as u32, n_out_tiles as u32, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args: [
-                        slice(self.ws.combined_sorted),
-                        slice(self.l1_w),
-                        slice(self.l1_b),
-                        slice(self.ws.bucket_idx_sorted_dev),
-                        slice_mut(self.ws.l1_bucket_sorted),
-                        padded_b as u32, ft_out as u32, l1_out as u32, self.num_buckets as u32
-                    ]
-                }
-            }?;
-        }
 
-        // d) l1_bucket_sorted を perm で inverse-scatter → l1_bucket (original order)。
-        // padding 行 (perm=-1) は inverse permute kernel が skip。
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: inverse_permute_rows_f32,
-                stream: self.stream, module: self.module,
-                config: cfg_1d(padded_b * l1_out),
-                args: [
-                    slice(self.ws.l1_bucket_sorted),
-                    slice(self.ws.bucket_perm_dev),
-                    slice(self.ws.l1_bucket),
-                    padded_b as u32, l1_out as u32
-                ]
-            }
-        }?;
-
-        // e) tf32 経路のみ: original order の l1_bucket に per-bucket bias を足す
-        // (手書き kernel は fuse 済なので non-tf32 経路では不要)。bucket_idx_dev は
-        // original order の bucket、l1_b は `[num_buckets, l1_out]` row-major。
-        if self.tf32 {
+            // Invalid buckets retain a zero bucket term; shared terms still apply.
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                 // stream の完了を待つ同期点まで生存する device allocation。
@@ -2473,158 +5233,180 @@ impl GpuTrainer {
                     kernel: bias_add_per_bucket_row,
                     stream: self.stream,
                     module: self.module,
-                    config: cfg_1d(b * l1_out),
+                    config: cfg_1d(padded_b * l1_out),
                     args: [
                         slice(self.l1_b),
-                        slice(self.ws.bucket_idx_dev),
-                        slice_mut(self.ws.l1_bucket),
-                        b_u32, l1_out as u32, self.num_buckets as u32
+                        slice(self.ws.bucket_idx_sorted_dev),
+                        slice_mut(self.ws.l1_bucket_sorted),
+                        padded_b as u32, l1_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            prof_tick!("fwd_L1");
+
+            // SAFETY: sorted activations/output span padded_b rows; weights have ft_out * l1_out
+            // cells. cuBLAS is bound to the same stream as the producers and consumers.
+            unsafe {
+                self.cublas.sgemm_fwd_rowmajor(
+                    padded_b as i32, // m = sorted batch
+                    l1_out as i32,   // n = out_dim
+                    ft_out as i32,   // k = in_dim
+                    self.ws.combined_sorted.cu_deviceptr() as *const f32,
+                    self.l1_shared_weight.cu_deviceptr() as *const f32,
+                    self.ws.l1_shared_out.cu_deviceptr() as *mut f32,
+                )?;
+            }
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: bias_add_per_row,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(padded_b * l1_out),
+                    args: [
+                        slice(self.l1_shared_bias),
+                        slice_mut(self.ws.l1_shared_out),
+                        padded_b as u32, l1_out as u32
+                    ]
+                }
+            }?;
+
+            prof_tick!("fwd_l1_shared");
+
+            // Preserve (bucket product + bucket bias) + (shared product + shared bias).
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: elementwise_add,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(padded_b * l1_out),
+                    args: [
+                        slice(self.ws.l1_bucket_sorted),
+                        slice(self.ws.l1_shared_out),
+                        slice_mut(self.ws.l1_total_sorted),
+                        (padded_b * l1_out) as u32
+                    ]
+                }
+            }?;
+            // Only real rows scatter the completed sum back to original order.
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: inverse_permute_rows_f32,
+                    stream: self.stream, module: self.module,
+                    config: cfg_1d(padded_b * l1_out),
+                    args: [
+                        slice(self.ws.l1_total_sorted),
+                        slice(self.ws.bucket_perm_dev),
+                        slice_mut(self.ws.l1_total),
+                        padded_b as u32, l1_out as u32
                     ]
                 }
             }?;
         }
 
-        prof_tick!("fwd_L1");
-
-        // -- Forward step 5: L1 shared dense → l1_shared_out (B × l1_out) --
-        // cuBLAS Sgemm (TF32 TC) で matmul、`bias_add_per_row` kernel で bias を別 pass。
-        // shape: combined[B, ft_out] @ l1_shared_weight[ft_out, l1_out] → l1_shared_out[B, l1_out]。
-        //
-        // SAFETY: combined / l1_shared_weight / l1_shared_out は cudaMalloc 由来、長さは arch 上 invariant
-        // (combined.len() == B*ft_out、l1_shared_weight.len() == ft_out*l1_out、l1_shared_out.len() == B*l1_out)、
-        // `self.cublas` は `self.stream` に bind 済で同 stream 内 in-order 実行 (先行 kernel
-        // 完了後に Sgemm が走り、結果は後続 bias_add_per_row が観測)。
-        unsafe {
-            self.cublas.sgemm_fwd_rowmajor(
-                b_u32 as i32,  // m = batch
-                l1_out as i32, // n = out_dim
-                ft_out as i32, // k = in_dim
-                self.ws.combined.cu_deviceptr() as *const f32,
-                self.l1_shared_weight.cu_deviceptr() as *const f32,
-                self.ws.l1_shared_out.cu_deviceptr() as *mut f32,
-            )?;
+        #[cfg(feature = "native")]
+        if qat_l1 {
+            self.qat_dense_forward(1, b)?;
         }
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: bias_add_per_row,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_out),
-                args: [
-                    slice(self.l1_shared_bias),
-                    slice_mut(self.ws.l1_shared_out),
-                    b_u32, l1_out as u32
-                ]
-            }
-        }?;
+        if self.ws.head == LayerStackHead::DenseConcat {
+            self.dense_concat_activations(b, false)?;
+        } else {
+            // -- Forward step 7: slice l1_total → l1_main (B × l1_effective) + l1_skip (B × L1_SKIP) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_extract_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.l1_total),
+                        slice_mut(self.ws.l1_main),
+                        b_u32, l1_out as u32, 0_u32, l1_effective as u32
+                    ]
+                }
+            }?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_extract_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * L1_SKIP),
+                    args: [
+                        slice(self.ws.l1_total),
+                        slice_mut(self.ws.l1_skip),
+                        b_u32, l1_out as u32, l1_effective as u32, L1_SKIP as u32
+                    ]
+                }
+            }?;
 
-        prof_tick!("fwd_l1_shared");
+            // -- Forward step 8: l1_sqr = l1_main^2 * scale (B × l1_effective) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: abs_pow2_scale_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.l1_main),
+                        slice_mut(self.ws.l1_sqr),
+                        L1_SQR_SCALE,
+                        (b * l1_effective) as u32
+                    ]
+                }
+            }?;
 
-        // -- Forward step 6: l1_total = l1_bucket + l1_shared_out (B × l1_out) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: elementwise_add,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_out),
-                args: [
-                    slice(self.ws.l1_bucket),
-                    slice(self.ws.l1_shared_out),
-                    slice_mut(self.ws.l1_total),
-                    (b * l1_out) as u32
-                ]
-            }
-        }?;
+            // -- Forward step 9: l2_pre = concat(l1_sqr, l1_main) (B × l2_in) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: concat_l1sqr_main_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_in),
+                    args: [
+                        slice(self.ws.l1_sqr),
+                        slice(self.ws.l1_main),
+                        slice_mut(self.ws.l2_pre),
+                        b_u32, l1_effective as u32, l1_effective as u32
+                    ]
+                }
+            }?;
 
-        // -- Forward step 7: slice l1_total → l1_main (B × l1_effective) + l1_skip (B × L1_SKIP) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: slice_extract_2d,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_effective),
-                args: [
-                    slice(self.ws.l1_total),
-                    slice_mut(self.ws.l1_main),
-                    b_u32, l1_out as u32, 0_u32, l1_effective as u32
-                ]
-            }
-        }?;
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: slice_extract_2d,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * L1_SKIP),
-                args: [
-                    slice(self.ws.l1_total),
-                    slice_mut(self.ws.l1_skip),
-                    b_u32, l1_out as u32, l1_effective as u32, L1_SKIP as u32
-                ]
-            }
-        }?;
+            // -- Forward step 10: l2_input = CReLU(l2_pre) (B × l2_in) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_in),
+                    args: [
+                        slice(self.ws.l2_pre),
+                        slice_mut(self.ws.l2_input),
+                        (b * l2_in) as u32
+                    ]
+                }
+            }?;
 
-        // -- Forward step 8: l1_sqr = l1_main^2 * scale (B × l1_effective) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: abs_pow2_scale_fwd,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_effective),
-                args: [
-                    slice(self.ws.l1_main),
-                    slice_mut(self.ws.l1_sqr),
-                    L1_SQR_SCALE,
-                    (b * l1_effective) as u32
-                ]
+            #[cfg(feature = "native")]
+            if self.qat_active() {
+                self.qat_activations(1, b)?;
             }
-        }?;
-
-        // -- Forward step 9: l2_pre = concat(l1_sqr, l1_main) (B × l2_in) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: concat_l1sqr_main_fwd,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l2_in),
-                args: [
-                    slice(self.ws.l1_sqr),
-                    slice(self.ws.l1_main),
-                    slice_mut(self.ws.l2_pre),
-                    b_u32, l1_effective as u32, l1_effective as u32
-                ]
-            }
-        }?;
-
-        // -- Forward step 10: l2_input = CReLU(l2_pre) (B × l2_in) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: crelu_fwd,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l2_in),
-                args: [
-                    slice(self.ws.l2_pre),
-                    slice_mut(self.ws.l2_input),
-                    (b * l2_in) as u32
-                ]
-            }
-        }?;
-
+        }
         prof_tick!("fwd_L1tail");
 
         // -- Forward step 11: L2 per-bucket dense → l2_dense_out (B × l2_out) --
@@ -2653,22 +5435,35 @@ impl GpuTrainer {
             }
         }?;
 
-        // -- Forward step 12: l2_acted = CReLU(l2_dense_out) (B × l2_out) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: crelu_fwd,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l2_out),
-                args: [
-                    slice(self.ws.l2_dense_out),
-                    slice_mut(self.ws.l2_acted),
-                    (b * l2_out) as u32
-                ]
+        #[cfg(feature = "native")]
+        if self.qat_active() {
+            self.qat_dense_forward(2, b)?;
+        }
+        if self.ws.head == LayerStackHead::DenseConcat {
+            self.dense_concat_activations(b, true)?;
+        } else {
+            // -- Forward step 12: l2_acted = CReLU(l2_dense_out) (B × l2_out) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.l2_dense_out),
+                        slice_mut(self.ws.l2_acted),
+                        (b * l2_out) as u32
+                    ]
+                }
+            }?;
+
+            #[cfg(feature = "native")]
+            if self.qat_active() {
+                self.qat_activations(2, b)?;
             }
-        }?;
+        }
 
         prof_tick!("fwd_L2");
 
@@ -2693,28 +5488,41 @@ impl GpuTrainer {
                     slice(l3_forward_b),
                     slice(self.ws.bucket_idx_dev),
                     slice_mut(self.ws.l3_out),
-                    b_u32, l2_out as u32, 1_u32, self.num_buckets as u32
+                    b_u32, self.ws.l3_in() as u32, 1_u32, self.num_buckets as u32
                 ]
             }
         }?;
 
-        // -- Forward step 14: net_output = l3_out + l1_skip (B × 1) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: elementwise_add,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b),
-                args: [
-                    slice(self.ws.l3_out),
-                    slice(self.ws.l1_skip),
-                    slice_mut(self.ws.net_output),
-                    b_u32
-                ]
+        #[cfg(feature = "native")]
+        if self.qat_active() {
+            self.qat_dense_forward(3, b)?;
+        }
+        if self.ws.head == LayerStackHead::DenseConcat {
+            self.dense_concat_output(b)?;
+        } else {
+            // -- Forward step 14: net_output = l3_out + l1_skip (B × 1) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: elementwise_add,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b),
+                    args: [
+                        slice(self.ws.l3_out),
+                        slice(self.ws.l1_skip),
+                        slice_mut(self.ws.net_output),
+                        b_u32
+                    ]
+                }
+            }?;
+
+            #[cfg(feature = "native")]
+            if self.qat_active() {
+                self.qat_activations(3, b)?;
             }
-        }?;
+        }
 
         // -- Forward step 14.5 (optional): PSQT shortcut を net_output に in-place 加算 --
         // 各 thread が 1 batch の delta を計算して `net_output[b] += 0.5*(stm-nstm)`。
@@ -2743,6 +5551,19 @@ impl GpuTrainer {
             }?;
         }
 
+        // rescore の forward_step: loss kernel を launch せず `net_output` だけを
+        // 同期読み出しして early return する (score / wdl 入力は損失計算にしか
+        // 使われないため、リスコアでは読まれない)。
+        if forward_output {
+            let mut net_output = self.ws.net_output.to_host_vec(&self.stream)?;
+            net_output.truncate(b);
+            prof_tick!("forward_output_io");
+            return Ok(Some(StepOutput {
+                loss: 0.0,
+                net_output,
+            }));
+        }
+
         // -- Forward step 15: loss kernel → dy_net_output + loss_acc --
         // `LossKind::Sigmoid` → `loss_wdl` (plain sigmoid-MSE)、`LossKind::Wrm` →
         // `loss_wrm` (win-rate-model loss)。
@@ -2763,7 +5584,8 @@ impl GpuTrainer {
                             batch.per_pos_norm,
                             slice_mut(self.ws.dy_net_output),
                             slice(self.loss_acc),
-                            wdl_lambda, scale, b_u32
+                            wdl_lambda.lambda, wdl_lambda.sample_std,
+                            wdl_lambda.sample_key, wdl_lambda.clamp as u32, scale, self.wdl_ignore_draws as u32, b_u32
                         ]
                     }
                 }?;
@@ -2816,11 +5638,13 @@ impl GpuTrainer {
                             batch.per_pos_norm,
                             slice_mut(self.ws.dy_net_output),
                             slice(self.loss_acc),
-                            wdl_lambda, nnue2score, in_scaling, in_offset,
+                            wdl_lambda.lambda, wdl_lambda.sample_std,
+                            wdl_lambda.sample_key, wdl_lambda.clamp as u32, nnue2score, in_scaling, in_offset,
                             target_offset, target_scaling,
                             pow_exp, qp_asymmetry, weight_boost_w1, weight_boost_w2,
                             slice(self.weight_sum_acc),
                             if extended { 1_u32 } else { 0_u32 },
+                            self.wdl_ignore_draws as u32,
                             b_u32
                         ]
                     }
@@ -2851,7 +5675,6 @@ impl GpuTrainer {
         context: &mut StepContext<'_>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let StepContext {
-            lr,
             loss: _,
             profile_step,
             b,
@@ -2889,16 +5712,13 @@ impl GpuTrainer {
         // `memset_async(0)` で既存 buffer を reset (`ft_w_grad` だけで ~450MB の
         // `cudaMalloc`/`cudaFree` を毎 step 走らせるのを避けるため)。
         // `dl1_total` も `slice_scatter_2d` の host 契約 (「dst を 0 初期化」) を守るため reset。
-        let ft_b_n = ft_out;
-        let l1_b_n = self.num_buckets * l1_out;
-        let l1_shared_bias_n = l1_out;
-        let l2_b_n = self.num_buckets * l2_out;
-        let l3_b_n = self.num_buckets;
         // ft_w_grad の memset_zero は意図的に省略している: phase D iter 0 (stm) の
         // `gather_and_sum_per_feature_overwrite` が実 block の全 (feature, ri) cell
         // を sum (off_start==off_end の時も sum=0) で書き切り、factorizer の仮想
         // block も `ft_reduce_virtual_grad` が overwrite で書き切るため、ここで
         // 450MB を reset するのは無意味 (毎 step の no-op を排除する論理整理)。
+        // fused FT optimizer が消費する step では batch に出る行だけを書き、残りの行は
+        // fused kernel が勾配 0 として扱う (`ft_active_rows`)。
         memset_zero(&self.stream, &self.ft_b_grad)?;
         memset_zero(&self.stream, &self.l1_w_grad)?;
         memset_zero(&self.stream, &self.l1_b_grad)?;
@@ -2909,7 +5729,7 @@ impl GpuTrainer {
         memset_zero(&self.stream, &self.l3_w_grad)?;
         memset_zero(&self.stream, &self.l3_b_grad)?;
         memset_zero(&self.stream, &self.ws.dl1_total)?;
-        if let Some(psqt) = self.psqt.as_ref() {
+        if let Some(psqt) = self.psqt.as_ref().filter(|_| !self.freeze_ft) {
             memset_zero(&self.stream, &psqt.w_grad)?;
         }
         prof_tick!("bwd_reset");
@@ -2919,7 +5739,7 @@ impl GpuTrainer {
         // 1 thread = (b, ni) で psqt_w_grad に atomic add する (memset 済の前提)。
         // 同 dnet を後続 bwd_L3 もそのまま読むので、本 kernel は dnet を destructive
         // に変更しない (read-only access)。
-        if let Some(psqt) = self.psqt.as_ref() {
+        if let Some(psqt) = self.psqt.as_ref().filter(|_| !self.freeze_ft) {
             let max_active = self.ws.max_active;
             let ft_in_u = self.ws.ft_in as u32;
             unsafe {
@@ -2977,6 +5797,7 @@ impl GpuTrainer {
             .stack_shared_delta
             .as_ref()
             .map_or(&self.l3_w, |f| &f.l3.folded_w);
+        let l3_in = self.ws.l3_in();
         unsafe {
             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
             // stream の完了を待つ同期点まで生存する device allocation。
@@ -2984,51 +5805,68 @@ impl GpuTrainer {
                 kernel: dense_mm_bwd_input_bucket,
                 stream: self.stream,
                 module: self.module,
-                config: cfg_1d(b * l2_out),
+                config: cfg_1d(b * l3_in),
                 args: [
                     slice(self.ws.dy_net_output),
                     slice(l3_backward_w),
                     slice(self.ws.bucket_idx_dev),
                     slice_mut(self.ws.dl2_acted),
-                    b_u32, l2_out as u32, 1_u32, self.num_buckets as u32
+                    b_u32, l3_in as u32, 1_u32, self.num_buckets as u32
                 ]
             }
         }?;
-        // L3 weight bwd: in_dim=l2_out, out_dim=1, num_buckets<=9。
-        // 列 (= l2_out) あたり R lane で batch reduction を並列化する
-        // `dense_mm_bwd_weight_bucket_tiled_l3`。`buc >= num_buckets` は flush も accumulate も
-        // されない silent skip で動く。R = l2_out を掛けて 256 を超えない最大 2 冪 (kernel の
-        // PARTIAL = 9 plane × 256 上限、tree reduction が畳めるよう 2 冪)。block_dim = R*l2_out
-        // で 1 列あたり R thread (= 複数 warp/block) にして warp/block と batch 並列度を上げ、grid は
-        // grid-stride で全 SM を埋める数にする (kernel は任意 grid で正しく、grid は occupancy/
-        // atomic 数の調整のみ)。`--l2 <= 256` を CLI が保証するので block_dim は 256 上限内。
-        debug_assert!(self.num_buckets <= MAX_SUPPORTED_NUM_BUCKETS);
-        let mut l3_lanes = 1_usize;
-        while l3_lanes * 2 * l2_out <= 256 {
-            l3_lanes *= 2;
+        if l3_in > 256 {
+            let (chunks, row_shift) = self.bucket_weight_grad_chunks(b_u32, padded_b, 256);
+            // SAFETY: the forward sort initializes the real rows and the gradient grid covers L3.
+            unsafe {
+                cuda_launch! {
+                    kernel: dense_mm_bwd_weight_bucket_grid_l2,
+                    stream: self.stream, module: self.module,
+                    config: LaunchConfig {
+                        grid_dim: (l3_in.div_ceil(256) as u32, chunks, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    args: [
+                        slice(self.ws.l2_acted), slice(self.ws.dy_net_output),
+                        slice(self.ws.bucket_perm_dev), slice(self.ws.bucket_offsets_dev),
+                        slice(self.ws.bucket_counts_dev), slice_mut(self.l3_w_grad),
+                        row_shift, l3_in as u32, 1_u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+        } else {
+            // Each column uses a power of two row lanes for the shared-memory reduction.
+            let mut l3_lanes = 1_usize;
+            while l3_lanes * 2 * l3_in <= 256 {
+                l3_lanes *= 2;
+            }
+            let l3_block = (l3_lanes * l3_in) as u32;
+            let (chunks, row_shift) = self.bucket_weight_grad_chunks(b_u32, padded_b, l3_block);
+            unsafe {
+                // SAFETY: The forward sort initialized all permutation entries within each
+                // real segment. The input and gradient buffers stay live on this stream.
+                cuda_launch! {
+                    kernel: dense_mm_bwd_weight_bucket_grid_l3,
+                    stream: self.stream,
+                    module: self.module,
+                    config: LaunchConfig {
+                        grid_dim: (chunks, 1, 1),
+                        block_dim: (l3_block, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    args: [
+                        slice(self.ws.l2_acted),
+                        slice(self.ws.dy_net_output),
+                        slice(self.ws.bucket_perm_dev),
+                        slice(self.ws.bucket_offsets_dev),
+                        slice(self.ws.bucket_counts_dev),
+                        slice(self.l3_w_grad),
+                        row_shift, l3_in as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
         }
-        let l3_block = (l3_lanes * l2_out) as u32;
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: dense_mm_bwd_weight_bucket_tiled_l3,
-                stream: self.stream,
-                module: self.module,
-                config: LaunchConfig {
-                    grid_dim: (self.device_occupancy.fill_blocks(l3_block), 1, 1),
-                    block_dim: (l3_block, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                args: [
-                    slice(self.ws.l2_acted),
-                    slice(self.ws.dy_net_output),
-                    slice(self.ws.bucket_idx_dev),
-                    slice(self.l3_w_grad),
-                    b_u32, l2_out as u32, 1_u32, self.num_buckets as u32
-                ]
-            }
-        }?;
         unsafe {
             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
             // stream の完了を待つ同期点まで生存する device allocation。
@@ -3051,10 +5889,10 @@ impl GpuTrainer {
                 cuda_launch! {
                     kernel: stack_shared_delta_reduce_grad,
                     stream: self.stream, module: self.module,
-                    config: cfg_1d(l2_out),
+                    config: cfg_1d(l3_in),
                     args: [
                         slice(self.l3_w_grad), slice_mut(f.l3.w_grad),
-                        self.num_buckets as u32, l2_out as u32
+                        self.num_buckets as u32, l3_in as u32
                     ]
                 }
             }?;
@@ -3073,23 +5911,37 @@ impl GpuTrainer {
 
         prof_tick!("bwd_L3");
 
-        // -- Backward 12 reverse: crelu_grad on l2_dense_out --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: crelu_grad,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l2_out),
-                args: [
-                    slice(self.ws.l2_dense_out),
-                    slice(self.ws.dl2_acted),
-                    slice_mut(self.ws.dl2_out),
-                    (b * l2_out) as u32
-                ]
-            }
-        }?;
+        if self.ws.head == LayerStackHead::DenseConcat {
+            // SAFETY: each thread writes one L2 gradient from its own row of the L3 input gradient.
+            unsafe {
+                cuda_launch! {
+                    kernel: dense_concat_l2_grad, stream: self.stream, module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.l2_dense_out), slice(self.ws.dl2_acted),
+                        slice_mut(self.ws.dl2_out), b_u32, l1_out as u32, l2_out as u32, L1_SQR_SCALE
+                    ]
+                }
+            }?;
+        } else {
+            // -- Backward 12 reverse: crelu_grad on l2_dense_out --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.l2_dense_out),
+                        slice(self.ws.dl2_acted),
+                        slice_mut(self.ws.dl2_out),
+                        (b * l2_out) as u32
+                    ]
+                }
+            }?;
+        }
 
         // -- Backward 11 reverse: L2 per-bucket dense grad --
         let l2_backward_w = self
@@ -3113,24 +5965,18 @@ impl GpuTrainer {
                 ]
             }
         }?;
-        // L2 weight backward: split-K + 9 bucket register accumulator。weight cell 空間
-        // (per-bucket l2_out × l2_in) を grid_x、batch split-K を grid_y に分け、block_dim は
-        // 256 固定で launch する (`block_dim = l2_out * l2_in` だと l2_in 次第で 1024 thread を
-        // 超えるため)。grid_y (= batch split 数) は per-thread の直列 batch reduction を短くし
-        // SM を埋めるため大きめに取る (weight cell 数が少ない形状では split が少ないと走る warp が
-        // SM slot に足りず latency-bound になる)。kernel は任意の grid_y で正しく、grid_y は
-        // occupancy/atomic 数の調整のみ。
+        let (chunks, row_shift) = self.bucket_weight_grad_chunks(b_u32, padded_b, 256);
         unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
+            // SAFETY: The forward sort initialized all permutation entries within each
+            // real segment. The input and gradient buffers stay live on this stream.
             cuda_launch! {
-                kernel: dense_mm_bwd_weight_bucket_tiled_l2,
+                kernel: dense_mm_bwd_weight_bucket_grid_l2,
                 stream: self.stream,
                 module: self.module,
                 config: LaunchConfig {
                     grid_dim: (
                         (l2_out * l2_in).div_ceil(256) as u32,
-                        self.device_occupancy.fill_blocks(256),
+                        chunks,
                         1,
                     ),
                     block_dim: (256, 1, 1),
@@ -3139,9 +5985,11 @@ impl GpuTrainer {
                 args: [
                     slice(self.ws.l2_input),
                     slice(self.ws.dl2_out),
-                    slice(self.ws.bucket_idx_dev),
+                    slice(self.ws.bucket_perm_dev),
+                    slice(self.ws.bucket_offsets_dev),
+                    slice(self.ws.bucket_counts_dev),
                     slice(self.l2_w_grad),
-                    b_u32, l2_in as u32, l2_out as u32, self.num_buckets as u32
+                    row_shift, l2_in as u32, l2_out as u32, self.num_buckets as u32
                 ]
             }
         }?;
@@ -3218,126 +6066,144 @@ impl GpuTrainer {
 
         prof_tick!("bwd_L2");
 
-        // -- Backward 10 reverse: crelu_grad on l2_pre --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: crelu_grad,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l2_in),
-                args: [
-                    slice(self.ws.l2_pre),
-                    slice(self.ws.dl2_input),
-                    slice_mut(self.ws.dl2_pre),
-                    (b * l2_in) as u32
-                ]
-            }
-        }?;
+        if self.ws.head == LayerStackHead::DenseConcat {
+            // SAFETY: both activation gradient rows and the skip gradient cover this batch.
+            unsafe {
+                cuda_launch! {
+                    kernel: dense_concat_l1_grad, stream: self.stream, module: self.module,
+                    config: cfg_1d(b * l1_out),
+                    args: [
+                        slice(self.ws.l1_total), slice(self.ws.dl2_input),
+                        slice(self.ws.dl2_acted), slice(self.ws.dy_net_output),
+                        slice_mut(self.ws.dl1_total), b_u32, l1_out as u32,
+                        self.ws.l3_in() as u32, L1_SQR_SCALE
+                    ]
+                }
+            }?;
+        } else {
+            // -- Backward 10 reverse: crelu_grad on l2_pre --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_in),
+                    args: [
+                        slice(self.ws.l2_pre),
+                        slice(self.ws.dl2_input),
+                        slice_mut(self.ws.dl2_pre),
+                        (b * l2_in) as u32
+                    ]
+                }
+            }?;
 
-        // -- Backward 9 reverse: split dl2_pre → dl1_sqr + dl1_main_from_concat (各 l1_effective) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: concat_l1sqr_main_grad,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_effective),
-                args: [
-                    slice(self.ws.dl2_pre),
-                    slice_mut(self.ws.dl1_sqr),
-                    slice_mut(self.ws.dl1_main_from_concat),
-                    b_u32, l1_effective as u32
-                ]
-            }
-        }?;
+            // -- Backward 9 reverse: split dl2_pre → dl1_sqr + dl1_main_from_concat (各 l1_effective) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: concat_l1sqr_main_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.dl2_pre),
+                        slice_mut(self.ws.dl1_sqr),
+                        slice_mut(self.ws.dl1_main_from_concat),
+                        b_u32, l1_effective as u32
+                    ]
+                }
+            }?;
 
-        // -- Backward 8 reverse: abs_pow2_scale_grad (l1_sqr 経由の grad) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: abs_pow2_scale_grad,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_effective),
-                args: [
-                    slice(self.ws.l1_main),
-                    slice(self.ws.dl1_sqr),
-                    slice_mut(self.ws.dl1_main_from_sqr),
-                    L1_SQR_SCALE,
-                    (b * l1_effective) as u32
-                ]
-            }
-        }?;
+            // -- Backward 8 reverse: abs_pow2_scale_grad (l1_sqr 経由の grad) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: abs_pow2_scale_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.l1_main),
+                        slice(self.ws.dl1_sqr),
+                        slice_mut(self.ws.dl1_main_from_sqr),
+                        L1_SQR_SCALE,
+                        (b * l1_effective) as u32
+                    ]
+                }
+            }?;
 
-        // -- Combine dl1_main = dl1_main_from_concat + dl1_main_from_sqr --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: elementwise_add,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_effective),
-                args: [
-                    slice(self.ws.dl1_main_from_concat),
-                    slice(self.ws.dl1_main_from_sqr),
-                    slice_mut(self.ws.dl1_main),
-                    (b * l1_effective) as u32
-                ]
-            }
-        }?;
+            // -- Combine dl1_main = dl1_main_from_concat + dl1_main_from_sqr --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: elementwise_add,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.dl1_main_from_concat),
+                        slice(self.ws.dl1_main_from_sqr),
+                        slice_mut(self.ws.dl1_main),
+                        (b * l1_effective) as u32
+                    ]
+                }
+            }?;
 
-        // -- Backward 7 reverse: assemble dl1_total from dl1_main (offset 0) +
-        //    dl1_skip = dy_net_output (offset l1_effective) --
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: slice_scatter_2d,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_effective),
-                args: [
-                    slice(self.ws.dl1_main),
-                    slice_mut(self.ws.dl1_total),
-                    b_u32, l1_effective as u32, l1_out as u32, 0_u32
-                ]
-            }
-        }?;
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: slice_scatter_2d,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * L1_SKIP),
-                args: [
-                    slice(self.ws.dy_net_output),
-                    slice_mut(self.ws.dl1_total),
-                    b_u32, L1_SKIP as u32, l1_out as u32, l1_effective as u32
-                ]
-            }
-        }?;
+            // -- Backward 7 reverse: assemble dl1_total from dl1_main (offset 0) +
+            //    dl1_skip = dy_net_output (offset l1_effective) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_scatter_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.dl1_main),
+                        slice_mut(self.ws.dl1_total),
+                        b_u32, l1_effective as u32, l1_out as u32, 0_u32
+                    ]
+                }
+            }?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_scatter_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * L1_SKIP),
+                    args: [
+                        slice(self.ws.dy_net_output),
+                        slice_mut(self.ws.dl1_total),
+                        b_u32, L1_SKIP as u32, l1_out as u32, l1_effective as u32
+                    ]
+                }
+            }?;
+        }
 
-        // -- Backward 6 reverse: dl1_total を l1_bucket と l1_shared_out 両方の grad に流す --
-        // (elementwise_add 逆: dl1_bucket = dl1_total, dl1_shared = dl1_total)
-        // 直接 dl1_total を両 dense_mm_bwd に渡す
+        // -- Backward 6 reverse: dl1_total を bucket 層と L1 shared 層の両方の grad にそのまま流す --
 
         prof_tick!("bwd_L1eff");
 
         // -- Backward 5 reverse: L1 shared dense grad --
         // L1 shared input bwd: `dcombined[b][i] = sum_o dl1_total[b][o] * l1_shared_weight[i][o]`
         // (in_dim=ft_out, out_dim=l1_out)。`self.tf32` で cuBLAS Sgemm (X @ Y^T、beta=0
-        // overwrite) と手書き tiled kernel を分岐する。手書き kernel は 16×16 tile
-        // (block=256 = 16 batch × 16 in_dim cell、grid=batch/16 × in_dim/16)、out_dim は
-        // reduction 軸で kernel 内 16 幅 out-tile loop で消化するため grid に現れない。
+        // overwrite) と手書き tiled kernel を分岐する。手書き kernel の block は 256 thread で、
+        // native は 16 batch × 64 in_dim の tile (`dense_mm_bwd_input_tiled_wide`、1 thread 4 cell、
+        // grid=batch/16 × in_dim/64)、cuda-oxide / oxide-parity は 16 batch × 16 in_dim の tile
+        // (`dense_mm_bwd_input_tiled`、grid=batch/16 × in_dim/16)。out_dim は reduction 軸で
+        // kernel 内のループで消化するため grid に現れない。
         debug_assert!(b.is_multiple_of(16) && ft_out.is_multiple_of(16));
-        if self.tf32 {
+        if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out) {
+            // `ft_post_grad_from_l1*` recomputes this product per FT column.
+        } else if self.tf32 {
             // C[b, ft_out] = dl1_total[b, l1_out] @ l1_shared_weight[ft_out, l1_out]^T (reduce 軸 l1_out)。
             // SAFETY: dl1_total / l1_shared_weight / dcombined_from_l1_shared は cudaMalloc 由来、長さは arch
             // 上 invariant (`dl1_total.len() == b*l1_out`、`l1_shared_weight.len() == ft_out*l1_out`、
@@ -3355,6 +6221,9 @@ impl GpuTrainer {
                 )?;
             }
         } else {
+            #[cfg(feature = "native")]
+            self.launch_l1_shared_bwd_input_wide(b, &self.ws.dcombined_from_l1_shared)?;
+            #[cfg(not(feature = "native"))]
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                 // stream の完了を待つ同期点まで生存する device allocation。
@@ -3376,23 +6245,30 @@ impl GpuTrainer {
                 }
             }?;
         }
-        // L1 shared weight backward: row-major `grad_w[ft_out, l1_out] = combined^T @ dl1_total`。
-        // combined[batch, ft_out] row-major、dl1_total[batch, l1_out] row-major、reduce 軸は
-        // batch。M = l1_out と細いが K が大きい reduce-bound shape は cuBLAS Sgemm の
-        // split-K + tensor pipeline 最適化が効きやすい (cuBLAS は任意の n を受けるので分岐不要)。
-        //
-        // SAFETY: combined / dl1_total / l1_shared_weight_grad は cudaMalloc 由来、長さは arch 上
-        // invariant (`combined.len() == b*ft_out`、`dl1_total.len() == b*l1_out`、
-        // `l1_shared_weight_grad.len() == ft_out*l1_out`)、`self.cublas` は `self.stream` に bind 済で
-        // 同 stream 内 in-order 実行 (先行 kernel 完了後に Sgemm が走り、結果は後続 kernel
-        // が観測する)。
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: permute_rows_f32,
+                stream: self.stream, module: self.module,
+                config: cfg_1d(padded_b * l1_out),
+                args: [
+                    slice(self.ws.dl1_total),
+                    slice(self.ws.bucket_perm_dev),
+                    slice_mut(self.ws.dl1_total_sorted),
+                    padded_b as u32, l1_out as u32
+                ]
+            }
+        }?;
+        // SAFETY: sorted inputs and gradients span padded_b rows; padding inputs are finite and
+        // padding gradients are zero. cuBLAS uses the same stream as their producers.
         unsafe {
             self.cublas.sgemm_xt_y_rowmajor(
-                ft_out as i32, // m = in_dim
-                l1_out as i32, // n = out_dim
-                b_u32 as i32,  // k = batch
-                self.ws.combined.cu_deviceptr() as *const f32,
-                self.ws.dl1_total.cu_deviceptr() as *const f32,
+                ft_out as i32,   // m = in_dim
+                l1_out as i32,   // n = out_dim
+                padded_b as i32, // k = sorted batch
+                self.ws.combined_sorted.cu_deviceptr() as *const f32,
+                self.ws.dl1_total_sorted.cu_deviceptr() as *const f32,
                 self.l1_shared_weight_grad.cu_deviceptr() as *mut f32,
             )?;
         }
@@ -3424,28 +6300,12 @@ impl GpuTrainer {
         prof_tick!("bwd_l1_shared");
 
         // -- Backward 4 reverse: L1 per-bucket dense grad (weight → input、sorted layout)。
-        //    dl1_total を bucket_perm_dev で gather → dl1_total_sorted (weight/input/bias 共通)。
         //    combined_sorted / bucket_offsets_dev / bucket_idx_sorted_dev は fwd_L1 で構築済。
         debug_assert!(
             ft_out.is_multiple_of(16)
                 && self.num_buckets <= MAX_SUPPORTED_NUM_BUCKETS
                 && b.is_multiple_of(16)
         );
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: permute_rows_f32,
-                stream: self.stream, module: self.module,
-                config: cfg_1d(padded_b * l1_out),
-                args: [
-                    slice(self.ws.dl1_total),
-                    slice(self.ws.bucket_perm_dev),
-                    slice_mut(self.ws.dl1_total_sorted),
-                    padded_b as u32, l1_out as u32
-                ]
-            }
-        }?;
         // L1 weight backward: `grad_w[g][o][i] = Σ_{b∈g} dl1_total_sorted[b][o] * combined_sorted[b][i]`。
         // `self.tf32` で per-bucket cuBLAS Sgemm (X^T @ Y) と手書き tiled kernel を分岐する。
         // 手書き kernel は split-K atomic accumulate なので l1_w_grad の事前 0 化 (step 頭の
@@ -3508,11 +6368,12 @@ impl GpuTrainer {
         // L1 input backward: `dx[b][i] = Σ_o dl1_total_sorted[b][o] * w[bucket][o][i]`。
         // `self.tf32` で per-bucket cuBLAS Sgemm (matmul のみ、beta=0) と手書き tiled kernel を
         // 分岐する。手書き kernel は sorted dx を別 buffer に出さず bucket_perm で original order
-        // へ直接 scatter する融合版。cuBLAS 経路は sorted dx を dcombined_from_l1_sorted に出し、
-        // 既存 inverse_permute で original order へ戻す (融合 kernel が省いていた DRAM roundtrip が
-        // 1 本増える)。padding 行 (perm=-1) は inverse permute が skip、real row は perm の単射で
-        // すべて covered。
-        if self.tf32 {
+        // へ直接 scatter する融合版。cuBLAS 経路は sorted dx を dcombined_from_l1_sorted に出す。
+        // cuBLAS の sorted dx は inverse_permute で original order へ戻してから ft_post が読む。
+        // padding 行 (perm=-1) はどちらも読まれず、real row は perm の単射ですべて covered。
+        if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out) {
+            // `ft_post_grad_from_l1*` recomputes this product per FT column.
+        } else if self.tf32 {
             let segs = bucket_segments;
             let dl1_base = self.ws.dl1_total_sorted.cu_deviceptr() as *const f32;
             let l1w_base = self.l1_w.cu_deviceptr() as *const f32;
@@ -3584,7 +6445,7 @@ impl GpuTrainer {
         prof_tick!("bwd_L1_inB");
         // L1 bias backward (sorted): 1 block = sorted batch の連続 16 行の per-block
         // shared-mem reduce で global atomic 数を削減する。dl1_total_sorted /
-        // bucket_idx_sorted_dev は同 step 内で構築済 (fwd_L1 + 直前 permute)。
+        // bucket_idx_sorted_dev は同 step 内で構築済 (fwd_L1 と L1 shared の wgrad 前の permute)。
         // 1 thread = 1 output 列なので block_dim.x (256) >= output_dimension を保証する。
         debug_assert!(
             l1_out <= 256,
@@ -3612,6 +6473,9 @@ impl GpuTrainer {
         }?;
 
         prof_tick!("bwd_L1");
+        if self.freeze_ft {
+            return Ok(());
+        }
 
         // dft (FT activation gradient) FP16 化の loss scaling 係数。dft ∝ 1/batch なので
         // batch 比例にして batch 非依存に f16 域へ載せる ([`FT_DFT_FP16_BASE_SCALE`])。
@@ -3625,7 +6489,12 @@ impl GpuTrainer {
         // `ft_fp16_out` 時は forward activation `ft_*_out` を f16 で読み、dft 出力も f16
         // で書く版 (`ft_post_perspective_grad_fused_fp16`)。`d_combined_*` / `ft_b` /
         // `ft_b_grad` は両 path とも f32。stm: d_combined_offset = 0、nstm: = ft_out/2。
-        if self.ft_fp16_out {
+        // native backend (L1 出力 32 以下) は L1 入力勾配を buffer に置かず、勾配 kernel が
+        // `dl1_total_sorted` と L1 重みからその場で計算する。
+        if l1_input_gradient_fused(self.ws.l1_out) {
+            #[cfg(feature = "native")]
+            self.launch_ft_post_grad_from_l1(b, dft_scale)?;
+        } else if self.ft_fp16_out {
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                 // stream の完了を待つ同期点まで生存する device allocation。
@@ -3724,8 +6593,8 @@ impl GpuTrainer {
         // 各 (b, ri) thread が直接 38 atomic add する素朴版は atomic contention で memory
         // bandwidth が飽和するため、phase A (count) → B (prefix sum) → C (scatter) →
         // D (per-feature gather+sum) の inverse-index 構成にして atomic を D だけに局所化する。
-        // phase D iter 0 (stm) は overwrite で全 cell を書き、iter 1 (nstm) が atomic add で
-        // 合算するため、ft_w_grad は host 事前 memset 不要 (overwrite が前回値を上書きする)。
+        // STM gather は利用する各行を初期化し、NSTM gather は同じ行に加算する。
+        // dense gather 経路では未使用行も STM が 0 で埋める。
         // `gout` (dft) は phase D でのみ使うため loop は idx_dev のみで回し、phase D で
         // iter_idx に対応する dft buffer を選ぶ (`ft_fp16_out` 時は f16 版)。
         // feature set 依存の次元を loop 前に読み出す (per-iter の field 借用を避ける)。
@@ -3733,10 +6602,42 @@ impl GpuTrainer {
         // block は loop 後の `ft_reduce_virtual_grad` が実 block の縮約で埋める。
         let ft_in = self.ws.ft_in;
         let max_active = self.ws.max_active;
+        // When the fused FT optimizer consumes this gradient, rows no position uses are neither
+        // written here nor read there (they take a zero gradient); every other consumer needs
+        // the full overwrite.
+        #[cfg(feature = "native")]
+        let active_rows_only = self.ft_fused_optimizer_applies(self.step_count + 1);
+        #[cfg(not(feature = "native"))]
+        let active_rows_only = false;
+        #[cfg(feature = "native")]
+        {
+            self.ft_grad_active_rows_only = active_rows_only;
+            if active_rows_only {
+                self.mark_ft_active_rows(b)?;
+            }
+        }
+        #[cfg(feature = "native")]
+        let tiled = self.ft_gradient_tiles_supported
+            && ft_gradient_tiles_dispatch(
+                self.feature_set,
+                b,
+                ft_out,
+                self.ft_fp16_out,
+                self.ws.ft_tile_masks.len(),
+            );
+        #[cfg(feature = "native")]
+        if tiled {
+            memset_zero(&self.stream, &self.ft_w_grad)?;
+        }
         for (iter_idx, idx_dev) in [&self.ws.stm_idx_dev, &self.ws.nstm_idx_dev]
             .into_iter()
             .enumerate()
         {
+            #[cfg(feature = "native")]
+            if tiled {
+                self.launch_ft_gradient_tiles(b, iter_idx)?;
+                continue;
+            }
             // A: feat_counts ← 0
             memset_zero(&self.stream, &self.ws.feat_counts)?;
             memset_zero(&self.stream, &self.ws.feat_write_ctr)?;
@@ -3840,18 +6741,21 @@ impl GpuTrainer {
                 }
             }?;
             prof_tick!("phC_scat");
-            // D: gather_and_sum_per_feature。block grid = (ft_in, ft_out/128), block_dim=128.
-            // 1 回目 (stm) は overwrite、2 回目 (nstm) は atomic add で stm 結果に加算。
-            // overwrite kernel が全 cell を書き切るため grad_w の host 事前 memset は不要。
-            let d_config = LaunchConfig {
-                grid_dim: (ft_in as u32, (ft_out / 128) as u32, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
+            // D: gather_and_sum_per_feature。1 thread = 1 feature の 1 列 (native の f16 は
+            // 隣接 2 列、`ft_gather_launch_config`)。
+            // 1 回目 (stm) は overwrite、2 回目 (nstm) は stm の結果に加算。
+            // overwrite kernel が全 cell (`active_rows_only` 時は active 行の全 cell) を
+            // 書き切るため grad_w の host 事前 memset は不要。nstm 側が足す行は必ず active。
+            let d_config = ft_gather_launch_config(ft_in, ft_out, self.ft_fp16_out);
             // iter 0 = stm (dft_stm_out / overwrite)、iter 1 = nstm (dft_nstm_out / add)。
             // `ft_fp16_out` 時は dft が f16 なので f16 入力版の gather kernel を使う。
-            if iter_idx == 0 {
-                if self.ft_fp16_out {
+            if self.partial_threat() {
+                self.launch_partial_ft_gather(iter_idx, dft_inv_scale, active_rows_only)?;
+            } else if iter_idx == 0 {
+                if active_rows_only {
+                    #[cfg(feature = "native")]
+                    self.launch_ft_stm_gather_active(d_config, dft_inv_scale)?;
+                } else if self.ft_fp16_out {
                     unsafe {
                         // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                         // stream の完了を待つ同期点まで生存する device allocation。
@@ -3935,17 +6839,133 @@ impl GpuTrainer {
         // 同じ pair に属する threat 実行の勾配和で埋める。stm / nstm 両方の gather が
         // 実 block を確定させた後に 1 launch で仮想 block を埋める。
         if self.feature_set.ft_factorize() {
-            ft_factorize_host::launch_ft_reduce(
-                &self.stream,
-                &self.module,
-                &self.feature_set,
-                ft_out,
-                &self.ft_w_grad,
-                &self.threat_pair_starts,
-            )?;
+            if self.partial_threat() {
+                let n = self.feature_set.train_ft_weight_len(ft_out)
+                    - self.feature_set.ft_weight_len(ft_out);
+                #[cfg(feature = "native")]
+                if active_rows_only {
+                    // SAFETY: threads write disjoint virtual cells and the mask covers all real features.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_reduce_active, stream: self.stream, module: self.module,
+                            config: cfg_partial_ft_1d(n),
+                            args: [slice_mut(self.ft_w_grad), slice(self.threat_pair_starts),
+                                   slice(self.partial_ft_shape), slice(self.ws.ft_active_rows)]
+                        }
+                    }?;
+                }
+                if !active_rows_only {
+                    // SAFETY: threads write disjoint virtual cells and read only real gradient cells.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_reduce, stream: self.stream, module: self.module,
+                            config: cfg_partial_ft_1d(n),
+                            args: [slice_mut(self.ft_w_grad), slice(self.threat_pair_starts),
+                                   slice(self.partial_ft_shape)]
+                        }
+                    }?;
+                }
+            } else if active_rows_only {
+                #[cfg(feature = "native")]
+                self.launch_ft_reduce_active(ft_out)?;
+            } else {
+                ft_factorize_host::launch_ft_reduce(
+                    &self.stream,
+                    &self.module,
+                    &self.feature_set,
+                    ft_out,
+                    &self.ft_w_grad,
+                    &self.threat_pair_starts,
+                )?;
+            }
         }
         prof_tick!("bwd_ftbwd");
 
+        #[cfg(feature = "native")]
+        if self
+            .precision_diagnostic
+            .as_ref()
+            .is_some_and(|d| d.steps.contains(&(self.step_count + 1)))
+        {
+            self.precision_snapshot(false)?;
+        }
+
+        Ok(())
+    }
+
+    fn optimizer_step(
+        &mut self,
+        context: &mut StepContext<'_>,
+    ) -> Result<StepOutput, Box<dyn std::error::Error>> {
+        let StepContext {
+            lr,
+            profile_step,
+            ft_out,
+            l1_out,
+            l2_in,
+            l2_out,
+            ..
+        } = *context;
+        let prof_t0 = &mut *context.prof_t0;
+        let ft_w_n = self.feature_set.train_ft_weight_len(ft_out);
+        let ft_b_n = ft_out;
+        let l1_w_n = self.num_buckets * l1_out * ft_out;
+        let l1_b_n = self.num_buckets * l1_out;
+        let l1_shared_weight_n = ft_out * l1_out;
+        let l1_shared_bias_n = l1_out;
+        let l2_w_n = self.num_buckets * l2_out * l2_in;
+        let l2_b_n = self.num_buckets * l2_out;
+        let l3_in = self.ws.l3_in();
+        let l3_w_n = self.num_buckets * l3_in;
+        let l3_b_n = self.num_buckets;
+
+        macro_rules! prof_tick {
+            ($label:expr) => {
+                if profile_step {
+                    self.stream.synchronize()?;
+                    let now = std::time::Instant::now();
+                    eprintln!(
+                        "[step-profile] {:<10} {:8.3} ms",
+                        $label,
+                        now.duration_since(*prof_t0).as_secs_f64() * 1000.0
+                    );
+                    *prof_t0 = now;
+                }
+            };
+        }
+
+        // Precision diagnostics are keyed by the step count after the increment.
+        #[cfg(feature = "native")]
+        let ft_fused = self.ft_fused_optimizer_applies(self.step_count + 1);
+        #[cfg(not(feature = "native"))]
+        let ft_fused = false;
+        let (ft_wd, ft_lr) = self.optim_groups.effective(OptimGroupKind::Ft, lr);
+        let ft_lr = if !self.freeze_ft && !ft_fused {
+            let mult = self
+                .optim_groups
+                .uniform_ft_lr_mult(self.feature_set)
+                .ok_or("different FT row learning rates require the fused FT optimizer")?;
+            ft_lr * mult
+        } else {
+            ft_lr
+        };
+        #[cfg(feature = "native")]
+        if !self.freeze_ft && !ft_fused {
+            validate_unfused_ft_optimizer_len(ft_w_n)?;
+            self.ft_norm_sums_current = false;
+        }
+        self.step_count += 1;
+        #[cfg(feature = "native")]
+        if self.ft_grad_active_rows_only && !ft_fused {
+            return Err(
+                "FT gradient covers only the batch's active rows, but this step does \
+                        not use the fused FT optimizer"
+                    .into(),
+            );
+        }
+
+        // QAT restores FP32 masters before entering this method; regularization must
+        // update those masters, after the pre-norm-loss diagnostic snapshot.
         // ===== NORM LOSS (per-weight-group L2-norm 正則化、opt-in) =====
         // radam step の **前** に適用する。理由: (1) radam の per-layer clamp が最後の
         // 演算になり clamp 不変条件を保つ、(2) forward 用 FT weight (`ft_w_h` mirror /
@@ -4005,85 +7025,67 @@ impl GpuTrainer {
             // (pitch=1, stride=out)、L1 / L2 / L3 は [bucket*out, in] contiguous row
             // (pitch=in, stride=1)。FT の group 行数は train 値 — factorizer の
             // 仮想行も同じ正則化 group に含める (king 非依存成分が仮想行へ寄る
-            // prior と整合する方向の intended 仕様、ADR 参照)。
-            norm_loss_group!(self.ft_w, ft_out, 1, ft_out, ft_w_rows);
+            // prior と整合する方向の intended 仕様)。
+            if !self.freeze_ft && !ft_fused {
+                if self.partial_threat() {
+                    self.launch_partial_ft_norms(&self.norm_scratch)?;
+                    // SAFETY: each thread updates one parameter using its mapped FT-column norm.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_norm_apply, stream: self.stream, module: self.module, config: cfg_partial_ft_1d(ft_w_n),
+                            args: [slice(self.ft_w), slice(self.partial_ft_shape), slice(self.norm_scratch), nl_factor, lr]
+                        }
+                    }?;
+                } else {
+                    norm_loss_group!(self.ft_w, ft_out, 1, ft_out, ft_w_rows);
+                }
+            }
             norm_loss_group!(self.l1_shared_weight, l1_out, 1, l1_out, ft_out);
             norm_loss_group!(self.l1_w, self.num_buckets * l1_out, ft_out, 1, ft_out);
             norm_loss_group!(self.l2_w, self.num_buckets * l2_out, l2_in, 1, l2_in);
-            norm_loss_group!(self.l3_w, self.num_buckets, l2_out, 1, l2_out);
+            norm_loss_group!(self.l3_w, self.num_buckets, l3_in, 1, l3_in);
             // PSQT shortcut weight (任意): psqt_w[feat*num_buckets + bucket] を
             // bucket 列ごと (= per-output-neuron) に正規化する (pitch=1 /
             // elem_stride=num_buckets)。行数は FT と同じ train 値 (`ft_w_rows`) —
             // factorizer 有効時はpiece-input 仮想行も同じ group に含める。
             let psqt_num_buckets = self.num_buckets;
-            if let Some(psqt) = self.psqt.as_mut() {
+            if let Some(psqt) = self.psqt.as_mut().filter(|_| !self.freeze_ft) {
                 norm_loss_group!(psqt.w, psqt_num_buckets, 1, psqt_num_buckets, ft_w_rows);
             }
             // bias: per-tensor scalar (テンソル全体で 1 norm、bucket 軸も畳む)。
-            norm_loss_group!(self.ft_b, 1, 0, 1, ft_b_n);
+            if !self.freeze_ft {
+                norm_loss_group!(self.ft_b, 1, 0, 1, ft_b_n);
+            }
             norm_loss_group!(self.l1_b, 1, 0, 1, l1_b_n);
             norm_loss_group!(self.l1_shared_bias, 1, 0, 1, l1_shared_bias_n);
             norm_loss_group!(self.l2_b, 1, 0, 1, l2_b_n);
             norm_loss_group!(self.l3_b, 1, 0, 1, l3_b_n);
+            // fused FT path: only the column norms are prepared here; the fused kernel applies
+            // the correction element-wise before its RAdam step.
+            #[cfg(feature = "native")]
+            if ft_fused {
+                self.prepare_ft_fused_norms(ft_out)?;
+            }
             prof_tick!("norm_loss");
         }
 
-        Ok(())
-    }
-
-    fn optimizer_step(
-        &mut self,
-        context: &mut StepContext<'_>,
-    ) -> Result<StepOutput, Box<dyn std::error::Error>> {
-        let StepContext {
-            lr,
-            profile_step,
-            ft_out,
-            l1_out,
-            l2_in,
-            l2_out,
-            ..
-        } = *context;
-        let prof_t0 = &mut *context.prof_t0;
-        let ft_w_n = self.feature_set.train_ft_in() * ft_out;
-        let ft_b_n = ft_out;
-        let l1_w_n = self.num_buckets * l1_out * ft_out;
-        let l1_b_n = self.num_buckets * l1_out;
-        let l1_shared_weight_n = ft_out * l1_out;
-        let l1_shared_bias_n = l1_out;
-        let l2_w_n = self.num_buckets * l2_out * l2_in;
-        let l2_b_n = self.num_buckets * l2_out;
-        let l3_w_n = self.num_buckets * l2_out;
-        let l3_b_n = self.num_buckets;
-
-        macro_rules! prof_tick {
-            ($label:expr) => {
-                if profile_step {
-                    self.stream.synchronize()?;
-                    let now = std::time::Instant::now();
-                    eprintln!(
-                        "[step-profile] {:<10} {:8.3} ms",
-                        $label,
-                        now.duration_since(*prof_t0).as_secs_f64() * 1000.0
-                    );
-                    *prof_t0 = now;
-                }
-            };
-        }
-
         // ===== OPTIMIZER STEP =====
-        // 3 種 (ranger / radam / adamw) とも element 更新は同じ radam_step kernel。
-        // 種別は per-step scalar (step_size, denom) と beta1、lookahead lerp の
-        // 有無だけで表現する ([`OptimizerKind`])。
-        self.step_count += 1;
-        let (step_size, denom) =
-            self.optimizer
-                .step_size_denom(self.step_count, BETA2, N_SMA_THRESHOLD);
+        let lookahead_now =
+            self.optimizer.uses_lookahead() && self.step_count.is_multiple_of(RANGER_K);
+        let (step_size, denom, optimizer_eps, decay_mult) = self.optimizer.kernel_scalars(
+            self.step_count,
+            BETA2,
+            N_SMA_THRESHOLD,
+            EPS,
+            self.adam_bias_correction,
+        );
         let beta1 = self.optimizer.beta1();
+        let beta2 = self.optimizer.kernel_beta2(BETA2);
         // param-group config を copy で取り出す (`Copy`)。後段の uniform_groups は
         // `&mut self.*` を保持するので、loop 内で `self.optim_groups` を参照すると
         // borrow が衝突する。先に局所へ退避して resolve に使う。
         let optim_groups = self.optim_groups;
+        let optimizer = self.optimizer;
 
         // 10 weight groups × radam_step。FT weight (`ft_w`) の radam は 2 つの opt-in
         // flag で 4 通りに分岐する:
@@ -4099,69 +7101,91 @@ impl GpuTrainer {
         // 形状の comb で train 形状の elementwise step からは書けないため、master
         // のみ更新し step 末の fold が comb を再生成する (`launch_ft_fold`)。
         let ft_factorize = self.feature_set.ft_factorize();
-        let (ft_wd, ft_lr) = optim_groups.effective(OptimGroupKind::Ft, lr);
-        match (&mut self.ft_w_m, &mut self.ft_w_v) {
-            (MomentBuf::F16(ft_w_m), MomentBuf::F16(ft_w_v)) => {
-                let (mut ft_w_m, mut ft_w_v) = (ft_w_m, ft_w_v);
-                if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
-                    unsafe {
-                        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                        // stream の完了を待つ同期点まで生存する device allocation。
-                        cuda_launch! {
-                            kernel: radam_step_f16state_mirror,
-                            stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
-                            args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
-                                   slice_mut(self.ft_w_grad), slice_mut(ft_w_h), ft_lr, step_size, denom,
-                                   ft_wd, beta1, BETA2, EPS, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
-                                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n as u32]
-                        }
-                    }?;
-                } else {
-                    unsafe {
-                        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                        // stream の完了を待つ同期点まで生存する device allocation。
-                        cuda_launch! {
-                            kernel: radam_step_f16state,
-                            stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
-                            args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
-                                   slice_mut(self.ft_w_grad), ft_lr, step_size, denom,
-                                   ft_wd, beta1, BETA2, EPS, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
-                                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n as u32]
-                        }
-                    }?;
+        let ft_wd = optimizer.kernel_weight_decay(ft_wd) * decay_mult;
+        #[cfg(feature = "native")]
+        let diagnosed =
+            !self.freeze_ft && self.precision_optimizer(ft_lr, step_size, denom, ft_wd, beta1)?;
+        #[cfg(not(feature = "native"))]
+        let diagnosed = false;
+        if ft_fused {
+            #[cfg(feature = "native")]
+            self.launch_ft_fused_optimizer(
+                ft_out,
+                lr,
+                FtFusedStep {
+                    lr: ft_lr,
+                    step_size,
+                    denom,
+                    weight_decay: ft_wd,
+                    eps: optimizer_eps,
+                    beta1,
+                    lookahead: lookahead_now,
+                },
+            )?;
+        } else if !self.freeze_ft && !diagnosed {
+            match (&mut self.ft_w_m, &mut self.ft_w_v) {
+                (MomentBuf::F16(ft_w_m), MomentBuf::F16(ft_w_v)) => {
+                    let (mut ft_w_m, mut ft_w_v) = (ft_w_m, ft_w_v);
+                    if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
+                        unsafe {
+                            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                            // stream の完了を待つ同期点まで生存する device allocation。
+                            cuda_launch! {
+                                kernel: radam_step_f16state_mirror,
+                                stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
+                                args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
+                                       slice_mut(self.ft_w_grad), slice_mut(ft_w_h), ft_lr, step_size, denom,
+                                       ft_wd, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
+                                       FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n as u32]
+                            }
+                        }?;
+                    } else {
+                        unsafe {
+                            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                            // stream の完了を待つ同期点まで生存する device allocation。
+                            cuda_launch! {
+                                kernel: radam_step_f16state,
+                                stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
+                                args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
+                                       slice_mut(self.ft_w_grad), ft_lr, step_size, denom,
+                                       ft_wd, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
+                                       FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n as u32]
+                            }
+                        }?;
+                    }
                 }
-            }
-            (MomentBuf::F32(ft_w_m), MomentBuf::F32(ft_w_v)) => {
-                let (mut ft_w_m, mut ft_w_v) = (ft_w_m, ft_w_v);
-                if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
-                    unsafe {
-                        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                        // stream の完了を待つ同期点まで生存する device allocation。
-                        cuda_launch! {
-                            kernel: radam_step_fp16_mirror,
-                            stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
-                            args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
-                                   slice_mut(self.ft_w_grad), slice_mut(ft_w_h), ft_lr, step_size, denom,
-                                   ft_wd, beta1, BETA2, EPS, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n as u32]
-                        }
-                    }?;
-                } else {
-                    unsafe {
-                        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                        // stream の完了を待つ同期点まで生存する device allocation。
-                        cuda_launch! {
-                            kernel: radam_step,
-                            stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
-                            args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
-                                   slice_mut(self.ft_w_grad), ft_lr, step_size, denom, ft_wd, beta1, BETA2,
-                                   EPS, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n as u32]
-                        }
-                    }?;
+                (MomentBuf::F32(ft_w_m), MomentBuf::F32(ft_w_v)) => {
+                    let (mut ft_w_m, mut ft_w_v) = (ft_w_m, ft_w_v);
+                    if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
+                        unsafe {
+                            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                            // stream の完了を待つ同期点まで生存する device allocation。
+                            cuda_launch! {
+                                kernel: radam_step_fp16_mirror,
+                                stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
+                                args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
+                                       slice_mut(self.ft_w_grad), slice_mut(ft_w_h), ft_lr, step_size, denom,
+                                       ft_wd, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n as u32]
+                            }
+                        }?;
+                    } else {
+                        unsafe {
+                            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                            // stream の完了を待つ同期点まで生存する device allocation。
+                            cuda_launch! {
+                                kernel: radam_step,
+                                stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
+                                args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
+                                       slice_mut(self.ft_w_grad), ft_lr, step_size, denom, ft_wd, beta1, beta2,
+                                       optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n as u32]
+                            }
+                        }?;
+                    }
                 }
+                // m / v は同じ flag で `MomentBuf::zeroed` され、load/init でも同期するので
+                // 精度が食い違うことはない。
+                _ => unreachable!("ft_w m and v moment buffers always share precision"),
             }
-            // m / v は同じ flag で `MomentBuf::zeroed` され、load/init でも同期するので
-            // 精度が食い違うことはない。
-            _ => unreachable!("ft_w m and v moment buffers always share precision"),
         }
         // 一様 (非 FT) weight group を 1 配列に集約し、radam pass / lerp pass をそれぞれ
         // loop 1 本に畳む。各 group は buffer と要素数・clamp だけが異なり、scalar
@@ -4185,7 +7209,7 @@ impl GpuTrainer {
             },
             UniformOptimGroup {
                 label: "l1_w",
-                kind: OptimGroupKind::Dense,
+                kind: OptimGroupKind::L1,
                 weight: &mut self.l1_w,
                 m: &mut self.l1_w_m,
                 v: &mut self.l1_w_v,
@@ -4209,7 +7233,7 @@ impl GpuTrainer {
             },
             UniformOptimGroup {
                 label: "l1_shared_weight",
-                kind: OptimGroupKind::Dense,
+                kind: OptimGroupKind::L1Shared,
                 weight: &mut self.l1_shared_weight,
                 m: &mut self.l1_shared_weight_m,
                 v: &mut self.l1_shared_weight_v,
@@ -4306,11 +7330,16 @@ impl GpuTrainer {
                 .eq(uniform_optim_group_layout(psqt_enabled)),
             "uniform optim group が uniform_optim_group_layout と不一致 (順序 / kind / clamp のドリフト)"
         );
-        for g in uniform_groups.iter_mut().chain(psqt_group.iter_mut()) {
+        for g in uniform_groups
+            .iter_mut()
+            .chain(psqt_group.iter_mut())
+            .filter(|g| !self.freeze_ft || !matches!(g.label, "ft_b" | "psqt_w"))
+        {
             // group の param-group から weight_decay と lr (= scheduled_lr × lr_mult)
             // を resolve する。全 group 既定 (override 無し) なら decay = 大域値・
             // lr = scheduled_lr で単一 weight_decay 経路と bit-identical。
             let (wd, lr_g) = optim_groups.effective(g.kind, lr);
+            let wd = optimizer.kernel_weight_decay(wd) * decay_mult;
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                 // stream の完了を待つ同期点まで生存する device allocation。
@@ -4319,7 +7348,7 @@ impl GpuTrainer {
                     stream: self.stream, module: self.module, config: cfg_1d(g.n),
                     args: [slice_mut(*g.weight), slice_mut(*g.m), slice_mut(*g.v),
                            slice_mut(*g.grad), lr_g, step_size, denom, wd,
-                           beta1, BETA2, EPS, g.clamp_min, g.clamp_max, g.n as u32]
+                           beta1, beta2, optimizer_eps, g.clamp_min, g.clamp_max, g.n as u32]
                 }
             }?;
         }
@@ -4336,8 +7365,8 @@ impl GpuTrainer {
                             stream: self.stream, module: self.module, config: cfg_1d($n),
                             args: [
                                 slice_mut(layer.$field), slice_mut(layer.$m), slice_mut(layer.$v),
-                                slice_mut(layer.$grad), $lr, step_size, denom, $wd,
-                                beta1, BETA2, EPS, $min, $max, ($n) as u32
+                                slice_mut(layer.$grad), $lr, step_size, denom, optimizer.kernel_weight_decay($wd) * decay_mult,
+                                beta1, beta2, optimizer_eps, $min, $max, ($n) as u32
                             ]
                         }
                     }?;
@@ -4373,7 +7402,7 @@ impl GpuTrainer {
                 w_m,
                 w_v,
                 w_grad,
-                l2_out,
+                l3_in,
                 dense_lr,
                 dense_wd,
                 W_CLAMP_QUANT_MIN,
@@ -4397,8 +7426,10 @@ impl GpuTrainer {
         // 再度書き換えるので、`--ft-fp16` 時は FT weight の lerp も FP16 mirror 同時更新
         // variant を使い、forward 用 `ft_w_h` を lerp 後の最終値で同期し直す (factorizer
         // 有効時は radam と同じ理由で mirror variant を使わず、step 末の fold に委ねる)。
-        if self.optimizer.uses_lookahead() && self.step_count.is_multiple_of(RANGER_K) {
-            if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
+        if lookahead_now {
+            // The fused FT kernel has already applied the lookahead to `ft_w`.
+            if self.freeze_ft || ft_fused {
+            } else if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
                 unsafe {
                     // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                     // stream の完了を待つ同期点まで生存する device allocation。
@@ -4421,7 +7452,11 @@ impl GpuTrainer {
                 }?;
             }
             // 一様 group の lerp も radam と同じ group 集合を回す (FT は上で個別に launch)。
-            for g in uniform_groups.iter_mut().chain(psqt_group.iter_mut()) {
+            for g in uniform_groups
+                .iter_mut()
+                .chain(psqt_group.iter_mut())
+                .filter(|g| !self.freeze_ft || !matches!(g.label, "ft_b" | "psqt_w"))
+            {
                 unsafe {
                     // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                     // stream の完了を待つ同期点まで生存する device allocation。
@@ -4450,22 +7485,36 @@ impl GpuTrainer {
                 }
                 lerp_shared!(l2, w, w_slow, l2_out * l2_in);
                 lerp_shared!(l2, b, b_slow, l2_out);
-                lerp_shared!(l3, w, w_slow, l2_out);
+                lerp_shared!(l3, w, w_slow, l3_in);
                 lerp_shared!(l3, b, b_slow, 1);
             }
         }
         // factorizer: master (`ft_w`) の本 step の全更新 (norm loss / radam /
         // lookahead) が確定した後、次 step の forward が読む comb を再生成する。
-        if ft_factorize {
-            self.launch_ft_fold()?;
+        if !self.freeze_ft {
+            if self.partial_threat() {
+                #[cfg(feature = "native")]
+                let fold_written = ft_fused && self.partial_fold_fused();
+                #[cfg(not(feature = "native"))]
+                let fold_written = false;
+                if !fold_written {
+                    self.launch_partial_ft_fold()?;
+                }
+            } else if !ft_fused && ft_factorize {
+                self.sync_ft_forward_weights()?;
+            }
         }
         self.sync_stack_forward_weights()?;
+        #[cfg(feature = "native")]
+        if diagnosed {
+            self.precision_finish()?;
+        }
         prof_tick!("optimizer");
 
         // 本 step の compute (input buffer の read を含む) 完了を copy stream 用の
         // event に記録する。同じ物理 input buffer を使う step+2 の H2D がこれを待ち、
         // in-flight compute が読む buffer を H2D が上書きする race を防ぐ。
-        self.input_ring.mark_step_done(&self.stream)?;
+        self.complete_input_step()?;
 
         // `loss_acc` の host への取り出しを `AsyncLossRing` 経由で async 化。
         // pinned host cell に `memcpy_dtoh_async` + event record、前 step の event を
@@ -4504,20 +7553,226 @@ trainer_backend_impl! {
 mod tests {
     use super::*;
 
+    #[test]
+    #[cfg(feature = "native")]
+    fn dense_concat_gpu_forward_and_backward_match_cpu() -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_format::dense_concat;
+        use shogi_features::FeatureSet;
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let (batch_size, ft, l1, l2, buckets) = (16, 128, 16, 64, 2);
+        let spec = FeatureSet::HalfKp.spec();
+        let loss = LossKind::Sigmoid { scale: 1.0 };
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            batch_size,
+            ft,
+            l1,
+            l2,
+            LayerStackHead::DenseConcat,
+            buckets,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags::default(),
+            spec,
+            OptimizerKind::RAdam,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        trainer.freeze_ft = true;
+        let mut weights = trainer.to_layerstack_weights()?;
+        weights.ft_b.fill(0.5);
+        for (i, value) in weights.l1_b.iter_mut().enumerate() {
+            *value = (2 * (i as i32 % 8) - 7) as f32 / 12.0;
+        }
+        for (i, value) in weights.l2_b.iter_mut().enumerate() {
+            *value = (2 * (i as i32 % 8) - 7) as f32 / 10.0;
+        }
+        for (i, value) in weights.l3_w.iter_mut().enumerate() {
+            *value = (i as i32 % 13 - 6) as f32 / 64.0;
+        }
+        weights.l3_b.fill(0.33);
+        trainer.load_layerstack_weights(&weights)?;
+        trainer.sync_ft_forward_weights()?;
+        let mut batch = BatchData::smoke_dummy(batch_size, spec);
+        for (row, bucket) in batch.bucket_idx.iter_mut().enumerate() {
+            *bucket = (row % buckets) as i32;
+        }
+        let forward = trainer.validate(&batch.as_ref(), 0.0, loss)?;
+        let combined = trainer.combined_original_order_for_test(batch_size)?;
+        for (row, (input, &got)) in combined
+            .chunks_exact(ft)
+            .zip(&forward.net_output)
+            .enumerate()
+        {
+            let want = dense_concat::forward(&weights, batch.bucket_idx[row] as usize, input);
+            assert!((got - want).abs() < 2e-5, "row {row}: {got} vs {want}");
+        }
+
+        trainer.skip_optimizer_for_test = true;
+        trainer.step(&batch.as_ref(), 0.01, 0.0, loss)?;
+        let doutput = trainer.ws.dy_net_output.to_host_vec(&trainer.stream)?;
+        let dl1 = trainer.ws.dl1_total.to_host_vec(&trainer.stream)?;
+        let dl2 = trainer.ws.dl2_out.to_host_vec(&trainer.stream)?;
+        let l2_in = 2 * l1;
+        let l3_in = l2_in + 2 * l2;
+        let mut l2_weight_grad = vec![0.0; weights.l2_w.len()];
+        let mut l3_weight_grad = vec![0.0; weights.l3_w.len()];
+        let activate = |values: &[f32]| {
+            let mut activated: Vec<_> = values
+                .iter()
+                .map(|&x| (x * x * L1_SQR_SCALE).clamp(0.0, 1.0))
+                .collect();
+            activated.extend(values.iter().map(|&x| x.clamp(0.0, 1.0)));
+            activated
+        };
+        for (row, input) in combined.chunks_exact(ft).enumerate() {
+            let bucket = batch.bucket_idx[row] as usize;
+            let first: Vec<_> = (0..l1)
+                .map(|col| {
+                    let index = bucket * l1 + col;
+                    let bias = weights.l1_b[index] + weights.l1_shared_bias[col];
+                    input.iter().enumerate().fold(bias, |sum, (i, &x)| {
+                        sum + x
+                            * (weights.l1_w[index * ft + i]
+                                + weights.l1_shared_weight[i * l1 + col])
+                    })
+                })
+                .collect();
+            let second_input = activate(&first);
+            let second: Vec<_> = (0..l2)
+                .map(|col| {
+                    let index = bucket * l2 + col;
+                    second_input
+                        .iter()
+                        .enumerate()
+                        .fold(weights.l2_b[index], |sum, (i, &x)| {
+                            sum + x * weights.l2_w[index * l2_in + i]
+                        })
+                })
+                .collect();
+            let output_weights = &mut l3_weight_grad[bucket * l3_in..][..l3_in];
+            for (grad, x) in output_weights
+                .iter_mut()
+                .zip(second_input.iter().copied().chain(activate(&second)))
+            {
+                *grad += doutput[row] * x;
+            }
+            for (layer, grads, dim) in [(1, &dl1, l1), (2, &dl2, l2)] {
+                for col in 0..dim {
+                    let index = bucket * dim + col;
+                    fn bias(w: &mut LayerStackWeights, layer: usize) -> &mut [f32] {
+                        if layer == 1 { &mut w.l1_b } else { &mut w.l2_b }
+                    }
+                    let delta = 0.001;
+                    let original = bias(&mut weights, layer)[index];
+                    bias(&mut weights, layer)[index] = original + delta;
+                    let plus = dense_concat::forward(&weights, bucket, input);
+                    bias(&mut weights, layer)[index] = original - delta;
+                    let minus = dense_concat::forward(&weights, bucket, input);
+                    bias(&mut weights, layer)[index] = original;
+                    let want = (plus - minus) / (2.0 * delta) * doutput[row];
+                    if layer == 2 {
+                        let weight_row = &mut l2_weight_grad[index * l2_in..][..l2_in];
+                        for (grad, &x) in weight_row.iter_mut().zip(&second_input) {
+                            *grad += want * x;
+                        }
+                    }
+                    let got = grads[row * dim + col];
+                    assert!(
+                        (got - want).abs() < 2e-6,
+                        "row {row}, L{layer}[{col}]: {got} vs {want}"
+                    );
+                }
+            }
+        }
+        for (layer, device, expected, tolerance) in [
+            (2, &trainer.l2_w_grad, l2_weight_grad, 2e-5),
+            (3, &trainer.l3_w_grad, l3_weight_grad, 2e-6),
+        ] {
+            let actual = device.to_host_vec(&trainer.stream)?;
+            assert_eq!(actual.len(), expected.len());
+            for (index, (got, want)) in actual.into_iter().zip(expected).enumerate() {
+                assert!(
+                    (got - want).abs() < tolerance,
+                    "L{layer} weight {index}: {got} vs {want}"
+                );
+            }
+        }
+
+        #[cfg(feature = "native")]
+        {
+            use nnue_format::layerstack_weights::{QA, QB};
+            let mut bytes = Vec::new();
+            weights.save_quantised(&mut bytes, None)?;
+            let (exported, biases) = LayerStackWeights::load_quantised_for_integer_eval(
+                &mut bytes.as_slice(),
+                spec,
+                ft,
+                l1,
+                l2,
+                buckets,
+                false,
+            )?;
+            trainer.configure_qat(Some(crate::qat::QatMode::Dense))?;
+            let forward = trainer.validate(&batch.as_ref(), 0.0, loss)?;
+            let combined = trainer.combined_original_order_for_test(batch_size)?;
+            for (row, (input, &got)) in combined
+                .chunks_exact(ft)
+                .zip(&forward.net_output)
+                .enumerate()
+            {
+                let integer: Vec<_> = input
+                    .iter()
+                    .map(|&x| (x * QA as f32).round() as u8)
+                    .collect();
+                let raw = dense_concat::forward_quantised(
+                    &exported,
+                    &biases,
+                    batch.bucket_idx[row] as usize,
+                    &integer,
+                );
+                let want = (f64::from(raw) / f64::from(QA * QB)) as f32;
+                assert_eq!(got, want, "row {row}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn unfused_ft_optimizer_rejects_element_counts_above_u32() {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let limit = u32::MAX as usize;
+        assert!(validate_unfused_ft_optimizer_len(limit).is_ok());
+        assert!(validate_unfused_ft_optimizer_len(limit + 1).is_err());
+
+        let features = FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(ThreatProfile::Full)
+            .with_threat_width(8192);
+        let elements = features.train_ft_weight_len(32768);
+        assert_eq!(elements, 5_884_084_224);
+        let error = validate_unfused_ft_optimizer_len(elements).unwrap_err();
+        assert!(error.to_string().contains("5884084224"));
+    }
+
     /// radam_step / ranger_lookahead_lerp pass が回す一様 weight group の launch 順・
     /// param-group・clamp 範囲を gold 値で固定する test。順序や kind / clamp がずれると
     /// weight が受ける weight_decay / lr / clamp 範囲が変わり optimizer 挙動が壊れるため、
     /// `uniform_optim_group_layout` を期待値と照合して回帰を検出する。
     #[test]
     fn uniform_optim_group_layout_matches_handwritten_order() {
-        use OptimGroupKind::{Bias, Dense, Ft};
+        use OptimGroupKind::{Bias, Dense, Ft, L1, L1Shared};
         let q = (W_CLAMP_QUANT_MIN, W_CLAMP_QUANT_MAX);
         let none = (W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX);
         let expected_no_psqt = vec![
             ("ft_b", Bias, none.0, none.1),
-            ("l1_w", Dense, q.0, q.1),
+            ("l1_w", L1, q.0, q.1),
             ("l1_b", Bias, q.0, q.1),
-            ("l1_shared_weight", Dense, q.0, q.1),
+            ("l1_shared_weight", L1Shared, q.0, q.1),
             ("l1_shared_bias", Bias, q.0, q.1),
             ("l2_w", Dense, q.0, q.1),
             ("l2_b", Bias, q.0, q.1),
@@ -4529,73 +7784,5 @@ mod tests {
         let mut expected_psqt = expected_no_psqt.clone();
         expected_psqt.push(("psqt_w", Ft, none.0, none.1));
         assert_eq!(uniform_optim_group_layout(true), expected_psqt);
-    }
-
-    /// per-group flag を一つも指定しない (`None`) と、3 group とも weight_decay = 大域値・
-    /// lr_mult = 1.0 に resolve され、`effective` の lr は `scheduled_lr × 1.0` で
-    /// scheduled_lr と bit-identical (= 既定 launch 引数が単一 weight_decay 経路と一致)。
-    #[test]
-    fn resolve_without_overrides_falls_back_to_global() {
-        let cfg = OptimGroupConfig::resolve(0.125, None, None, None, None, None, None);
-        let expected = OptimGroupParams {
-            weight_decay: 0.125,
-            lr_mult: 1.0,
-        };
-        assert_eq!(cfg.ft, expected);
-        assert_eq!(cfg.dense, expected);
-        assert_eq!(cfg.bias, expected);
-        let scheduled_lr = 0.0123_f32;
-        for kind in [
-            OptimGroupKind::Ft,
-            OptimGroupKind::Dense,
-            OptimGroupKind::Bias,
-        ] {
-            let (wd, lr) = cfg.effective(kind, scheduled_lr);
-            assert_eq!(wd, 0.125);
-            // `× 1.0` は finite f32 で恒等なので scheduled_lr と bit-identical。
-            assert_eq!(lr.to_bits(), scheduled_lr.to_bits());
-        }
-    }
-
-    /// per-group override は group ごとに resolve され、未指定 group のみ大域値 /
-    /// lr_mult=1.0 に落ちる。`effective` の lr は `scheduled_lr × lr_mult`。
-    #[test]
-    fn resolve_with_overrides_is_per_group() {
-        // ft: wd 上書きのみ (lr_mult は default 1.0)、dense: lr_mult 上書きのみ
-        // (wd は大域)、bias: wd=0 opt-in + lr_mult 上書き。
-        let cfg = OptimGroupConfig::resolve(
-            0.1,        // global weight_decay
-            Some(0.5),  // ft_weight_decay
-            None,       // dense_weight_decay → 大域 0.1
-            Some(0.0),  // bias_weight_decay (opt-in wd=0)
-            None,       // ft_lr_mult → 1.0
-            Some(2.0),  // dense_lr_mult
-            Some(0.25), // bias_lr_mult
-        );
-        assert_eq!(
-            cfg.ft,
-            OptimGroupParams {
-                weight_decay: 0.5,
-                lr_mult: 1.0
-            }
-        );
-        assert_eq!(
-            cfg.dense,
-            OptimGroupParams {
-                weight_decay: 0.1,
-                lr_mult: 2.0
-            }
-        );
-        assert_eq!(
-            cfg.bias,
-            OptimGroupParams {
-                weight_decay: 0.0,
-                lr_mult: 0.25
-            }
-        );
-        let lr = 0.01_f32;
-        assert_eq!(cfg.effective(OptimGroupKind::Ft, lr), (0.5, 0.01));
-        assert_eq!(cfg.effective(OptimGroupKind::Dense, lr), (0.1, 0.02));
-        assert_eq!(cfg.effective(OptimGroupKind::Bias, lr), (0.0, 0.0025));
     }
 }

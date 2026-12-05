@@ -16,20 +16,22 @@ console), and `experiment.json` records the same numbers as `test_loss` /
 |---|---|---|
 | `--test-tail-positions <N>` | Held-out **source**: the last N positions of `--data` itself | source A |
 | `--test-data <PATH>` | Held-out **source**: a separate PSV or HCPE file | source B |
-| `--test-positions <K>` | How many positions are **evaluated** per superbatch from the chosen source | evaluation size, shared |
+| `--test-positions <K>` | Maximum positions **evaluated** per superbatch from the chosen source | evaluation size, shared |
 
 `--test-tail-positions` and `--test-data` are alternative held-out sources and
 are mutually exclusive — pick one (or neither, to disable held-out
-validation). `--test-positions` is a separate parameter that determines how
-many positions of that chosen source actually get scored every superbatch
-(drawn from the start of the source and rounded up to a whole `--batch-size`
-multiple).
+validation). Each validation pass uses the first usable positions in the
+chosen source up to `--test-positions`, rounding the count down to a multiple
+of 16 independently of the training batch size. The default evaluates 10,000
+positions when enough are available. Validation requires at least 16 usable
+positions within that limit.
 
 ## Which source to pick
 
 - **`--test-tail-positions <N>` (recommended)**: reserve the last N positions
-  of `--data` itself. Training reads `[0, file_end - N * 40)` and validation
-  reads `[file_end - N * 40, file_end)`; the two ranges are disjoint by
+  of `--data` itself. Training reads `[0, file_end - N * R)` and validation
+  reads `[file_end - N * R, file_end)`, where R is the record size (40 for
+  PSV, 38 for HCPE); the two ranges are disjoint by
   construction so contamination cannot occur. One file does both jobs, which
   removes the need to prepare a separate held-out PSV and to keep two files in
   sync. The only cost is that training loses N positions from its pool — for
@@ -45,24 +47,30 @@ multiple).
 
 ## Example
 
-Reserve the last 1M positions as held-out, evaluate 10K of them each superbatch:
+Reserve the last 1M positions as held-out and evaluate 10K of them each superbatch.
+For the shared data layout, set `SHOGI_DATA` as shown in the
+[training quickstart](training-quickstart.md#choosing-a-checkpoint-directory).
 
 ```bash
+run_name=my-held-out-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --test-tail-positions 1000000 \
   --test-positions 10000 \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> --threads <N> \
-  layerstack --progress-coeff <path/to/progress.bin>
+  layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
 ```
 
 ## Reading the metrics
 
-`test_loss` uses the same loss kernel (sigmoid-MSE or WRM) and the same WDL
-lambda blend as `train_loss`, so the two are on the same scale and can be
-compared directly within a superbatch. For how to set that blend — a constant
-`--wdl` or a linear `--start-wdl` / `--end-wdl` taper — see
+`test_loss` uses the same loss kernel (sigmoid-MSE or WRM) as `train_loss`. By
+default it follows the unperturbed WDL schedule at each superbatch. Use
+`--validation-wdl` to fix validation at one lambda. WDL jitter applies only during training.
+Training can use a constant `--wdl`, a linear `--start-wdl` / `--end-wdl` taper, or a cosine cycle
+from `--wdl` and `--wdl-cycle-delta`; see
 [Training schedules](training-schedule.md). A widening `test_loss − train_loss`
 gap signals overfitting; an early `test_loss` divergence often catches NaN
 issues before `train_loss` looks abnormal.
@@ -84,7 +92,7 @@ without retraining. They operate on the `layerstack` subcommand only.
 | `--threat-norm-dump` | Print a pair-class L2-norm breakdown of the loaded threat feature weights and exit. No eval, no GPU — just `--init-from`. |
 
 `--eval-only` still needs a held-out source (`--test-tail-positions` or
-`--test-data`) and `--test-positions >= 1`. It does **not** require `--data`
+`--test-data`) and `--test-positions >= 16`. It does **not** require `--data`
 when the source is `--test-data`; `--test-tail-positions` does, because the
 tail comes from `--data`. The `--init-from` net's feature set (including
 `--threat-profile`) must match the net being loaded.

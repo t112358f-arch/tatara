@@ -928,9 +928,9 @@ fn capture_environment(dirty: Option<bool>) -> EnvironmentReport {
         git_commit: command_output("git", &["rev-parse", "HEAD"]),
         dirty,
         cargo_features: [
-            cfg!(feature = "cuda-oxide").then_some("cuda-oxide"),
-            cfg!(feature = "native-cuda").then_some("native-cuda"),
-            cfg!(feature = "native-cuda-host").then_some("native-cuda-host"),
+            cfg!(feature = "oxide").then_some("oxide"),
+            cfg!(feature = "oxide-parity").then_some("oxide-parity"),
+            cfg!(feature = "native").then_some("native"),
         ]
         .into_iter()
         .flatten()
@@ -1021,11 +1021,10 @@ fn write_report(
         "{timestamp_unix_ms}-{}-{}-v{SCHEMA_VERSION}.json",
         report.environment.platform, report.profile
     ));
-    let temporary = path.with_extension("json.tmp");
-    let mut json = serde_json::to_vec_pretty(report)?;
-    json.push(b'\n');
-    fs::write(&temporary, json)?;
-    fs::rename(&temporary, &path)?;
+    nnue_train::artifact::write_atomic(&path, |writer| {
+        serde_json::to_writer_pretty(&mut *writer, report).map_err(std::io::Error::other)?;
+        std::io::Write::write_all(writer, b"\n")
+    })?;
     Ok(path)
 }
 
@@ -1121,6 +1120,7 @@ mod tests {
         assert!(joined.contains("<DATA>"));
         assert!(joined.contains("<PROGRESS_COEFF>"));
         assert!(joined.contains("<WORK_DIR>"));
+        assert!(joined.contains("--layerstack-head split-skip"));
         assert!(!joined.contains("/secret"));
     }
 
@@ -1223,7 +1223,7 @@ mod tests {
                 rustc: Some("rustc test".into()),
                 git_commit: Some("0123456789abcdef".into()),
                 dirty: Some(false),
-                cargo_features: vec!["native-cuda-host"],
+                cargo_features: vec!["native"],
                 command_line: vec!["nnue-train".into(), "bench-pos".into()],
             },
             summaries: summarize_cases(std::slice::from_ref(&case)),

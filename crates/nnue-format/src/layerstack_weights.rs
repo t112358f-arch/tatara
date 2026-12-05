@@ -69,7 +69,98 @@
 
 use std::io::{self, Read, Write};
 
-use shogi_features::{EffectBucketConfig, FeatureSetSpec, FtFactorizeMode};
+use shogi_features::{
+    BucketSpec, EffectBucketConfig, FeatureSet, FeatureSetSpec, FtFactorizeMode, ThreatProfile,
+};
+
+pub fn bucket_spec_from_arch(arch: &str) -> io::Result<Option<BucketSpec>> {
+    let value = parse_single_arch_token(arch, "ls_bucket=")
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "duplicate ls_bucket token"))?;
+    value
+        .map(|s| {
+            s.parse()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })
+        .transpose()
+}
+
+pub fn read_layerstack_arch<R: Read>(reader: &mut R) -> io::Result<String> {
+    let mut header = [0u8; 12];
+    reader.read_exact(&mut header)?;
+    let version = u32::from_le_bytes(header[..4].try_into().unwrap());
+    if version != NNUE_VERSION && version != LEGACY_NNUE_VERSION_BUCKETS9 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unknown LayerStack NNUE version",
+        ));
+    }
+    let len = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+    if !(1..=16384).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid architecture length",
+        ));
+    }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Restore the feature modifiers for a LayerStack net from its architecture string.
+pub fn feature_spec_from_arch(
+    feature_set: FeatureSet,
+    arch: &str,
+    ft_out: usize,
+) -> io::Result<FeatureSetSpec> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let token = |prefix: &str| {
+        parse_single_arch_token(arch, prefix)
+            .map_err(|_| invalid(format!("duplicate {prefix} token")))
+    };
+    let mut spec = feature_set.spec();
+    let effect_bucket = token("EffectBucket=")?;
+    if let Some(value) = effect_bucket {
+        let config = match value {
+            "2x2fixed" => EffectBucketConfig::KINGFIXED_2X2,
+            "2x2bucketed" => EffectBucketConfig::KINGBUCKETED_2X2,
+            "3x3fixed" => EffectBucketConfig::KINGFIXED_3X3,
+            "3x3bucketed" => EffectBucketConfig::KINGBUCKETED_3X3,
+            _ => return Err(invalid(format!("unsupported EffectBucket value `{value}`"))),
+        };
+        spec = spec.with_effect_bucket_config(config);
+    }
+    if let Some(dims) = token("Threat=")? {
+        if effect_bucket.is_some() {
+            return Err(invalid(
+                "arch string contains both EffectBucket and Threat tokens".into(),
+            ));
+        }
+        let id = token("ThreatProfile=")?
+            .unwrap_or("0")
+            .parse::<u32>()
+            .map_err(|_| invalid("invalid ThreatProfile".into()))?;
+        let profile = ThreatProfile::ALL
+            .into_iter()
+            .find(|profile| profile.profile_id() == id)
+            .ok_or_else(|| invalid(format!("unsupported ThreatProfile id {id}")))?;
+        let expected = shogi_features::threat_dimensions_of(profile);
+        if dims.parse::<usize>().ok() != Some(expected) {
+            return Err(invalid(format!(
+                "Threat dims/profile mismatch in arch string: dims={dims}, profile={profile}, expected={expected}"
+            )));
+        }
+        spec = spec.with_threat_profile(profile);
+        if let Some(width) = token("ThreatWidth=")? {
+            let width = width
+                .parse::<usize>()
+                .ok()
+                .filter(|&width| width > 0 && width.is_multiple_of(2) && width <= ft_out)
+                .ok_or_else(|| invalid("invalid ThreatWidth".into()))?;
+            spec = spec.with_threat_width(width);
+        }
+    }
+    Ok(spec)
+}
 
 // =============================================================================
 // constants (LayerStack architecture)
@@ -79,12 +170,82 @@ use shogi_features::{EffectBucketConfig, FeatureSetSpec, FtFactorizeMode};
 /// self-describing layout。
 pub const NNUE_VERSION: u32 = 0x7AF32F21;
 /// `num_buckets` field が無かった旧 layout の version。load 時は暗黙
-/// `num_buckets = 9` として処理する (bump 前の配布 net 互換)。save には使わない。
+/// `num_buckets = 9` ([`LEGACY_IMPLICIT_NUM_BUCKETS`]) として処理する (bump 前の
+/// 配布 net 互換)。save には使わない。
 pub const LEGACY_NNUE_VERSION_BUCKETS9: u32 = 0x7AF32F20;
+/// legacy `.bin` ([`LEGACY_NNUE_VERSION_BUCKETS9`]) の暗黙 bucket 数。header に
+/// `num_buckets` field が無いため、[`DEFAULT_NUM_BUCKETS`] とは独立に 9 で固定する。
+pub const LEGACY_IMPLICIT_NUM_BUCKETS: usize = 9;
 pub const LEB128_MAGIC: &[u8] = b"COMPRESSED_LEB128";
 
 // FT 入力次元は feature set ごと、FT 出力次元は `--ft-out`、L1 出力次元は `--l1`、
 // L2 出力次元は `--l2`、bucket 数は `--num-buckets` ごとに異なる runtime 値。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LayerStackHead {
+    #[default]
+    SplitSkip,
+    DenseConcat,
+}
+
+impl LayerStackHead {
+    pub fn from_arch(arch: &str) -> io::Result<Self> {
+        let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+        match parse_single_arch_token(arch, "Head=").map_err(|_| invalid("duplicate Head token"))? {
+            None => Ok(Self::SplitSkip),
+            Some("DenseConcat") => Ok(Self::DenseConcat),
+            Some(_) => Err(invalid("unknown LayerStack head")),
+        }
+    }
+
+    pub const fn l1_activated(self, l1_out: usize) -> usize {
+        match self {
+            Self::SplitSkip => l1_out - 1,
+            Self::DenseConcat => l1_out,
+        }
+    }
+
+    pub const fn l2_inputs(self, l1_out: usize) -> usize {
+        2 * self.l1_activated(l1_out)
+    }
+
+    pub const fn output_inputs(self, l1_out: usize, l2_out: usize) -> usize {
+        match self {
+            Self::SplitSkip => l2_out,
+            Self::DenseConcat => 2 * l1_out + 2 * l2_out,
+        }
+    }
+
+    pub fn validate_dimensions(self, l1_out: usize, l2_out: usize) -> io::Result<()> {
+        if self == Self::DenseConcat
+            && (l1_out < 2 || !l1_out.is_multiple_of(16) || !matches!(l2_out, 32 | 64))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DenseConcat requires L1 to be a positive multiple of 16 and L2 to be 32 or 64",
+            ));
+        }
+        Ok(())
+    }
+
+    pub const fn hash(self, split_skip: u32) -> u32 {
+        match self {
+            Self::SplitSkip => split_skip,
+            Self::DenseConcat => split_skip ^ 0x44434E43,
+        }
+    }
+}
+
+fn dense_concat_network(ft_out: usize, l1_out: usize, l2_out: usize) -> String {
+    let inputs = ft_out * 2;
+    let l2_in = LayerStackHead::DenseConcat.l2_inputs(l1_out);
+    let output_in = LayerStackHead::DenseConcat.output_inputs(l1_out, l2_out);
+    format!(
+        "Head=DenseConcat,Network=AffineTransform[1<-{output_in}](DenseConcat[{output_in}](\
+         AffineTransform[{l2_out}<-{l2_in}](SqrClippedReLU[{l2_in}](\
+         AffineTransform[{l1_out}<-{inputs}](InputSlice[{inputs}(0:{inputs})])))))"
+    )
+}
+
 /// 既定 FT 出力次元 (1 perspective あたり)。`--ft-out` 未指定時の値。
 pub const DEFAULT_FT_OUT: usize = 1536;
 /// 既定 L1 出力次元。`--l1` 未指定時の値。L1 出力は skip 1 dim を除いた残り
@@ -93,9 +254,38 @@ pub const DEFAULT_L1_OUT: usize = 16;
 /// 既定 L2 出力次元。`--l2` 未指定時の値。L2 per-bucket dense 層の出力幅で、
 /// CReLU を経て L3 出力層の入力になる。
 pub const DEFAULT_L2_OUT: usize = 32;
-/// 既定 bucket 数。`--num-buckets` 未指定時、および legacy `.bin`
-/// ([`LEGACY_NNUE_VERSION_BUCKETS9`]) の暗黙 N。
-pub const DEFAULT_NUM_BUCKETS: usize = 9;
+/// LayerStack `.bin` の header から保存されている bucket 数を読む。legacy `.bin`
+/// ([`LEGACY_NNUE_VERSION_BUCKETS9`]) は [`LEGACY_IMPLICIT_NUM_BUCKETS`] を返す。
+/// arch / hash / layer 形状は検証しないので、読んだ値は load 時に照合される。
+pub fn stored_num_buckets(bytes: &[u8]) -> io::Result<usize> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let u32_at = |at: usize| -> io::Result<u32> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("slice has 4 bytes")))
+            .ok_or_else(|| invalid(format!("NNUE header is truncated at byte {at}")))
+    };
+    let version = u32_at(0)?;
+    if version == LEGACY_NNUE_VERSION_BUCKETS9 {
+        return Ok(LEGACY_IMPLICIT_NUM_BUCKETS);
+    }
+    if version != NNUE_VERSION {
+        return Err(invalid(format!(
+            "unknown NNUE version: {version:#x} (expected {NNUE_VERSION:#x} or legacy \
+             {LEGACY_NNUE_VERSION_BUCKETS9:#x})"
+        )));
+    }
+    let arch_len = u32_at(8)? as usize;
+    let num_buckets = u32_at(12 + arch_len)? as usize;
+    if num_buckets == 0 {
+        return Err(invalid("NNUE num_buckets field is 0".to_string()));
+    }
+    Ok(num_buckets)
+}
+
+/// 既定 bucket 数。`--num-buckets` 未指定時の値。legacy `.bin` の暗黙 N は
+/// [`LEGACY_IMPLICIT_NUM_BUCKETS`] を使う。
+pub const DEFAULT_NUM_BUCKETS: usize = 8;
 
 pub const QA: i32 = 127;
 pub const QB: i32 = 64;
@@ -142,8 +332,14 @@ pub fn write_leb128_tensor_i16<W: Write>(out: &mut W, values: &[i16]) -> io::Res
     for &v in values {
         encode_signed_leb128(v as i64, &mut compressed);
     }
+    let size = u32::try_from(compressed.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("LEB128 block too large: {} bytes", compressed.len()),
+        )
+    })?;
     out.write_all(LEB128_MAGIC)?;
-    out.write_all(&(compressed.len() as u32).to_le_bytes())?;
+    out.write_all(&size.to_le_bytes())?;
     out.write_all(&compressed)?;
     Ok(())
 }
@@ -165,20 +361,53 @@ pub fn read_leb128_tensor_i16<R: Read>(
     let mut size_buf = [0u8; 4];
     reader.read_exact(&mut size_buf)?;
     let compressed_size = u32::from_le_bytes(size_buf) as usize;
-    if compressed_size == 0 || compressed_size > 256 * 1024 * 1024 {
+    // 大きな FT の重みは 256 MiB を超えるので、要素数が分かるときは要素数から長さを検査する。
+    if compressed_size == 0 || (expected_count.is_none() && compressed_size > 256 * 1024 * 1024) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid LEB128 block size: {compressed_size}"),
         ));
     }
-    let mut compressed = vec![0u8; compressed_size];
-    reader.read_exact(&mut compressed)?;
+    if let Some(n) = expected_count
+        && (compressed_size < n || compressed_size > n.saturating_mul(10))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LEB128 block size cannot encode the expected tensor count",
+        ));
+    }
+    // 宣言長だけで先行確保しない。容量は読めた分に合わせて倍々に伸ばし、宣言長で止める。
+    let mut compressed = Vec::new();
+    while compressed.len() < compressed_size {
+        let start = compressed.len();
+        let end = (start + 8 * 1024 * 1024).min(compressed_size);
+        if end > compressed.capacity() {
+            let target = compressed
+                .capacity()
+                .saturating_mul(2)
+                .clamp(end, compressed_size);
+            compressed.reserve_exact(target - start);
+        }
+        compressed.resize(end, 0);
+        reader.read_exact(&mut compressed[start..])?;
+    }
 
     let mut result = Vec::new();
     let mut pos = 0;
     while pos < compressed.len() {
+        if expected_count == Some(result.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LEB128 tensor contains more values than expected",
+            ));
+        }
         let (val, consumed) = decode_single_leb128(&compressed[pos..])?;
-        result.push(val as i16);
+        result.push(i16::try_from(val).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LEB128 tensor value is outside i16 range",
+            )
+        })?);
         pos += consumed;
     }
     if let Some(n) = expected_count
@@ -208,6 +437,13 @@ fn decode_single_leb128(data: &[u8]) -> io::Result<(i64, usize)> {
         }
         let b = data[pos];
         pos += 1;
+        // Only the sign bit fits in the tenth byte of a signed 64-bit value.
+        if shift == 63 && b != 0 && b != 0x7f {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LEB128 value overflows i64",
+            ));
+        }
         result |= ((b & 0x7f) as i64) << shift;
         shift += 7;
         if b & 0x80 == 0 {
@@ -393,6 +629,28 @@ pub fn network_hash(feature_hash: u32, ft_out: usize, l2_out: usize) -> u32 {
     compute_fc_hash(ft_out, l2_out) ^ ft_hash(feature_hash, ft_out)
 }
 
+fn piece_ft_rows(feature_set: &FeatureSetSpec) -> usize {
+    feature_set.ft_in() - feature_set.threat_dims()
+}
+
+fn piece_ft_factor_rows<'a>(
+    feature_set: &FeatureSetSpec,
+    ft_out: usize,
+    virtual_weights: &'a [f32],
+) -> impl Iterator<Item = &'a [f32]> + use<'a> {
+    let piece_inputs = feature_set.piece_inputs();
+    let nb = feature_set.effect_bucket_config().map_or(1, |cfg| cfg.nb);
+    let mode = feature_set.ft_factorize_mode();
+    (0..piece_ft_rows(feature_set)).map(move |feat| {
+        let row = match mode {
+            FtFactorizeMode::Base => feat % piece_inputs,
+            FtFactorizeMode::PoolEffectBuckets => (feat / nb) % piece_inputs,
+            FtFactorizeMode::PerEffectBucket => feat % (piece_inputs * nb),
+        };
+        &virtual_weights[row * ft_out..(row + 1) * ft_out]
+    })
+}
+
 /// FT factorizer の仮想行を実行へ畳み込み、export 形状
 /// (`feature_set.ft_in() × ft_out`) の FT weight を返す。
 ///
@@ -418,52 +676,34 @@ pub fn coalesce_ft_factorized(
         return ft_w_train.to_vec();
     }
     let base_ft_in = feature_set.base_ft_in();
-    let ft_in = feature_set.ft_in(); // base + threat (= 仮想行の手前まで)
-    let piece_inputs = feature_set.piece_inputs();
-    let nb = feature_set.effect_bucket_config().map_or(1, |cfg| cfg.nb);
-    let train_ft_in = feature_set.train_ft_in();
     assert_eq!(
         ft_w_train.len(),
-        train_ft_in * ft_out,
-        "ft_w length must be train_ft_in * ft_out"
+        feature_set.train_ft_weight_len(ft_out),
+        "ft_w length must match the packed training layout"
     );
     // virtual piece-input rows は base+threat 実行の後ろ。export は実行部 (base + threat)
     // をまず複製し、base/effect-bucket 実行に対応する仮想行を加算する。
-    let virtual_base = ft_in * ft_out;
+    let virtual_base = feature_set.ft_weight_len(ft_out);
     let mut out = ft_w_train[..virtual_base].to_vec();
     let base_virtual_rows =
         feature_set.ft_factorize_virtual_rows() - feature_set.threat_factorize_pair_count();
-    let fold_ft_in = if feature_set.effect_bucket_config().is_some() {
-        ft_in
-    } else {
-        base_ft_in
-    };
-    for feat in 0..fold_ft_in {
-        let p = match feature_set.ft_factorize_mode() {
-            FtFactorizeMode::Base => feat % piece_inputs,
-            FtFactorizeMode::PoolEffectBuckets | FtFactorizeMode::PerEffectBucket => {
-                (feat / nb) % piece_inputs
-            }
-        };
-        let vrow = match feature_set.ft_factorize_mode() {
-            FtFactorizeMode::PerEffectBucket => p * nb + feat % nb,
-            FtFactorizeMode::Base | FtFactorizeMode::PoolEffectBuckets => p,
-        };
-        let dst = feat * ft_out;
-        let src = virtual_base + vrow * ft_out;
-        for o in 0..ft_out {
-            out[dst + o] += ft_w_train[src + o];
+    for (feat, factor) in
+        piece_ft_factor_rows(feature_set, ft_out, &ft_w_train[virtual_base..]).enumerate()
+    {
+        let real = &mut out[feat * ft_out..(feat + 1) * ft_out];
+        for (weight, &shared) in real.iter_mut().zip(factor) {
+            *weight += shared;
         }
     }
     let threat_pair_starts = feature_set.threat_factorize_pair_starts();
-    let threat_virtual_base = ft_in + base_virtual_rows;
     for pair in 0..threat_pair_starts.len().saturating_sub(1) {
         let start = base_ft_in + threat_pair_starts[pair];
         let end = base_ft_in + threat_pair_starts[pair + 1];
-        let src = (threat_virtual_base + pair) * ft_out;
+        let width = feature_set.threat_width(ft_out);
+        let src = virtual_base + base_virtual_rows * ft_out + pair * width;
         for feat in start..end {
-            let dst = feat * ft_out;
-            for o in 0..ft_out {
+            let (dst, _) = feature_set.ft_row_layout(feat, ft_out);
+            for o in 0..width {
                 out[dst + o] += ft_w_train[src + o];
             }
         }
@@ -479,18 +719,21 @@ pub fn coalesce_ft_factorized(
 ///
 /// Layout は本 crate trainer の kernel 内部 layout と一致 (`ft_in` =
 /// `feature_set.ft_in()`、`num_buckets` は self field):
-/// - `ft_w`: `(ft_in, ft_out)` row-major、`ft_w[feat * ft_out + out]`
+/// - `ft_w`: feature-major; piece rows have `ft_out` columns, Threat rows have `threat_width(ft_out)` columns.
 /// - `ft_b`: `(ft_out)` (stm/nstm 共有)
 /// - `l1_w`: `(num_buckets, l1_out, ft_out)` row-major、`l1_w[buc * l1_out * ft_out + out * ft_out + in]`
 /// - `l1_b`: `(num_buckets, l1_out)` row-major
 /// - `l1_shared_weight`: `(ft_out, l1_out)` row-major、`l1_shared_weight[in * l1_out + out]`
 /// - `l1_shared_bias`: `(l1_out)` — FT 出力同様、長さがそのまま L1 出力次元 `l1_out`
-/// - `l2_w`: `(num_buckets, l2_out, l2_in)` row-major、`l2_in = (l1_out - 1) * 2`
+/// - `l2_w`: `(num_buckets, l2_out, l2_in)` row-major。`l2_in` は SplitSkip で
+///   `2 * (l1_out - 1)`、DenseConcat で `2 * l1_out`。
 /// - `l2_b`: `(num_buckets, l2_out)`
-/// - `l3_w`: `(num_buckets, l2_out)` (out_dim=1 なので out 軸省略)
+/// - `l3_w`: `(num_buckets, l3_in)` (out_dim=1 なので out 軸省略)。`l3_in` は
+///   SplitSkip で `l2_out`、DenseConcat で `2 * l1_out + 2 * l2_out`。
 /// - `l3_b`: `(num_buckets)`
 #[derive(Debug, Clone)]
 pub struct LayerStackWeights {
+    pub head: LayerStackHead,
     /// この weight が属する feature set。FT 入力次元 (`ft_in`) と
     /// artifact identity (arch 文字列 / hash) の単一の真実源。
     pub feature_set: FeatureSetSpec,
@@ -498,6 +741,7 @@ pub struct LayerStackWeights {
     /// buffer の bucket 軸長と、save / load 時の `.bin` `num_buckets` field を
     /// 駆動する。
     pub num_buckets: usize,
+    pub bucket_spec: Option<BucketSpec>,
     pub ft_w: Vec<f32>,
     pub ft_b: Vec<f32>,
     pub l1_w: Vec<f32>,
@@ -516,6 +760,115 @@ pub struct LayerStackWeights {
 }
 
 impl LayerStackWeights {
+    fn write_quantised_header<W: Write>(
+        &self,
+        writer: &mut W,
+        fv_scale: Option<i32>,
+    ) -> io::Result<()> {
+        // ---- header ---- (arch 文字列・hash は feature set + 層次元から導出)
+        // FT 出力次元は FT bias buffer の長さ、L1 出力次元は L1 shared bias buffer の長さ
+        // (どちらも 1 perspective / 1 dim あたり 1 要素)。L2 出力次元は L2 bias buffer の
+        // 長さを bucket 数で割った値 (`l2_b` は `(num_buckets, l2_out)`)。L2 入力次元は
+        // L1 出力から導出。
+        let num_buckets = self.num_buckets;
+        if num_buckets == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "num_buckets must be >= 1",
+            ));
+        }
+        // header の `num_buckets` field は u32。silent truncation を起こさず
+        // overflow 時に InvalidInput で reject する。
+        let num_buckets_u32 = u32::try_from(num_buckets).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("num_buckets {num_buckets} does not fit in u32 header field"),
+            )
+        })?;
+        let ft_out = self.ft_b.len();
+        let l1_out = self.l1_shared_bias.len();
+        let l2_out = self.l2_b.len() / num_buckets;
+        let l2_in = self.head.l2_inputs(l1_out);
+        self.head.validate_dimensions(l1_out, l2_out)?;
+        let feature_hash = self.feature_set.feature_hash();
+        writer.write_all(&NNUE_VERSION.to_le_bytes())?;
+        writer.write_all(
+            &self
+                .head
+                .hash(network_hash(feature_hash, ft_out, l2_out))
+                .to_le_bytes(),
+        )?;
+        let psqt_buckets = if self.psqt_w.is_some() {
+            Some(num_buckets)
+        } else {
+            None
+        };
+        // arch_str の threat token は rshogi 契約 = `Threat=<dims>` (+ id≠0 のとき
+        // `ThreatProfile=<id>`)。dims/id は spec の profile から導出する。
+        let threat_arch = self.feature_set.threat_profile().map(|p| ThreatArch {
+            dims: self.feature_set.threat_dims(),
+            profile_id: p.profile_id(),
+        });
+        let effect_bucket_arch =
+            self.feature_set
+                .effect_bucket_config()
+                .map(|c| EffectBucketArch {
+                    nb: c.nb,
+                    king_bucketed: c.king_bucketed,
+                });
+        let mut arch_str = build_arch_str(
+            self.feature_set.arch_feature_name(),
+            self.feature_set.ft_in(),
+            ft_out,
+            l1_out,
+            l2_in,
+            l2_out,
+            fv_scale,
+            psqt_buckets,
+            threat_arch,
+            effect_bucket_arch,
+        );
+        if self.head == LayerStackHead::DenseConcat {
+            let start = arch_str
+                .find("Network=")
+                .expect("architecture has a network");
+            let end = arch_str[start..]
+                .find(',')
+                .map_or(arch_str.len(), |end| start + end);
+            arch_str.replace_range(start..end, &dense_concat_network(ft_out, l1_out, l2_out));
+        }
+        let width = self.feature_set.threat_width(ft_out);
+        if width == 0 || !width.is_multiple_of(2) || width > ft_out {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Threat width",
+            ));
+        }
+        if width != ft_out {
+            arch_str.push_str(&format!(",ThreatWidth={width}"));
+        }
+        if let Some(spec) = self.bucket_spec {
+            if spec.num_buckets() != self.num_buckets {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "bucket spec count does not match weights",
+                ));
+            }
+            arch_str.push_str(&format!(",ls_bucket={spec}"));
+        }
+        let arch_bytes = arch_str.as_bytes();
+        writer.write_all(&(arch_bytes.len() as u32).to_le_bytes())?;
+        writer.write_all(arch_bytes)?;
+
+        // ---- num_buckets ----
+        writer.write_all(&num_buckets_u32.to_le_bytes())?;
+
+        // ---- FT hash ----
+        writer.write_all(&ft_hash(feature_hash, ft_out).to_le_bytes())?;
+
+        Ok(())
+    }
+
     /// 全 buffer を 0 で初期化した新規 instance。FT 入力次元は
     /// `feature_set.ft_in()`、FT 出力次元は `ft_out` (`--ft-out`)、L1 出力次元は
     /// `l1_out` (`--l1`)、L2 出力次元は `l2_out` (`--l2`)、bucket 数は
@@ -528,12 +881,33 @@ impl LayerStackWeights {
         l2_out: usize,
         num_buckets: usize,
     ) -> Self {
+        Self::zeroed_with_head(
+            feature_set,
+            ft_out,
+            l1_out,
+            l2_out,
+            num_buckets,
+            LayerStackHead::SplitSkip,
+        )
+    }
+
+    pub fn zeroed_with_head(
+        feature_set: FeatureSetSpec,
+        ft_out: usize,
+        l1_out: usize,
+        l2_out: usize,
+        num_buckets: usize,
+        head: LayerStackHead,
+    ) -> Self {
         assert!(num_buckets >= 1, "num_buckets must be >= 1");
-        let l2_in = (l1_out - 1) * 2;
+        let l2_in = head.l2_inputs(l1_out);
+        let l3_in = head.output_inputs(l1_out, l2_out);
         Self {
+            head,
             feature_set,
             num_buckets,
-            ft_w: vec![0.0; feature_set.ft_in() * ft_out],
+            bucket_spec: None,
+            ft_w: vec![0.0; feature_set.ft_weight_len(ft_out)],
             ft_b: vec![0.0; ft_out],
             l1_w: vec![0.0; num_buckets * l1_out * ft_out],
             l1_b: vec![0.0; num_buckets * l1_out],
@@ -541,7 +915,7 @@ impl LayerStackWeights {
             l1_shared_bias: vec![0.0; l1_out],
             l2_w: vec![0.0; num_buckets * l2_out * l2_in],
             l2_b: vec![0.0; num_buckets * l2_out],
-            l3_w: vec![0.0; num_buckets * l2_out],
+            l3_w: vec![0.0; num_buckets * l3_in],
             l3_b: vec![0.0; num_buckets],
             psqt_w: None,
         }
@@ -570,73 +944,13 @@ impl LayerStackWeights {
         writer: &mut W,
         fv_scale: Option<i32>,
     ) -> io::Result<()> {
-        // ---- header ---- (arch 文字列・hash は feature set + 層次元から導出)
-        // FT 出力次元は FT bias buffer の長さ、L1 出力次元は L1 shared bias buffer の長さ
-        // (どちらも 1 perspective / 1 dim あたり 1 要素)。L2 出力次元は L2 bias buffer の
-        // 長さを bucket 数で割った値 (`l2_b` は `(num_buckets, l2_out)`)。L2 入力次元は
-        // L1 出力から導出。
+        self.write_quantised_header(writer, fv_scale)?;
         let num_buckets = self.num_buckets;
-        if num_buckets == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "num_buckets must be >= 1",
-            ));
-        }
-        // header の `num_buckets` field は u32。silent truncation を起こさず
-        // overflow 時に InvalidInput で reject する。
-        let num_buckets_u32 = u32::try_from(num_buckets).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("num_buckets {num_buckets} does not fit in u32 header field"),
-            )
-        })?;
         let ft_out = self.ft_b.len();
         let l1_out = self.l1_shared_bias.len();
         let l2_out = self.l2_b.len() / num_buckets;
-        let l2_in = (l1_out - 1) * 2;
-        let feature_hash = self.feature_set.feature_hash();
-        writer.write_all(&NNUE_VERSION.to_le_bytes())?;
-        writer.write_all(&network_hash(feature_hash, ft_out, l2_out).to_le_bytes())?;
-        let psqt_buckets = if self.psqt_w.is_some() {
-            Some(num_buckets)
-        } else {
-            None
-        };
-        // arch_str の threat token は rshogi 契約 = `Threat=<dims>` (+ id≠0 のとき
-        // `ThreatProfile=<id>`)。dims/id は spec の profile から導出する。
-        let threat_arch = self.feature_set.threat_profile().map(|p| ThreatArch {
-            dims: self.feature_set.threat_dims(),
-            profile_id: p.profile_id(),
-        });
-        let effect_bucket_arch =
-            self.feature_set
-                .effect_bucket_config()
-                .map(|c| EffectBucketArch {
-                    nb: c.nb,
-                    king_bucketed: c.king_bucketed,
-                });
-        let arch_str = build_arch_str(
-            self.feature_set.arch_feature_name(),
-            self.feature_set.ft_in(),
-            ft_out,
-            l1_out,
-            l2_in,
-            l2_out,
-            fv_scale,
-            psqt_buckets,
-            threat_arch,
-            effect_bucket_arch,
-        );
-        let arch_bytes = arch_str.as_bytes();
-        writer.write_all(&(arch_bytes.len() as u32).to_le_bytes())?;
-        writer.write_all(arch_bytes)?;
-
-        // ---- num_buckets (NNUE_VERSION bump 後の新 field) ----
-        writer.write_all(&num_buckets_u32.to_le_bytes())?;
-
-        // ---- FT hash ----
-        writer.write_all(&ft_hash(feature_hash, ft_out).to_le_bytes())?;
-
+        let l2_in = self.head.l2_inputs(l1_out);
+        let l3_in = self.head.output_inputs(l1_out, l2_out);
         // ---- FT biases LEB128 (i16, scale=QA) ----
         // FT weight/bias は training 中 clamp されない (i16 飽和域 ±i16::MAX/QA まで
         // 開放) ため、recipe によっては量子化で silent clip されうる。export 側で
@@ -656,24 +970,19 @@ impl LayerStackWeights {
         write_leb128_tensor_i16(writer, &ft_b_i16)?;
 
         // ---- FT weights LEB128 (i16, scale=QA) ----
-        if self.ft_w.len() != self.feature_set.ft_in() * ft_out {
+        if self.ft_w.len() != self.feature_set.ft_weight_len(ft_out) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "ft_w length {} != ft_in {} * ft_out {}",
+                    "ft_w length {} != packed FT length {}",
                     self.ft_w.len(),
-                    self.feature_set.ft_in(),
-                    ft_out,
+                    self.feature_set.ft_weight_len(ft_out),
                 ),
             ));
         }
         // threat は base FT block と raw i8 threat block に分ける。effect bucket は追加 block
         // を持たず、拡張済み row 全体を通常の i16 FT block に書く。
-        let base_ft_w_n = if self.feature_set.threat_profile().is_some() {
-            self.feature_set.base_ft_in() * ft_out
-        } else {
-            self.feature_set.ft_in() * ft_out
-        };
+        let base_ft_w_n = piece_ft_rows(&self.feature_set) * ft_out;
         let ft_w_base = &self.ft_w[..base_ft_w_n];
         warn_if_i16_saturates("ft_w", ft_w_base, qa_f);
         let ft_w_i16: Vec<i16> = ft_w_base
@@ -744,7 +1053,7 @@ impl LayerStackWeights {
         warn_if_i8_clamp_saturates("l2_w", &self.l2_w, qb_f);
         warn_if_i8_clamp_saturates("l3_w", &self.l3_w, qb_f);
 
-        let fc_hash = compute_fc_hash(ft_out, l2_out);
+        let fc_hash = self.head.hash(compute_fc_hash(ft_out, l2_out));
         for buc in 0..num_buckets {
             // fc_hash per bucket
             writer.write_all(&fc_hash.to_le_bytes())?;
@@ -799,11 +1108,11 @@ impl LayerStackWeights {
             // Bias: i32 scale = 127 * QB
             let val = (l3_bias_scale * self.l3_b[buc] as f64).round() as i32;
             writer.write_all(&val.to_le_bytes())?;
-            // Weights: pad32(l2_out) i8 scale = QB
-            let l3_padded_in = pad32(l2_out);
+            // Weights: pad32(l3_in) i8 scale = QB
+            let l3_padded_in = pad32(l3_in);
             for in_idx in 0..l3_padded_in {
-                let q: i8 = if in_idx < l2_out {
-                    let w = self.l3_w[buc * l2_out + in_idx];
+                let q: i8 = if in_idx < l3_in {
+                    let w = self.l3_w[buc * l3_in + in_idx];
                     clamp_i8((qb_f * w as f64).round())
                 } else {
                     0_i8
@@ -864,9 +1173,48 @@ impl LayerStackWeights {
         num_buckets: usize,
         with_psqt: bool,
     ) -> io::Result<Self> {
+        Self::read_quantised(
+            reader,
+            expected,
+            (ft_out, l1_out, l2_out),
+            num_buckets,
+            with_psqt,
+            |_| {},
+        )
+    }
+
+    /// Also retains the exact affine biases for integer evaluation of a DenseConcat net.
+    pub fn load_quantised_for_integer_eval<R: Read>(
+        reader: &mut R,
+        expected: FeatureSetSpec,
+        ft_out: usize,
+        l1_out: usize,
+        l2_out: usize,
+        num_buckets: usize,
+        with_psqt: bool,
+    ) -> io::Result<(Self, crate::dense_concat::QuantisedBiases)> {
+        let mut biases = crate::dense_concat::QuantisedBiases::default();
+        let weights = Self::read_quantised(
+            reader,
+            expected,
+            (ft_out, l1_out, l2_out),
+            num_buckets,
+            with_psqt,
+            |value| biases.0.push(value),
+        )?;
+        Ok((weights, biases))
+    }
+
+    fn read_quantised<R: Read>(
+        reader: &mut R,
+        expected: FeatureSetSpec,
+        dimensions: (usize, usize, usize),
+        num_buckets: usize,
+        with_psqt: bool,
+        mut retain_dense_bias: impl FnMut(i32),
+    ) -> io::Result<Self> {
         assert!(num_buckets >= 1, "num_buckets must be >= 1");
-        // L1 出力 (skip 1 dim を除く) を 2 乗 + 連結した L2 入力次元。
-        let l2_in = (l1_out - 1) * 2;
+        let (ft_out, l1_out, l2_out) = dimensions;
         let mut buf4 = [0u8; 4];
 
         // version (current NNUE_VERSION か legacy LEGACY_NNUE_VERSION_BUCKETS9 を受理、
@@ -887,18 +1235,6 @@ impl LayerStackWeights {
         // network_hash — 要求 feature set 由来の値と照合 (整合性チェック)。
         reader.read_exact(&mut buf4)?;
         let file_network_hash = u32::from_le_bytes(buf4);
-        let expected_network_hash = network_hash(expected.feature_hash(), ft_out, l2_out);
-        if file_network_hash != expected_network_hash {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "network_hash mismatch: file {file_network_hash:#x}, \
-                     expected {expected_network_hash:#x} for feature set {}",
-                    expected.canonical_name()
-                ),
-            ));
-        }
-
         // arch_str
         reader.read_exact(&mut buf4)?;
         let arch_len = u32::from_le_bytes(buf4) as usize;
@@ -911,22 +1247,75 @@ impl LayerStackWeights {
         let mut arch_bytes = vec![0u8; arch_len];
         reader.read_exact(&mut arch_bytes)?;
         let arch_str = String::from_utf8_lossy(&arch_bytes);
+        let head = LayerStackHead::from_arch(&arch_str)?;
+        head.validate_dimensions(l1_out, l2_out)?;
+        let l2_in = head.l2_inputs(l1_out);
+        let l3_in = head.output_inputs(l1_out, l2_out);
+        if head == LayerStackHead::DenseConcat {
+            let network = dense_concat_network(ft_out, l1_out, l2_out);
+            if !arch_str.split_once(',').is_some_and(|(_, tail)| {
+                tail.match_indices(&network).any(|(start, _)| {
+                    (start == 0 || tail.as_bytes()[start - 1] == b',')
+                        && matches!(
+                            tail.as_bytes().get(start + network.len()),
+                            None | Some(b',')
+                        )
+                })
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DenseConcat architecture mismatch",
+                ));
+            }
+        }
+        let expected_network_hash =
+            head.hash(network_hash(expected.feature_hash(), ft_out, l2_out));
+        if file_network_hash != expected_network_hash {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "network_hash mismatch: file {file_network_hash:#x}, \
+                     expected {expected_network_hash:#x} for feature set {}",
+                    expected.canonical_name()
+                ),
+            ));
+        }
+
+        let width_token = parse_single_arch_token(&arch_str, "ThreatWidth=")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "duplicate ThreatWidth"))?;
+        let file_width = match width_token {
+            Some(value) => value
+                .parse::<usize>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid ThreatWidth"))?,
+            None => ft_out,
+        };
+        if file_width == 0
+            || !file_width.is_multiple_of(2)
+            || file_width > ft_out
+            || file_width != expected.threat_width(ft_out)
+            || (width_token.is_some() && expected.threat_profile().is_none())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Threat width mismatch",
+            ));
+        }
+        let bucket_spec = bucket_spec_from_arch(&arch_str)?;
 
         // num_buckets field (current NNUE_VERSION のみ。legacy は暗黙 9 として扱う)。
         // legacy `.bin` を非 9 で load しようとした場合は明示 reject。
         let file_num_buckets = if file_is_legacy {
-            if num_buckets != DEFAULT_NUM_BUCKETS {
+            if num_buckets != LEGACY_IMPLICIT_NUM_BUCKETS {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "legacy NNUE version {LEGACY_NNUE_VERSION_BUCKETS9:#x} has implicit \
-                         num_buckets = {DEFAULT_NUM_BUCKETS}, but {num_buckets} was requested \
-                         (re-save the `.bin` with a current build to load it at non-default \
-                         bucket counts)"
+                         num_buckets = {LEGACY_IMPLICIT_NUM_BUCKETS}, but {num_buckets} was \
+                         requested (load it with num_buckets = {LEGACY_IMPLICIT_NUM_BUCKETS})"
                     ),
                 ));
             }
-            DEFAULT_NUM_BUCKETS
+            LEGACY_IMPLICIT_NUM_BUCKETS
         } else {
             reader.read_exact(&mut buf4)?;
             let v = u32::from_le_bytes(buf4) as usize;
@@ -939,6 +1328,12 @@ impl LayerStackWeights {
             v
         };
 
+        if bucket_spec.is_some_and(|s| s.num_buckets() != file_num_buckets) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ls_bucket count does not match stored bucket count",
+            ));
+        }
         // HandCount は未対応 (reject のまま)。Threat は `expected` の profile と
         // arch_str の `Threat={profile},` token が一致するか検証する: token 有無 /
         // profile 名のどちらが食い違っても InvalidData で弾く (profile compaction で
@@ -1203,7 +1598,7 @@ impl LayerStackWeights {
                     ));
                 }
             }
-            let threat_w_n = expected.threat_dims() * ft_out;
+            let threat_w_n = expected.threat_dims() * expected.threat_width(ft_out);
             let mut byte = [0u8; 1];
             ft_w.reserve(threat_w_n);
             for _ in 0..threat_w_n {
@@ -1222,12 +1617,12 @@ impl LayerStackWeights {
         let mut l1_b = vec![0.0_f32; num_buckets * l1_out];
         let mut l2_w = vec![0.0_f32; num_buckets * l2_out * l2_in];
         let mut l2_b = vec![0.0_f32; num_buckets * l2_out];
-        let mut l3_w = vec![0.0_f32; num_buckets * l2_out];
+        let mut l3_w = vec![0.0_f32; num_buckets * l3_in];
         let mut l3_b = vec![0.0_f32; num_buckets];
 
         let l1_padded_in = pad32(ft_out);
         let l2_padded_in = pad32(l2_in);
-        let l3_padded_in = pad32(l2_out);
+        let l3_padded_in = pad32(l3_in);
 
         for buc in 0..num_buckets {
             // fc_hash (skip)
@@ -1237,6 +1632,9 @@ impl LayerStackWeights {
             for out in 0..l1_out {
                 reader.read_exact(&mut buf4)?;
                 let v = i32::from_le_bytes(buf4);
+                if head == LayerStackHead::DenseConcat {
+                    retain_dense_bias(v);
+                }
                 l1_b[buc * l1_out + out] = v as f32 / l1_bias_scale;
             }
             // L1 weights (i8 × l1_out × l1_padded_in)、保存値は merged
@@ -1257,6 +1655,9 @@ impl LayerStackWeights {
             for out in 0..l2_out {
                 reader.read_exact(&mut buf4)?;
                 let v = i32::from_le_bytes(buf4);
+                if head == LayerStackHead::DenseConcat {
+                    retain_dense_bias(v);
+                }
                 l2_b[buc * l2_out + out] = v as f32 / l2_bias_scale;
             }
             // L2 weights
@@ -1273,21 +1674,27 @@ impl LayerStackWeights {
 
             // L3 bias (1 i32)
             reader.read_exact(&mut buf4)?;
-            l3_b[buc] = i32::from_le_bytes(buf4) as f32 / l3_bias_scale;
+            let v = i32::from_le_bytes(buf4);
+            if head == LayerStackHead::DenseConcat {
+                retain_dense_bias(v);
+            }
+            l3_b[buc] = v as f32 / l3_bias_scale;
             // L3 weights (l3_padded_in i8)
             for in_idx in 0..l3_padded_in {
                 let mut buf1 = [0u8; 1];
                 reader.read_exact(&mut buf1)?;
-                if in_idx < l2_out {
+                if in_idx < l3_in {
                     let q = buf1[0] as i8;
-                    l3_w[buc * l2_out + in_idx] = q as f32 / qb_f;
+                    l3_w[buc * l3_in + in_idx] = q as f32 / qb_f;
                 }
             }
         }
 
         Ok(Self {
+            head,
             feature_set: expected,
             num_buckets,
+            bucket_spec,
             ft_w,
             ft_b,
             l1_w,
@@ -1684,6 +2091,113 @@ mod tests {
     }
 
     #[test]
+    fn leb128_tensor_roundtrips_every_i16_value() {
+        let values: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        let mut encoded = Vec::new();
+        write_leb128_tensor_i16(&mut encoded, &values).unwrap();
+        assert_eq!(
+            read_leb128_tensor_i16(&mut encoded.as_slice(), Some(values.len())).unwrap(),
+            values
+        );
+    }
+
+    fn leb128_block(payload: &[u8]) -> Vec<u8> {
+        let mut block = LEB128_MAGIC.to_vec();
+        block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        block.extend_from_slice(payload);
+        block
+    }
+
+    #[test]
+    fn leb128_tensor_accepts_blocks_above_256_mib_when_count_is_known() {
+        let size = 300 * 1024 * 1024_usize;
+        let mut header = LEB128_MAGIC.to_vec();
+        header.extend_from_slice(&(size as u32).to_le_bytes());
+        let error = read_leb128_tensor_i16(&mut header.as_slice(), Some(size)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let zeros = io::repeat(0).take(size as u64);
+        let decoded =
+            read_leb128_tensor_i16(&mut header.as_slice().chain(zeros), Some(size)).unwrap();
+        assert_eq!(decoded.len(), size);
+        assert!(decoded.iter().all(|&v| v == 0));
+        let error = read_leb128_tensor_i16(&mut header.as_slice(), None).unwrap_err();
+        assert!(error.to_string().contains("invalid LEB128 block size"));
+    }
+
+    #[test]
+    fn leb128_tensor_rejects_values_outside_i16() {
+        for value in [32768, -32769, 65536, i64::MIN, i64::MAX] {
+            let mut payload = Vec::new();
+            encode_signed_leb128(value, &mut payload);
+            for count in [None, Some(1)] {
+                let error = read_leb128_tensor_i16(&mut leb128_block(&payload).as_slice(), count)
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("outside i16 range"));
+            }
+        }
+    }
+
+    #[test]
+    fn signed_leb128_checks_tenth_byte_without_truncation() {
+        for last in [0x01, 0x02, 0x7e, 0x80, 0xff] {
+            let mut payload = vec![0x80; 9];
+            payload.push(last);
+            assert_eq!(
+                decode_single_leb128(&payload).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for value in [i64::MIN, i64::MAX] {
+            let mut payload = Vec::new();
+            encode_signed_leb128(value, &mut payload);
+            assert_eq!(decode_single_leb128(&payload).unwrap(), (value, 10));
+        }
+        assert_eq!(
+            decode_single_leb128(&[0x80]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            decode_single_leb128(&[0x80; 11]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn leb128_tensor_checks_count_and_block_boundaries() {
+        for (payload, expected) in [(vec![0, 0], 1), (vec![0], 2)] {
+            assert_eq!(
+                read_leb128_tensor_i16(&mut leb128_block(&payload).as_slice(), Some(expected))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let mut header = LEB128_MAGIC.to_vec();
+        header.extend_from_slice(&11_u32.to_le_bytes());
+        assert_eq!(
+            read_leb128_tensor_i16(&mut header.as_slice(), Some(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut padded_zero = vec![0x80; 9];
+        padded_zero.push(0);
+        assert_eq!(
+            read_leb128_tensor_i16(&mut leb128_block(&padded_zero).as_slice(), Some(1)).unwrap(),
+            [0]
+        );
+        let mut truncated = leb128_block(&[0, 1]);
+        truncated.pop();
+        assert_eq!(
+            read_leb128_tensor_i16(&mut truncated.as_slice(), Some(2))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
     fn leb128_tensor_roundtrip() {
         let values: Vec<i16> = vec![0, 1, -1, 127, -128, 32767, -32768, 100, -100];
         let mut buf = Vec::new();
@@ -1717,6 +2231,7 @@ mod tests {
         );
         let mut buf = Vec::new();
         original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
+        assert_eq!(stored_num_buckets(&buf).unwrap(), DEFAULT_NUM_BUCKETS);
         let mut cursor = std::io::Cursor::new(&buf);
         let loaded = LayerStackWeights::load_quantised(
             &mut cursor,
@@ -1739,6 +2254,66 @@ mod tests {
         // 値も全 0
         assert!(loaded.ft_w.iter().all(|&x| x == 0.0));
         assert!(loaded.l1_w.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn legacy_bin_loads_with_implicit_nine_buckets_regardless_of_default() {
+        assert_ne!(DEFAULT_NUM_BUCKETS, LEGACY_IMPLICIT_NUM_BUCKETS);
+        let original = LayerStackWeights::zeroed(
+            test_spec(),
+            DEFAULT_FT_OUT,
+            DEFAULT_L1_OUT,
+            DEFAULT_L2_OUT,
+            LEGACY_IMPLICIT_NUM_BUCKETS,
+        );
+        let mut current = Vec::new();
+        original
+            .save_quantised(&mut current, Some(FV_SCALE))
+            .unwrap();
+        // legacy layout = version を差し替え、arch_str 直後の num_buckets field を除いたもの。
+        let arch_len = u32::from_le_bytes(current[8..12].try_into().unwrap()) as usize;
+        let field_at = 12 + arch_len;
+        let mut legacy = current.clone();
+        legacy[..4].copy_from_slice(&LEGACY_NNUE_VERSION_BUCKETS9.to_le_bytes());
+        legacy.drain(field_at..field_at + 4);
+        assert_eq!(
+            stored_num_buckets(&current).unwrap(),
+            LEGACY_IMPLICIT_NUM_BUCKETS
+        );
+        assert_eq!(
+            stored_num_buckets(&legacy).unwrap(),
+            LEGACY_IMPLICIT_NUM_BUCKETS
+        );
+        let mut zero = current.clone();
+        zero[field_at..field_at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            stored_num_buckets(&zero).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            stored_num_buckets(&current[..field_at + 2])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let load = |num_buckets| {
+            LayerStackWeights::load_quantised(
+                &mut std::io::Cursor::new(&legacy),
+                test_spec(),
+                DEFAULT_FT_OUT,
+                DEFAULT_L1_OUT,
+                DEFAULT_L2_OUT,
+                num_buckets,
+            )
+        };
+        let loaded = load(LEGACY_IMPLICIT_NUM_BUCKETS).expect("legacy .bin loads with 9 buckets");
+        assert_eq!(loaded.num_buckets, LEGACY_IMPLICIT_NUM_BUCKETS);
+        assert_eq!(loaded.l3_b.len(), LEGACY_IMPLICIT_NUM_BUCKETS);
+
+        let err = load(DEFAULT_NUM_BUCKETS).expect_err("legacy .bin rejects non-9 bucket count");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("implicit"), "{err}");
     }
 
     fn threat_spec(profile: shogi_features::ThreatProfile) -> FeatureSetSpec {
@@ -2249,6 +2824,7 @@ mod tests {
             eprintln!("skipping load_external_reference (RSHOGI_NNUE_LAYERSTACK_REF_BIN not set)");
             return;
         };
+        let nb = stored_num_buckets(&std::fs::read(&path).expect("read reference bin")).unwrap();
         let mut file = std::fs::File::open(&path).expect("open reference bin");
         let weights = LayerStackWeights::load_quantised(
             &mut file,
@@ -2256,7 +2832,7 @@ mod tests {
             DEFAULT_FT_OUT,
             DEFAULT_L1_OUT,
             DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
+            nb,
         )
         .expect("parse reference bin");
 
@@ -2264,18 +2840,12 @@ mod tests {
         let l2_in = (DEFAULT_L1_OUT - 1) * 2;
         assert_eq!(weights.ft_w.len(), test_spec().ft_in() * DEFAULT_FT_OUT);
         assert_eq!(weights.ft_b.len(), DEFAULT_FT_OUT);
-        assert_eq!(
-            weights.l1_w.len(),
-            DEFAULT_NUM_BUCKETS * DEFAULT_L1_OUT * DEFAULT_FT_OUT
-        );
-        assert_eq!(weights.l1_b.len(), DEFAULT_NUM_BUCKETS * DEFAULT_L1_OUT);
-        assert_eq!(
-            weights.l2_w.len(),
-            DEFAULT_NUM_BUCKETS * DEFAULT_L2_OUT * l2_in
-        );
-        assert_eq!(weights.l2_b.len(), DEFAULT_NUM_BUCKETS * DEFAULT_L2_OUT);
-        assert_eq!(weights.l3_w.len(), DEFAULT_NUM_BUCKETS * DEFAULT_L2_OUT);
-        assert_eq!(weights.l3_b.len(), DEFAULT_NUM_BUCKETS);
+        assert_eq!(weights.l1_w.len(), nb * DEFAULT_L1_OUT * DEFAULT_FT_OUT);
+        assert_eq!(weights.l1_b.len(), nb * DEFAULT_L1_OUT);
+        assert_eq!(weights.l2_w.len(), nb * DEFAULT_L2_OUT * l2_in);
+        assert_eq!(weights.l2_b.len(), nb * DEFAULT_L2_OUT);
+        assert_eq!(weights.l3_w.len(), nb * DEFAULT_L2_OUT);
+        assert_eq!(weights.l3_b.len(), nb);
 
         // 非自明 weight (training 済みなので非 0 が多い)
         let nz_ft = weights.ft_w.iter().filter(|&&x| x != 0.0).count();
@@ -2340,6 +2910,7 @@ mod tests {
             v if v == LEGACY_NNUE_VERSION_BUCKETS9 => 4_i64,
             v => panic!("unknown NNUE_VERSION in reference: {v:#x}"),
         };
+        let nb = stored_num_buckets(&in_bytes).unwrap();
         let out_path = std::env::temp_dir().join("layerstack_ref_resaved.bin");
         let mut reader = std::io::BufReader::new(std::fs::File::open(&in_path).unwrap());
         let weights = LayerStackWeights::load_quantised(
@@ -2348,7 +2919,7 @@ mod tests {
             DEFAULT_FT_OUT,
             DEFAULT_L1_OUT,
             DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
+            nb,
         )
         .unwrap();
         let mut writer = std::io::BufWriter::new(std::fs::File::create(&out_path).unwrap());
@@ -2853,5 +3424,190 @@ mod tests {
             arch_token_len + psqt_bytes,
             "size diff = arch token ({arch_token_len}) + PSQT block ({psqt_bytes})"
         );
+    }
+}
+
+#[cfg(test)]
+mod partial_threat_tests {
+    use super::*;
+    use shogi_features::{FeatureSet, ThreatProfile};
+
+    #[test]
+    fn explicit_full_width_preserves_export_bytes() {
+        let spec = FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide);
+        let full = LayerStackWeights::zeroed(spec, 128, 2, 2, 2);
+        let mut explicit = full.clone();
+        explicit.feature_set = spec.with_threat_width(128);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        full.save_quantised(&mut a, None).unwrap();
+        explicit.save_quantised(&mut b, None).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn compact_threat_export_roundtrip_and_wrong_width_rejection() {
+        let full = FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide);
+        let spec = full.with_threat_width(32);
+        let mut net = LayerStackWeights::zeroed(spec, 128, 2, 2, 2);
+        let base = spec.base_ft_in() * 128;
+        for (i, weight) in net.ft_w[base..].iter_mut().enumerate() {
+            *weight = ((i % 255) as i32 - 127) as f32 / 127.0;
+        }
+        let mut bytes = Vec::new();
+        net.save_quantised(&mut bytes, None).unwrap();
+        let arch_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let arch = std::str::from_utf8(&bytes[12..12 + arch_len]).unwrap();
+        assert_eq!(
+            parse_single_arch_token(arch, "ThreatWidth="),
+            Ok(Some("32"))
+        );
+        let mut reader = std::io::Cursor::new(&bytes);
+        let loaded = LayerStackWeights::load_quantised(&mut reader, spec, 128, 2, 2, 2).unwrap();
+        assert_eq!(reader.position(), bytes.len() as u64);
+        assert_eq!(loaded.ft_w, net.ft_w);
+        assert!(
+            LayerStackWeights::load_quantised(
+                &mut std::io::Cursor::new(&bytes),
+                full,
+                128,
+                2,
+                2,
+                2
+            )
+            .is_err()
+        );
+        for width in ["0", "31", "129", "invalid"] {
+            let mut malformed = Vec::new();
+            let new_arch = arch.replace("ThreatWidth=32", &format!("ThreatWidth={width}"));
+            malformed.extend_from_slice(&bytes[..8]);
+            malformed.extend_from_slice(&(new_arch.len() as u32).to_le_bytes());
+            malformed.extend_from_slice(new_arch.as_bytes());
+            malformed.extend_from_slice(&bytes[12 + arch_len..]);
+            assert!(
+                LayerStackWeights::load_quantised(
+                    &mut std::io::Cursor::new(malformed),
+                    spec,
+                    128,
+                    2,
+                    2,
+                    2
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn compact_factorizer_coalesces_both_row_widths() {
+        let spec = FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(32)
+            .with_ft_factorize();
+        let rows = 128;
+        let real = spec.ft_weight_len(rows);
+        let mut train = vec![1.0; spec.train_ft_weight_len(rows)];
+        let piece_end = real + spec.piece_inputs() * rows;
+        train[real..piece_end].fill(2.0);
+        train[piece_end..].fill(4.0);
+        let folded = coalesce_ft_factorized(&spec, rows, &train);
+        assert_eq!(folded.len(), real);
+        assert!(folded[..spec.base_ft_in() * rows].iter().all(|&v| v == 3.0));
+        assert!(folded[spec.base_ft_in() * rows..].iter().all(|&v| v == 5.0));
+        assert_eq!(
+            spec.ft_row_layout(spec.base_ft_in() + 1, rows),
+            (spec.base_ft_in() * rows + 32, 32)
+        );
+    }
+}
+
+#[cfg(test)]
+mod bucket_spec_tests {
+    use super::*;
+    use shogi_features::FeatureSet;
+
+    #[test]
+    fn wide_bucket_spec_roundtrips_with_psqt() {
+        let features = FeatureSet::HalfKp.spec();
+        for (spec, count) in [
+            ("ownking:2/3/7+oppking:2/3/7", 16),
+            ("handmajor4+ownking:2/3/4/5/6/7/8", 32),
+            ("handmajor4+ownking:2/3/7+oppking:2/3/7", 64),
+        ] {
+            let mut original = LayerStackWeights::zeroed_with_psqt(features, 4, 4, 4, count);
+            original.bucket_spec = Some(spec.parse().unwrap());
+            *original.psqt_w.as_mut().unwrap().last_mut().unwrap() = 0.25;
+            original.l3_b[count - 1] = -0.25;
+
+            let mut bytes = Vec::new();
+            original.save_quantised(&mut bytes, None).unwrap();
+            assert_eq!(stored_num_buckets(&bytes).unwrap(), count);
+            let arch = read_layerstack_arch(&mut &bytes[..]).unwrap();
+            assert!(arch.ends_with(&format!(",ls_bucket={spec}")));
+            let loaded = LayerStackWeights::load_quantised_with_psqt(
+                &mut &bytes[..],
+                features,
+                4,
+                4,
+                4,
+                count,
+                true,
+            )
+            .unwrap();
+            assert_eq!(loaded.bucket_spec, original.bucket_spec);
+            assert_eq!(loaded.psqt_w, original.psqt_w);
+            assert_eq!(loaded.l3_b, original.l3_b);
+            let mut saved = Vec::new();
+            loaded.save_quantised(&mut saved, None).unwrap();
+            assert_eq!(saved, bytes);
+        }
+    }
+
+    #[test]
+    fn bucket_arch_token_roundtrip_and_validation() {
+        let mut w = LayerStackWeights::zeroed(FeatureSet::HalfKp.spec(), 4, 4, 4, 9);
+        w.bucket_spec = Some("handmajor3+ownking:2/3".parse().unwrap());
+        let mut bytes = Vec::new();
+        w.save_quantised(&mut bytes, Some(24)).unwrap();
+        let arch = read_layerstack_arch(&mut &bytes[..]).unwrap();
+        assert!(arch.ends_with(",fv_scale=24,ls_bucket=handmajor3+ownking:2/3"));
+        assert_eq!(bucket_spec_from_arch(&arch).unwrap(), w.bucket_spec);
+        let loaded =
+            LayerStackWeights::load_quantised(&mut &bytes[..], w.feature_set, 4, 4, 4, 9).unwrap();
+        assert_eq!(loaded.bucket_spec, w.bucket_spec);
+        let mut saved = Vec::new();
+        loaded.save_quantised(&mut saved, Some(24)).unwrap();
+        assert_eq!(bytes, saved);
+        assert!(bucket_spec_from_arch("ls_bucket=handmajor3,ls_bucket=handmajor4").is_err());
+        assert!(bucket_spec_from_arch("ls_bucket=ownking:0").is_err());
+        w.num_buckets = 3;
+        assert!(w.save_quantised(&mut Vec::new(), None).is_err());
+    }
+
+    #[test]
+    fn compact_threat_roundtrip_keeps_bucket_spec_last() {
+        let features = FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(shogi_features::ThreatProfile::CrossSide)
+            .with_threat_width(2);
+        let mut weights = LayerStackWeights::zeroed(features, 4, 4, 4, 3);
+        weights.bucket_spec = Some("ownking:2/3".parse().unwrap());
+        *weights.ft_w.last_mut().unwrap() = 1.0;
+        let mut bytes = Vec::new();
+        weights.save_quantised(&mut bytes, Some(24)).unwrap();
+        let arch = read_layerstack_arch(&mut &bytes[..]).unwrap();
+        assert!(arch.ends_with(",fv_scale=24,ThreatWidth=2,ls_bucket=ownking:2/3"));
+        let loaded =
+            LayerStackWeights::load_quantised(&mut &bytes[..], features, 4, 4, 4, 3).unwrap();
+        assert_eq!(loaded.ft_w, weights.ft_w);
+        assert_eq!(loaded.bucket_spec, weights.bucket_spec);
+        let mut saved = Vec::new();
+        loaded.save_quantised(&mut saved, Some(24)).unwrap();
+        assert_eq!(bytes, saved);
     }
 }

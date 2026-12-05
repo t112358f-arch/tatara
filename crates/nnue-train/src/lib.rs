@@ -17,7 +17,7 @@
 //! - `dataloader`: PSV file → HalfKA_hm sparse batch + prefetch
 //!   (`Batch { stm_indices, nstm_indices, nnz, score, wdl, per_pos_norm, n_positions }`、
 //!   `PsvFileLoader` / `PrefetchedLoader` / `BucketedPrefetchedLoader`)
-//! - `optimizer`: `OptimizerKind` (ranger / radam / adamw の選択と per-step
+//! - `optimizer`: `OptimizerKind` (ranger / radam / adamw / sgd の選択と per-step
 //!   scalar の解決)、`RangerParams` (ハイパーパラメータ)、
 //!   `radam_compute_step_size_denom` (GPU `radam_step` kernel に渡す値の host 側
 //!   事前計算 helper)
@@ -26,16 +26,26 @@
 //!   GpuTrainer` (= `TrainerBackend` impl) が担う
 //! - `validation`: held-out 検証データでの per-superbatch loss / accuracy 計測
 //!   (`HeldoutSet` + sign-agreement accuracy)
+//! - `rescore`: 教師 pool relabel 用の順序保存・並列 decode chunk loader と
+//!   i16 score sidecar writer (`OrderedPsvLoader` / `ScoreSidecarWriter`)
 //! - `experiment`: 学習 run ごとの構造化ログ (experiment.json) を組み立て
 //!   incremental に書き出す (`ExperimentLogger` / `ExperimentDoc`)
 //! - `init`: 重み初期化の汎用記述 (`Dist` / `Scale` / `LayerInit`) と決定論的
 //!   サンプラ (`sample`) + 各アーキの既定値 (`LayerStackInit::default_uniform` /
 //!   `SimpleInit::default_uniform`)。bin 側 trainer 構築子が初期重みを生成するのに使う
 
+pub mod artifact;
 pub mod dataloader;
 pub mod experiment;
 pub mod init;
 pub mod optimizer;
+pub mod raw_checkpoint;
+pub mod rescore;
 pub mod schedule;
 pub mod trainer;
 pub mod validation;
+
+pub mod loader_state;
+pub mod sampling;
+pub mod wdl_jitter;
+pub mod zstd_psv;

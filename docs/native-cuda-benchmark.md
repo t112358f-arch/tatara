@@ -15,7 +15,7 @@ Changing a fixture default requires a new profile version.
 
 | Architecture | Fixture |
 |---|---|
-| LayerStack | `layerstack-halfka-hm-merged-factorized-v1`: factorized HalfKaHmMerged, FT 1536, L1 16, L2 32, 9-bucket Progress8KpAbs trainer shape |
+| LayerStack | `layerstack-halfka-hm-merged-factorized-v1`: factorized HalfKaHmMerged, FT 1536, L1 16, L2 32, 9-bucket ProgressKpAbs trainer shape |
 | Simple | `simple-halfkp-factorized-v1`: factorized HalfKP, CReLU, FT 256, L1 32, L2 32 |
 
 Each architecture is measured with both precision configurations by default:
@@ -35,14 +35,14 @@ round-robin bucket indices (`row % 9`). This isolates trainer/GPU throughput. Us
 CUDA C++ only, supported on Windows and Linux/WSL:
 
 ```sh
-cargo run -p nnue-trainer --release --no-default-features --features native-cuda-host -- \
+cargo run -p nnue-trainer --release -- \
   native-bench --architecture all --precision all
 ```
 
 The same command in PowerShell is:
 
 ```powershell
-cargo run -p nnue-trainer --release --no-default-features --features native-cuda-host -- `
+cargo run -p nnue-trainer --release -- `
   native-bench --architecture all --precision all
 ```
 
@@ -50,7 +50,7 @@ cuda-oxide versus CUDA C++, supported on Linux/WSL:
 
 ```sh
 bash scripts/build-kernels.sh
-cargo run -p nnue-trainer --release --features native-cuda -- \
+cargo run -p nnue-trainer --release --no-default-features --features oxide-parity -- \
   native-bench --mode compare --architecture all --precision all
 ```
 
@@ -81,5 +81,4 @@ document against the same schema.
 
 The runner rejects a dirty working tree by default. `--allow-dirty` is useful while developing,
 and the report still records `dirty: true`. Raw reports remain under the gitignored `target/`
-tree. Copy or summarize only representative merge/release results in `rshogi-notes`, together
-with the tatara commit and exact command.
+tree. When reporting a benchmark result, include the tatara commit and the exact command.

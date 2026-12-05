@@ -12,25 +12,24 @@ publish = false
 
 [features]
 # `--no-default-features` は CI 用の CPU-testable subset のみを compile し、生成 binary では学習を実行できない。
-default = ["gpu", "cuda-oxide"]
-gpu = ["dep:gpu-runtime"]
-cuda-oxide = [
+default = ["gpu", "native"]
+gpu = ["dep:gpu-runtime", "dep:sysinfo"]
+oxide = [
     "gpu",
     "dep:cuda-core",
     "dep:cuda-device",
     "dep:cuda-host",
-    "gpu-runtime/cuda-oxide",
+    "gpu-runtime/oxide",
 ]
 # CUDA C++ device kernels launched through the cuda-oxide host runtime, used as the comparison
 # oracle for the portable host runtime.
-native-cuda = ["cuda-oxide", "dep:cuda-native-runtime", "cuda-native-runtime/native-cuda"]
-# CUDA C++ kernels + portable Driver API host runtime for Linux/WSL and native Windows. Build with
-# --no-default-features so the cuda-oxide crates are absent.
-native-cuda-host = [
+oxide-parity = ["oxide", "dep:cuda-native-runtime", "cuda-native-runtime/native-cuda"]
+# CUDA C++ kernels + portable Driver API host runtime for Linux/WSL and native Windows.
+native = [
     "gpu",
     "dep:cuda-native-runtime",
     "cuda-native-runtime/native-cuda",
-    "gpu-runtime/native-cuda",
+    "gpu-runtime/native",
 ]
 
 [lints]
@@ -55,6 +54,8 @@ clap = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1"
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"], optional = true }
+sha2 = "0.11"
 
 # cuda-oxide device 側 API (`#[kernel]` / DisjointSlice / atomics) + host 側
 # launch (`cuda_launch!` macro)。`cuda-core` は `cuda_launch!` の展開で参照
@@ -66,7 +67,7 @@ cuda-host = { workspace = true, optional = true }
 
 [dev-dependencies]
 # benchmark reportとversioned JSON Schemaのdriftを実serializer出力で検出する。
-jsonschema = { version = "0.48", default-features = false }
+jsonschema = { version = "0.58.5", default-features = false }
 # production CUDA launch inventoryをRust token単位で走査し、コメントや文字列内の
 # delimiterをmacro構文と誤認しないようにする。
 proc-macro2 = "1"

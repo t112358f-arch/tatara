@@ -63,8 +63,7 @@ use shogi_features::FeatureSetSpec;
 /// は形式世代スタンプであり、アーキの弁別子ではない (全 NNUE ファイルで単一値、
 /// アーキは file 内 `kHashValue = FeatureTransformer::GetHashValue() ^
 /// Network::GetHashValue()` で識別する)。本 format の `network_hash` は同 hash 機構の
-/// 移植。詳細は
-/// `docs/decisions/2026-05-20-simple-quantised-format-engine-consumer.md` を参照。
+/// 移植。
 pub const NNUE_VERSION: u32 = 0x7AF32F16;
 
 /// dense 層 weight の量子化 multiplier。
@@ -250,7 +249,7 @@ fn arch_identity(id: &SimpleId) -> String {
 }
 
 /// arch 文字列全体 (`<identity>,fv_scale=<N>`)。`fv_scale` は推論時の評価値
-/// スケールで identity には含めない (学習 `--scale` 由来で同一 topology でも変動)。
+/// スケールで identity には含めない (同一 topology でも変動する)。
 pub fn build_arch_str(id: &SimpleId, fv_scale: i32) -> String {
     format!("{},fv_scale={}", arch_identity(id), fv_scale)
 }
@@ -314,7 +313,7 @@ pub fn network_hash(id: &SimpleId) -> u32 {
 pub struct SimpleWeights {
     /// この weight の構造化 identity。
     pub id: SimpleId,
-    /// 推論時の評価値スケール ([`simple_fv_scale`] で算出)。arch 文字列に記録する。
+    /// 推論時の評価値スケール。通常は [`simple_fv_scale`] で算出し、arch 文字列に記録する。
     pub fv_scale: i32,
     pub ft_w: Vec<f32>,
     pub ft_b: Vec<f32>,
@@ -477,6 +476,11 @@ impl SimpleWeights {
         let fv_scale: i32 = fv_scale_str
             .parse()
             .map_err(|_| invalid(format!("invalid fv_scale in arch_str: `{fv_scale_str}`")))?;
+        if fv_scale <= 0 {
+            return Err(invalid(format!(
+                "invalid fv_scale in arch_str: `{fv_scale_str}` (must be positive)"
+            )));
+        }
 
         // ft_hash
         reader.read_exact(&mut buf4)?;
@@ -933,6 +937,26 @@ mod tests {
         let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), screlu)
             .expect_err("activation mismatch must reject");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn load_rejects_non_positive_fv_scale_in_arch_str() {
+        let id = test_id(SimpleActivation::CReLU);
+        for fv_scale in [0, -16] {
+            let mut buf = Vec::new();
+            SimpleWeights::zeroed(id, fv_scale)
+                .save_quantised(&mut buf)
+                .unwrap();
+
+            let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), id)
+                .expect_err("non-positive fv_scale must reject");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains(&format!("`{fv_scale}`"))
+                    && err.to_string().contains("must be positive"),
+                "error should identify the invalid fv_scale: {err}"
+            );
+        }
     }
 
     #[test]

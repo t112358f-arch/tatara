@@ -48,8 +48,27 @@ prediction 側と target 側で offset / scaling を独立に指定できる。
 | `--wrm-target-offset` | 270 | target | target 片側勝率 sigmoid の中心 offset |
 | `--wrm-target-scaling` | 380 | target | target 片側勝率 sigmoid の入力スケール |
 
+`simple` トレーナで `simple --fv-scale` を省略する場合は、weight 読み込みの有無に
+かかわらず `--scale = --wrm-nnue2score` が必須。`--wrm-nnue2score` を `--scale` と
+独立に調整するには、実測した export scale を `simple --fv-scale <N>` で指定する。
+v9 以降の raw checkpoint はこの値を保存するため再指定不要。v8 以前から resume する
+場合は再指定しないと `--scale` からの導出値へ戻る。
+
 `--wdl` (上式の `lambda`) は target を WRM 勝率と WDL ラベル ({0, 0.5, 1}) で混ぜる
 係数。既定 0 では target = `target_wrm` のみ、1 で純 WDL になる。
+`--wdl-ignore-draws` を指定すると、WDL ラベルが `0.5` の局面は教師 score の target を使う。
+
+WRM loss でも [学習時の WDL lambda jitter](training-schedule.ja.md#学習時の-jitter) を使える。
+
+`--tree-sample-eval-only` は PSV の padding byte（byte 39）の bit 1 が立つ局面を、
+WDL スケジュールによらず score 項のみ（WDL 重み 0）で学習する。PSV 形式の
+`--data` が必要。bit 0 の dual-label gate は独立して働く。マーク付き局面は
+外部の `--test-data` と `--test-tail-positions` のどちらでも拒否する。padding の
+bit 0・bit 1 以外が立つ record もエラーにする。
+`--tree-sample-accept F` はこのフラグと併用し、全教師のマーク付き局面を
+確率 F（0 以上 1 以下、既定値 1）で採用する。マーク付き局面には
+`--keep-rate`、`--min-ply`、`--ply-keep-curve`、`--bucket-keep-rates`、
+`--mix-keep-rate` を適用しない。
 
 ## loss の一般化 (pow_exp / asymmetry / weight boost)
 
@@ -100,4 +119,4 @@ loss の一般化を有効にすると、報告される loss 値だけでなく
 ## 関連
 
 - [学習 Quickstart](training-quickstart.ja.md) — `--win-rate-model` を含む主な option
-- [experiment.json スキーマ](decisions/2026-05-17-experiment-json.md) — WRM パラメータの記録形式
+- experiment.json の形式は `crates/nnue-train/src/experiment.rs` の型定義 (rustdoc) — WRM パラメータの記録形式

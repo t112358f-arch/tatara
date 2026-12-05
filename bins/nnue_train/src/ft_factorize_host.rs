@@ -15,7 +15,7 @@ use std::sync::Arc;
 use gpu_runtime::{CudaModule, CudaStream, DeviceBuffer, cuda_launch};
 use shogi_features::{FeatureSetSpec, FtFactorizeMode};
 
-#[cfg(feature = "cuda-oxide")]
+#[cfg(feature = "oxide")]
 use crate::kernels::*;
 use crate::trainer_common::cfg_1d;
 
@@ -42,6 +42,18 @@ pub(crate) fn ft_bounds(base_ft_in: usize, ft_in: usize) -> u64 {
 pub(crate) enum FoldComb<'a> {
     F16(&'a mut DeviceBuffer<f16>),
     F32(&'a mut DeviceBuffer<f32>),
+}
+
+/// fold kernel に渡す `(ft_bounds, piece_inputs, kernel_pack)`。fold を内包する kernel
+/// (fused FT optimizer) が `ft_fold_virtual*` と同じ仮想行を引くために使う。
+#[cfg(feature = "native")]
+pub(crate) fn fold_kernel_args(feature_set: &FeatureSetSpec) -> (u64, u32, u32) {
+    let (base_ft_in, ft_in, pi, nb, mode) = params(feature_set);
+    (
+        ft_bounds(base_ft_in, ft_in),
+        pi as u32,
+        kernel_pack(nb, mode),
+    )
 }
 
 /// fold/reduce に共通する派生量 `(base_ft_in, ft_in, pi, nb, mode)`。

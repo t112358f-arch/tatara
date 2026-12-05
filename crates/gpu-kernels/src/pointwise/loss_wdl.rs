@@ -12,7 +12,8 @@
 //! per position i:
 //!     p   = sigmoid(out[i] * scale)            # NNUE eval を確率に
 //!     ys  = sigmoid(score[i] * scale)          # 教師 cp score を確率に
-//!     y   = lambda * wdl[i] + (1 - lambda) * ys     # WDL blend
+//!     lam = ((ignore_draws && wdl[i] == 0.5) || wdl[i] < 0) ? 0 : lambda   # result 欠損行は score のみ
+//!     y   = lam * wdl[i] + (1 - lam) * ys      # WDL blend
 //!     err = p - y
 //!     loss_acc += err^2                        # un-normalized sum
 //!     dl_dout[i] = 2 * err * p * (1 - p) * scale * per_pos_norm[i]
@@ -21,13 +22,13 @@
 //! - `out`, `score` は同じ cp scale を共有する前提 (`scale = 1/scale_param`)
 //! - `lambda = 1.0` で純 WDL ターゲット、`lambda = 0.0` で純 score sigmoid
 //!   (WdlScheduler が batch / superbatch 単位で動的に決める想定)
-//! - `wdl[i] ∈ {0.0, 0.5, 1.0}` (loss=0, draw=0.5, win=1)
+//! - `wdl[i] ∈ {-1.0, 0.0, 0.5, 1.0}` (-1 = score only) (loss=0, draw=0.5, win=1)
 //! - `per_pos_norm[i]` は `1 / (n_games * game_len)`、loss_acc 側には乗らず
 //!   grad だけに乗る convention
 //!
 //! ## 実装メモ
 //!
-//! - WDL blend を kernel 内に畳み込み、`score` (raw cp) と `wdl` ({0, 0.5, 1})
+//! - WDL blend を kernel 内に畳み込み、`score` (raw cp) と `wdl` ({-1 = score only, 0, 0.5, 1})
 //!   を 2 buffer で渡す。batch 1 度しか転送しないため pre-compute する場合と
 //!   比較して total memory traffic は同等以下
 //! - chain rule で sigmoid(out * scale) の `out` 微分には `* scale` が乗る
@@ -38,10 +39,11 @@
 //! - `out[i] = NaN` → `p = sigmoid(NaN) = NaN`、`err = NaN`、`loss = NaN`、
 //!   `dl_dout = NaN` (NaN を伝搬)
 //! - `score[i] = NaN` も同様に NaN 伝搬
-//! - `wdl[i]` が `{0, 0.5, 1}` invariant を破った場合は target が `[0, 1]` を
-//!   超えるが kernel 側で潰さない (host invariant 違反の検出は loader 側で行う)
+//! - 負の `wdl[i]` は score-only として扱う。正の範囲外値や NaN は clamp しない。
 //! - SCReLU と異なり本 kernel は NaN を握り潰さず伝搬するため、学習中の NaN は
 //!   loss 経路で気付ける
+
+use super::wdl_jitter::WdlBlend;
 
 /// Reference CPU 実装。
 ///
@@ -54,10 +56,10 @@
 /// - `scale > 0`。負の scale は sigmoid を反転させ chain rule で grad の符号も
 ///   反転するため別 loss になる (NNUE の `1/scale_param` 用法では常に正、host
 ///   側で保証する前提)
-/// - `lambda ∈ [0, 1]` (1.0 で純 WDL ターゲット、0.0 で純 score sigmoid)
-/// - `wdl[i] ∈ {0.0, 0.5, 1.0}` (loss / draw / win)
+/// - jitter 無効時の `lambda ∈ [0, 1]` (1.0 で純 WDL ターゲット、0.0 で純 score sigmoid)
+/// - `wdl[i] ∈ {-1.0, 0.0, 0.5, 1.0}` (-1 = score only) (loss / draw / win)
 ///
-/// 引数 9 個は host invariant を漏れなく渡すため。`clippy::too_many_arguments`
+/// 引数 10 個は host invariant を漏れなく渡すため。`clippy::too_many_arguments`
 /// を allow する。
 #[allow(clippy::too_many_arguments)]
 pub fn loss_wdl_cpu(
@@ -67,14 +69,17 @@ pub fn loss_wdl_cpu(
     per_pos_norm: &[f32],
     dl_dout: &mut [f32],
     loss_acc: &mut f64,
-    lambda: f32,
+    lambda: impl Into<WdlBlend>,
     scale: f32,
+    ignore_draws: bool,
     n: usize,
 ) {
+    let lambda = lambda.into();
     for i in 0..n {
         let p = sigmoid_f32(out[i] * scale);
         let ys = sigmoid_f32(score[i] * scale);
-        let y = lambda * wdl[i] + (1.0_f32 - lambda) * ys;
+        let lam = lambda.row_lambda(wdl[i], ignore_draws, i as u32);
+        let y = lam * wdl[i] + (1.0_f32 - lam) * ys;
         let err = p - y;
         let norm = per_pos_norm[i];
         *loss_acc += (err as f64) * (err as f64);
@@ -117,6 +122,7 @@ mod tests {
             &mut loss_acc,
             lambda,
             scale,
+            false,
             3,
         );
 
@@ -128,23 +134,14 @@ mod tests {
                 err * err
             })
             .sum();
-        assert!(
-            approx_eq_f64(loss_acc, expected_loss, 1e-12),
-            "loss: got {loss_acc} exp {expected_loss}"
-        );
+        assert_eq!(loss_acc.to_bits(), expected_loss.to_bits());
 
         for i in 0..3 {
             let p = sigmoid_f32(out[i]);
             let ys = sigmoid_f32(score[i]);
             let err = p - ys;
             let exp_grad = 2.0_f32 * err * p * (1.0_f32 - p);
-            let diff = ((dl_dout[i] as f64) - (exp_grad as f64)).abs();
-            assert!(
-                diff < 1e-7,
-                "i={i}: got {} exp {} diff {diff}",
-                dl_dout[i],
-                exp_grad
-            );
+            assert_eq!(dl_dout[i].to_bits(), exp_grad.to_bits(), "i={i}");
         }
     }
 
@@ -168,6 +165,7 @@ mod tests {
             &mut loss_acc,
             1.0,
             1.0,
+            false,
             1,
         );
         assert_eq!(dl_dout[0], 0.0_f32);
@@ -197,6 +195,7 @@ mod tests {
             &mut loss_acc_a,
             0.0,
             1.0,
+            false,
             4,
         );
 
@@ -211,6 +210,7 @@ mod tests {
             &mut loss_acc_b,
             0.0,
             1.0,
+            false,
             4,
         );
 
@@ -246,6 +246,7 @@ mod tests {
             &mut loss_acc,
             0.5,
             0.0,
+            false,
             3,
         );
         for &g in &dl_dout {
@@ -270,7 +271,18 @@ mod tests {
     fn empty_input_yields_no_changes() {
         let mut dl_dout: Vec<f32> = vec![];
         let mut loss_acc = 7.0_f64;
-        loss_wdl_cpu(&[], &[], &[], &[], &mut dl_dout, &mut loss_acc, 0.5, 1.0, 0);
+        loss_wdl_cpu(
+            &[],
+            &[],
+            &[],
+            &[],
+            &mut dl_dout,
+            &mut loss_acc,
+            0.5,
+            1.0,
+            false,
+            0,
+        );
         assert!(dl_dout.is_empty());
         assert_eq!(loss_acc, 7.0);
     }
@@ -294,6 +306,7 @@ mod tests {
             &mut loss_acc,
             0.0,
             1.0,
+            false,
             1,
         );
         let p = sigmoid_f32(1.0);
@@ -304,5 +317,62 @@ mod tests {
             approx_eq_f64(loss_acc, expected, 1e-12),
             "loss_acc: got {loss_acc} exp {expected}"
         );
+    }
+
+    #[test]
+    fn ignore_draws_uses_score_target_for_draws_only() {
+        let out = [0.4_f32, -0.7, 0.2];
+        let score = [200.0_f32, -300.0, 100.0];
+        let wdl = [0.5_f32, 0.0, 1.0];
+        let run = |i: usize, lambda: f32, ignore_draws: bool| {
+            let mut grad = [0.0_f32];
+            let mut loss = 0.0_f64;
+            loss_wdl_cpu(
+                &out[i..=i],
+                &score[i..=i],
+                &wdl[i..=i],
+                &[1.0],
+                &mut grad,
+                &mut loss,
+                lambda,
+                1.0,
+                ignore_draws,
+                1,
+            );
+            (loss, grad[0])
+        };
+        assert_eq!(run(0, 0.8, true), run(0, 0.0, false));
+        assert_eq!(run(1, 0.8, true), run(1, 0.8, false));
+        assert_eq!(run(2, 0.8, true), run(2, 0.8, false));
+    }
+    #[test]
+    fn eval_only_rows_ignore_lambda() {
+        let out = [0.4_f32, -0.7, 0.2];
+        let score = [200.0_f32, -300.0, 100.0];
+        let wdl = [super::super::EVAL_ONLY_WDL, 0.0, 1.0];
+        let run = |i: usize, lambda: f32, ignore_draws: bool| {
+            let mut grad = [0.0_f32];
+            let mut loss = 0.0_f64;
+            loss_wdl_cpu(
+                &out[i..=i],
+                &score[i..=i],
+                &wdl[i..=i],
+                &[1.0],
+                &mut grad,
+                &mut loss,
+                lambda,
+                1.0,
+                ignore_draws,
+                1,
+            );
+            (loss, grad[0])
+        };
+        for lambda in [0.0, 0.3, 0.8, 1.0] {
+            for ignore_draws in [false, true] {
+                assert_eq!(run(0, lambda, ignore_draws), run(0, 0.0, false));
+            }
+        }
+        assert_eq!(run(1, 0.8, true), run(1, 0.8, false));
+        assert_eq!(run(2, 0.8, true), run(2, 0.8, false));
     }
 }

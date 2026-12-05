@@ -3,6 +3,7 @@
 use std::{ffi::c_void, ptr};
 
 use cuda_native_runtime::{Context, DeviceBuffer, NATIVE_KERNEL_FATBIN, PinnedBuffer};
+use gpu_kernels::pointwise::wdl_jitter::{WdlBlend, step_key};
 
 fn arg<T>(value: &mut T) -> *mut c_void {
     ptr::from_mut(value).cast()
@@ -17,11 +18,21 @@ fn every_source_export_resolves_from_embedded_fatbin() {
     let context = Context::new(0).unwrap();
     let module = context.load_module(NATIVE_KERNEL_FATBIN).unwrap();
     let source = include_str!("../kernels/native_kernels.cu");
-    let prefix = "extern \"C\" __global__ void ";
     let mut resolved = 0;
 
     for line in source.lines() {
-        let Some(declaration) = line.strip_prefix(prefix) else {
+        // `__launch_bounds__(...)` may sit between `__global__` and the return type.
+        let Some(rest) = line.strip_prefix("extern \"C\" __global__ ") else {
+            continue;
+        };
+        let rest = match rest.strip_prefix("__launch_bounds__(") {
+            Some(bounds) => match bounds.split_once(") ") {
+                Some((_, rest)) => rest,
+                None => continue,
+            },
+            None => rest,
+        };
+        let Some(declaration) = rest.strip_prefix("void ") else {
             continue;
         };
         let name = declaration
@@ -35,7 +46,7 @@ fn every_source_export_resolves_from_embedded_fatbin() {
         resolved += 1;
     }
 
-    assert_eq!(resolved, 83, "CUDA source export inventory changed");
+    assert_eq!(resolved, 140, "CUDA source export inventory changed");
 }
 
 #[test]
@@ -95,6 +106,55 @@ fn zero_length_pinned_buffer_is_a_noop_allocation() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn initialized_numeric_buffers_preserve_float_bits() {
+    let context = Context::new(0).unwrap();
+    let zeroed = DeviceBuffer::<f32>::zeroed(&context, 4).unwrap();
+    let mut output = [1.0_f32; 4];
+    zeroed.copy_to(&mut output).unwrap();
+    assert_eq!(output.map(f32::to_bits), [0; 4]);
+
+    let bits = [0x8000_0000, 0x7fc0_1234, 0x7f80_0000, 0xff80_0000];
+    let device = DeviceBuffer::from_slice(&context, &bits.map(f32::from_bits)).unwrap();
+    device.copy_to(&mut output).unwrap();
+    assert_eq!(output.map(f32::to_bits), bits);
+}
+
+#[test]
+fn synchronous_upload_is_ready_on_a_nonblocking_stream() {
+    let context = Context::new(0).unwrap();
+    let stream = context.create_stream().unwrap();
+    let input: Vec<u32> = (0..32_771).collect();
+    let mut output = PinnedBuffer::<u32>::new(&context, input.len()).unwrap();
+    let device = DeviceBuffer::from_slice(&context, &input).unwrap();
+    // SAFETY: output remains exclusively borrowed until the stream completes.
+    unsafe { device.copy_to_pinned_async(&mut output, &stream).unwrap() };
+    stream.synchronize().unwrap();
+    assert_eq!(output.as_slice(), input.as_slice());
+
+    let replacement: Vec<u32> = input.iter().map(|v| !v).collect();
+    device.copy_from(&replacement).unwrap();
+    // SAFETY: output remains exclusively borrowed until the stream completes.
+    unsafe { device.copy_to_pinned_async(&mut output, &stream).unwrap() };
+    stream.synchronize().unwrap();
+    assert_eq!(output.as_slice(), replacement.as_slice());
+}
+
+#[test]
+fn pinned_numeric_buffers_support_alignment_and_byte_fills() {
+    let context = Context::new(0).unwrap();
+    let stream = context.create_stream().unwrap();
+    let mut host = PinnedBuffer::<u128>::new(&context, 3).unwrap();
+    assert!(host.as_slice().as_ptr().is_aligned());
+    assert_eq!(host.as_slice(), &[0; 3]);
+    let device = DeviceBuffer::<u128>::zeroed(&context, 3).unwrap();
+    device.fill_byte_async(0xff, &stream).unwrap();
+    // SAFETY: host stays exclusively borrowed until stream synchronization below.
+    unsafe { device.copy_to_pinned_async(&mut host, &stream).unwrap() };
+    stream.synchronize().unwrap();
+    assert_eq!(host.as_slice(), &[u128::MAX; 3]);
 }
 
 #[test]
@@ -270,9 +330,31 @@ fn pinned_async_copies_can_be_ordered_across_streams() {
 
 #[test]
 fn wrm_default_matches_cpu_reference() {
+    check_wrm_against_cpu_reference(0.25.into());
+}
+
+#[test]
+fn wrm_sample_jitter_matches_cpu_reference() {
+    check_wrm_against_cpu_reference(WdlBlend {
+        lambda: 0.25,
+        sample_std: 0.125,
+        sample_key: step_key(42, 17),
+        clamp: true,
+    });
+}
+
+fn check_wrm_against_cpu_reference(blend: WdlBlend) {
     let output = [-0.9_f32, -0.1, 0.0, 0.2, 1.1, 2.0, -3.0];
     let score = [-1200.0_f32, -100.0, 0.0, 300.0, 900.0, 32000.0, -32000.0];
-    let wdl = [0.0_f32, 0.0, 0.5, 1.0, 1.0, 1.0, 0.0];
+    let wdl = [
+        0.0_f32,
+        gpu_kernels::pointwise::EVAL_ONLY_WDL,
+        0.5,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+    ];
     let n = output.len();
     let per_pos_norm = 1.0_f32 / n as f32;
     let mut expected_gradient = vec![0.0_f32; n];
@@ -284,7 +366,7 @@ fn wrm_default_matches_cpu_reference() {
         &vec![per_pos_norm; n],
         &mut expected_gradient,
         &mut expected_loss,
-        0.25,
+        blend,
         600.0,
         340.0,
         270.0,
@@ -294,6 +376,7 @@ fn wrm_default_matches_cpu_reference() {
         0.0,
         0.0,
         0.5,
+        false,
         false,
         n,
     );
@@ -314,12 +397,16 @@ fn wrm_default_matches_cpu_reference() {
     let mut gradient_ptr = gradient_device.device_ptr();
     let mut loss_ptr = loss_device.device_ptr();
     let mut norm = per_pos_norm;
-    let mut lambda = 0.25_f32;
+    let mut lambda = blend.lambda;
+    let mut sample_std = blend.sample_std;
+    let mut sample_key = blend.sample_key;
+    let mut clamp_lambda = u32::from(blend.clamp);
     let mut nnue2score = 600.0_f32;
     let mut input_scaling = 340.0_f32;
     let mut input_offset = 270.0_f32;
     let mut target_offset = 270.0_f32;
     let mut target_scaling = 380.0_f32;
+    let mut ignore_draws = 0_u32;
     let mut count = n as u32;
     let mut args = [
         arg(&mut output_ptr),
@@ -329,11 +416,15 @@ fn wrm_default_matches_cpu_reference() {
         arg(&mut gradient_ptr),
         arg(&mut loss_ptr),
         arg(&mut lambda),
+        arg(&mut sample_std),
+        arg(&mut sample_key),
+        arg(&mut clamp_lambda),
         arg(&mut nnue2score),
         arg(&mut input_scaling),
         arg(&mut input_offset),
         arg(&mut target_offset),
         arg(&mut target_scaling),
+        arg(&mut ignore_draws),
         arg(&mut count),
     ];
     // SAFETY: args exactly match native_loss_wrm_default; block size matches shared storage.

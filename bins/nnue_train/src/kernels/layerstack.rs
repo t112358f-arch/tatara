@@ -91,6 +91,62 @@ pub fn ft_post_perspective_fwd(
     }
 }
 
+// cuda-oxide cannot lower f32::clamp; comparisons also preserve NaN inputs.
+#[inline(always)]
+fn ft_post_clamp_unit(value: f32) -> f32 {
+    if value < 0.0 {
+        return 0.0;
+    }
+    if value > 1.0 {
+        return 1.0;
+    }
+    value
+}
+
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn ft_post_perspective_fwd_sorted(
+    stm_ft_out: &[f32],
+    nstm_ft_out: &[f32],
+    bias: &[f32],
+    inverse_permutation: &[i32],
+    combined: &[f32],
+    batch: u32,
+    ft_dim: u32,
+    scale: f32,
+) {
+    let tid = thread::index_1d();
+    let total = (batch as usize) * (ft_dim as usize);
+    if tid.get() >= total {
+        return;
+    }
+    let bi = tid.get() / (ft_dim as usize);
+    let ri = tid.get() % (ft_dim as usize);
+    let half = (ft_dim as usize) / 2;
+
+    let ft_base = bi * (ft_dim as usize);
+    let val = if ri < half {
+        let xa = stm_ft_out[ft_base + ri] + bias[ri];
+        let xb = stm_ft_out[ft_base + half + ri] + bias[half + ri];
+        let ya = ft_post_clamp_unit(xa);
+        let yb = ft_post_clamp_unit(xb);
+        ya * yb * scale
+    } else {
+        let pair_idx = ri - half;
+        let xa = nstm_ft_out[ft_base + pair_idx] + bias[pair_idx];
+        let xb = nstm_ft_out[ft_base + half + pair_idx] + bias[half + pair_idx];
+        let ya = ft_post_clamp_unit(xa);
+        let yb = ft_post_clamp_unit(xb);
+        ya * yb * scale
+    };
+
+    let dst = inverse_permutation[bi] as usize * ft_dim as usize + ri;
+    // SAFETY: the inverse permutation maps each real row to a unique in-bounds sorted row.
+    unsafe {
+        *(combined.as_ptr().add(dst) as *mut f32) = val;
+    }
+}
+
 /// [`ft_post_perspective_fwd`] の FP16 入力版。`stm_ft_out` / `nstm_ft_out` を `f16`
 /// で読み、`f32` に変換してから bias add 以降を計算する。math と `combined` 出力は
 /// `f32` のまま (`combined` は後続 dense L1 path が `f32` で読む)。
@@ -165,6 +221,50 @@ pub fn ft_post_perspective_fwd_fp16(
 
     if let Some(o) = combined.get_mut(tid) {
         *o = val;
+    }
+}
+
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub fn ft_post_perspective_fwd_fp16_sorted(
+    stm_ft_out: &[f16],
+    nstm_ft_out: &[f16],
+    bias: &[f32],
+    inverse_permutation: &[i32],
+    combined: &[f32],
+    batch: u32,
+    ft_dim: u32,
+    scale: f32,
+) {
+    let tid = thread::index_1d();
+    let total = (batch as usize) * (ft_dim as usize);
+    if tid.get() >= total {
+        return;
+    }
+    let bi = tid.get() / (ft_dim as usize);
+    let ri = tid.get() % (ft_dim as usize);
+    let half = (ft_dim as usize) / 2;
+
+    let ft_base = bi * (ft_dim as usize);
+    let val = if ri < half {
+        let xa = stm_ft_out[ft_base + ri] as f32 + bias[ri];
+        let xb = stm_ft_out[ft_base + half + ri] as f32 + bias[half + ri];
+        let ya = ft_post_clamp_unit(xa);
+        let yb = ft_post_clamp_unit(xb);
+        ya * yb * scale
+    } else {
+        let pair_idx = ri - half;
+        let xa = nstm_ft_out[ft_base + pair_idx] as f32 + bias[pair_idx];
+        let xb = nstm_ft_out[ft_base + half + pair_idx] as f32 + bias[half + pair_idx];
+        let ya = ft_post_clamp_unit(xa);
+        let yb = ft_post_clamp_unit(xb);
+        ya * yb * scale
+    };
+
+    let dst = inverse_permutation[bi] as usize * ft_dim as usize + ri;
+    // SAFETY: the inverse permutation maps each real row to a unique in-bounds sorted row.
+    unsafe {
+        *(combined.as_ptr().add(dst) as *mut f32) = val;
     }
 }
 
@@ -932,6 +1032,10 @@ pub fn dense_mm_bwd_weight_bucket_tiled_l1(
     static mut DY_TILE: SharedArray<f32, 256> = SharedArray::UNINIT;
     static mut BUC_TILE: SharedArray<i32, 16> = SharedArray::UNINIT;
 
+    if num_buckets != 9 {
+        return;
+    }
+
     let tid_local = thread::threadIdx_x() as usize;
     let block_x = thread::blockIdx_x() as usize;
     let block_split = thread::blockIdx_y() as usize;
@@ -1120,7 +1224,7 @@ pub fn dense_mm_bwd_weight_bucket_tiled_l1(
 ///
 /// 数値同等性: 加算順序が sort 済 batch 順 + split-K 集約順になるため fp32 associativity で
 /// baseline と bit-exact ではないが、reduction tolerance (相対誤差 < `TOL`) 内で一致。
-/// `in_dim % 16 == 0` / `num_buckets <= 9` / `padded_batch % 16 == 0` /
+/// `in_dim % 16 == 0` / `padded_batch % 16 == 0` /
 /// `bucket_offsets` が aligned exclusive scan 出力 / `blockIdx_x` 範囲は caller 契約。
 #[allow(clippy::too_many_arguments)]
 #[kernel]
@@ -1366,6 +1470,10 @@ pub fn dense_mm_fwd_bucket_tiled_l1(
     static mut W_TILE: SharedArray<f32, 2304> = SharedArray::UNINIT; // 9 × 16 × 16
     static mut BUC_TILE: SharedArray<i32, 16> = SharedArray::UNINIT;
 
+    if num_buckets != 9 {
+        return;
+    }
+
     let tid_local = thread::threadIdx_x() as usize;
     let block_b = thread::blockIdx_x() as usize;
     let tid_b = tid_local >> 4; // tid / 16
@@ -1488,7 +1596,7 @@ pub fn count_buckets(bucket_idx: &[i32], counts: &[u32], batch: u32, num_buckets
 /// 各 bucket の sorted layout 開始 offset を round up し、bucket 境界を block size
 /// (`TILE_B = 16`) に揃える。bucket 末端と次 bucket 開始の間は padding 行 (caller 側で
 /// invalid bucket marker `-1` で埋める) になり、kernel は uniform block 前提で走れる。
-/// n ≤ NUM_BUCKETS + 1 = 10 想定で 1 thread sequential。
+/// 無効行用の 1 bin を含む `n` 個の bin を 1 thread で走査する。
 #[kernel]
 pub fn exclusive_scan_aligned(counts: &[u32], offsets: &[u32], n: u32, align: u32) {
     if thread::index_1d().get() != 0 {
@@ -1556,6 +1664,44 @@ pub fn scatter_bucket_perm(
     }
 }
 
+#[kernel]
+pub fn scatter_bucket_perm_inverse(
+    bucket_idx: &[i32],
+    offsets: &[u32],
+    write_ctr: &[u32],
+    perm: &[i32],
+    sorted_bucket: &[i32],
+    mut inverse_permutation: DisjointSlice<i32>,
+    batch: u32,
+) {
+    let num_buckets = offsets.len() as u32 - 1;
+    let tid = thread::index_1d();
+    if tid.get() >= batch as usize {
+        return;
+    }
+    let b = bucket_idx[tid.get()];
+    let bin = if b >= 0 && (b as u32) < num_buckets {
+        b as u32
+    } else {
+        num_buckets
+    };
+    let rank = unsafe {
+        let atom = &*(write_ctr.as_ptr().add(bin as usize) as *const DeviceAtomicU32);
+        atom.fetch_add(1, AtomicOrdering::Relaxed)
+    };
+    let dst = (offsets[bin as usize] + rank) as usize;
+    // SAFETY: aligned offsets and atomic ranks select unique rows within padded_batch.
+    unsafe {
+        let perm_dst = perm.as_ptr().add(dst) as *mut i32;
+        *perm_dst = tid.get() as i32;
+        let sb_dst = sorted_bucket.as_ptr().add(dst) as *mut i32;
+        *sb_dst = b;
+    }
+    if let Some(out) = inverse_permutation.get_mut(tid) {
+        *out = dst as i32;
+    }
+}
+
 /// Row-permute (gather): `out[i, :] = in[perm[i], :]`。1 thread = 1 (row, col) cell、
 /// 1D launch (`batch * dim`)。perm[i] が範囲外 (`< 0 || >= batch`) は host 契約違反。
 #[kernel]
@@ -1612,122 +1758,67 @@ pub fn inverse_permute_rows_f32(input: &[f32], perm: &[i32], output: &[f32], bat
     }
 }
 
-/// Sorted layout 版 [`dense_mm_fwd_bucket_tiled_l1`]。caller が batch を bucket で
-/// sort 済かつ各 bucket の sorted 開始 offset が `TILE_B = 16` 境界に align 済
-/// (`exclusive_scan_aligned` 経由) を保証する前提。block 内全 TILE_B = 16 row は同一 bucket
-/// (uniform-by-construction、boundary block は存在しない)、per-K-tile の W_TILE shared-mem
-/// は 1 bucket 分 (16 oi × 16 k、shared は bank conflict 回避で row stride 17) のみ load する
-/// 分岐なし実装。sorted padding 行は
-/// `bucket_idx = -1` で kernel が y=0 を書き、後段の inverse permute が perm=-1 sentinel で
-/// skip して original 配列には戻らない。
-///
-/// `out_dim` は `TILE_OUT = 16` 幅の out-tile に分割し、各 out-tile を `blockIdx_y` で
-/// 受ける (grid_dim_y = `ceil(out_dim / 16)`)。1 block = 1 (batch-tile, out-tile)。
-/// `out_dim` が 16 の倍数でないとき末尾 out-tile は `oi_ok` guard で部分書き込み。
-///
-/// 数値同等性: per-row independent (k=0..15 加算順保持) で baseline と bit-exact、
-/// sort stability 不要。`in_dim % 16 == 0` / `batch % 16 == 0` / `num_buckets <= 9` /
-/// `grid_dim_y == ceil(out_dim/16)` は caller 契約。
+/// bucket で sort 済 (各 bucket の sorted 開始 offset が 16 行境界に align 済) の行について、
+/// per-bucket L1 層と L1 shared 層を合わせた
+/// `l1_total = (bias + x · w[bucket]) + ((x · shared_w) + shared_bias)` を
+/// `perm[sorted_row]` の元の行へ書く。block 内の 16 行は同じ bucket (先頭行の bucket) を使う。bucket の項は k 昇順の 1 本の累積で、無効な bucket の
+/// 行 (sorted bin の末尾) は bucket の項を 0 として shared の項だけを持つ。padding 行
+/// (`perm < 0`) は書かない。`shared_w` は `[in_dim][out_dim]` row-major。
+/// 起動形状は sorted kernel と同じ (grid = (batch/16, ceil(out_dim/16))、256 thread)。
 #[allow(clippy::too_many_arguments)]
 #[kernel]
-pub fn dense_mm_fwd_bucket_tiled_l1_sorted(
+pub fn dense_mm_fwd_l1_with_shared_sorted(
     x: &[f32],
     w: &[f32],
     bias: &[f32],
+    shared_w: &[f32],
+    shared_bias: &[f32],
     bucket_idx: &[i32],
-    mut y: DisjointSlice<f32>,
+    perm: &[i32],
+    y: &[f32],
     batch: u32,
     in_dim: u32,
     out_dim: u32,
     num_buckets: u32,
 ) {
-    static mut X_TILE: SharedArray<f32, 256> = SharedArray::UNINIT;
-    // W_TILE[oi_local][k] は row stride 17 で pad する。reduction の FMA read
-    // `W_TILE[tid_o * 17 + k]` は tid_o (output-index) が warp 内で変化するため、stride 16 だと
-    // 16 lane が 2 bank に集中して 8-way bank conflict になる。stride 17 で 16 bank に散る。
-    static mut W_TILE: SharedArray<f32, 272> = SharedArray::UNINIT; // 1 bucket × 16 oi × (16 k + 1 pad)
-
     let tid_local = thread::threadIdx_x() as usize;
-    let block_b = thread::blockIdx_x() as usize;
-    let out_tile = thread::blockIdx_y() as usize;
-    let tid_b = tid_local >> 4;
-    let tid_o = tid_local & 15;
-    let b_start = block_b << 4;
-    let global_bi = b_start + tid_b;
-    let global_oi = (out_tile << 4) + tid_o;
-
+    let b_start = (thread::blockIdx_x() as usize) << 4;
+    let row = b_start + (tid_local >> 4);
+    let oi = ((thread::blockIdx_y() as usize) << 4) + (tid_local & 15);
     let in_dim_u = in_dim as usize;
     let out_dim_u = out_dim as usize;
-    let batch_u = batch as usize;
-    let bi_ok = global_bi < batch_u;
-    let oi_ok = global_oi < out_dim_u;
-
-    // aligned sorted layout 前提で block は uniform-by-construction。b_start の bucket を
-    // 代表 = 全 row 共通 bucket。padding 行 / 終端 block は bucket = -1 で skip。
-    let block_buc = if b_start < batch_u {
-        bucket_idx[b_start]
-    } else {
-        -1_i32
-    };
-    let block_buc_ok = block_buc >= 0 && (block_buc as u32) < num_buckets;
-    let block_buc_u = if block_buc_ok { block_buc as usize } else { 0 };
-
-    let bias_init = if bi_ok && oi_ok && block_buc_ok {
-        bias[block_buc_u * out_dim_u + global_oi]
-    } else {
-        0.0_f32
-    };
-    let mut acc: f32 = bias_init;
-
-    let n_k_tiles = in_dim_u >> 4;
-    let mut k_tile: usize = 0;
-    while k_tile < n_k_tiles {
-        let k_start = k_tile << 4;
-        unsafe {
-            let bb = b_start + tid_b;
-            let kk = k_start + tid_o;
-            X_TILE[tid_local] = if bb < batch_u && kk < in_dim_u {
-                x[bb * in_dim_u + kk]
-            } else {
-                0.0_f32
-            };
-        }
-        unsafe {
-            let oi_local = tid_b;
-            let k_local = tid_o;
-            let kk = k_start + k_local;
-            let oi_global = (out_tile << 4) + oi_local;
-            let val = if block_buc_ok && oi_global < out_dim_u && kk < in_dim_u {
-                w[block_buc_u * out_dim_u * in_dim_u + oi_global * in_dim_u + kk]
-            } else {
-                0.0_f32
-            };
-            W_TILE[oi_local * 17 + k_local] = val;
-        }
-        thread::sync_threads();
-
-        if bi_ok && oi_ok && block_buc_ok {
-            let mut k: usize = 0;
-            while k < 16 {
-                unsafe {
-                    acc += X_TILE[(tid_b << 4) | k] * W_TILE[tid_o * 17 + k];
-                }
-                k += 1;
-            }
-        }
-        thread::sync_threads();
-        k_tile += 1;
+    if row >= batch as usize || oi >= out_dim_u {
+        return;
     }
-
-    if bi_ok && oi_ok {
-        // out-tile を grid に展開したため cell index は thread::index_1d() と一致しない。
-        // 各 thread は disjoint な (global_bi, global_oi) cell を担当するので raw ptr write。
-        // SAFETY: global_bi < batch、global_oi < out_dim ⇒ cell_idx < y.len() (= batch*out_dim)。
-        let cell_idx = global_bi * out_dim_u + global_oi;
-        let val = if block_buc_ok { acc } else { 0.0_f32 };
-        unsafe {
-            *y.as_mut_ptr().add(cell_idx) = val;
+    let dst_row = perm[row];
+    if dst_row < 0 {
+        return;
+    }
+    let block_buc = bucket_idx[b_start];
+    let x_base = row * in_dim_u;
+    let mut acc = 0.0_f32;
+    if block_buc >= 0 && (block_buc as u32) < num_buckets {
+        let g = block_buc as usize;
+        let w_base = (g * out_dim_u + oi) * in_dim_u;
+        acc = bias[g * out_dim_u + oi];
+        let mut k: usize = 0;
+        while k < in_dim_u {
+            acc += x[x_base + k] * w[w_base + k];
+            k += 1;
         }
+    }
+    let mut shared_acc = 0.0_f32;
+    let mut k: usize = 0;
+    while k < in_dim_u {
+        shared_acc += x[x_base + k] * shared_w[k * out_dim_u + oi];
+        k += 1;
+    }
+    let shared_term = shared_acc + shared_bias[oi];
+    // SAFETY: caller 契約で非 padding の `perm` は元の行 (< `y` の行数) への単射、`oi < out_dim`。
+    // 各 thread は disjoint な (dst_row, oi) cell を書く。
+    unsafe {
+        let dst = y.as_ptr().add((dst_row as usize) * out_dim_u + oi) as *mut f32;
+        *dst = acc + shared_term;
     }
 }
 
@@ -1791,7 +1882,7 @@ pub fn dense_mm_bwd_input_bucket(
 ///
 /// w_tile は [o][i] の row stride 16。reduction read `w_tile[o*16 + tid_i]` は i (in-index) が
 /// warp 内 stride 1 = fast index なので bank conflict 無し (pad 不要)。`in_dim % 16 == 0` /
-/// `batch % 16 == 0` / `num_buckets <= 9` が caller 契約。out_dim は 16 幅の K-tile に分割するため
+/// `batch % 16 == 0` が caller 契約。out_dim は 16 幅の K-tile に分割するため
 /// 任意 (末尾 tile は 0 padding)。padding 行 (`perm[bs] < 0`) は write を skip するので original
 /// buffer には触れない (perm は real row の bijection で全 real row をちょうど 1 回ずつ覆う)。
 ///
@@ -1927,7 +2018,7 @@ pub fn dense_mm_bwd_weight_bucket(
     let rem = tid.get() % per_bucket;
     let oi = rem / (in_dim as usize);
     let ii = rem % (in_dim as usize);
-    // num_buckets は小さい (= 9) ので buc_u as i32 は wrap しない。負の bucket_idx は match しない。
+    // 負の bucket_idx は match しない。
     let target_buc = buc_u as i32;
     let mut sum = 0.0_f32;
     let mut b: u32 = 0;
@@ -1943,292 +2034,136 @@ pub fn dense_mm_bwd_weight_bucket(
     }
 }
 
-/// L3 weight backward (specialized: `out_dim=1`, `num_buckets<=9`; `in_dim` は L2 の
-/// 出力次元で runtime arg)。`grad_w[buc][0][ii] = Σ_{b: bucket[b]==buc} x[b][ii] * dy[b][0]`。
-///
-/// 列 `ii` を専有する thread を `R = block_dim / in_dim` 本持ち (`r = tid / in_dim`、`ii =
-/// tid % in_dim`)、R 本が grid-stride で別々の batch row を 9 bucket register に集計してから、
-/// block 内で r 軸を shared-mem tree reduction (各 bucket plane ごと) で 1 本に畳み、列あたり
-/// block で 1 回だけ global atomicAdd する。列あたり R thread に分けるのは、`block_dim = in_dim`
-/// (列あたり 1 thread = 1 warp/block) だと batch reduction が直列かつ block が 1 warp しか持たず
-/// SM の warp slot をほぼ埋められないため、warp/block と batch 並列度を稼ぐ。
-///
-/// 汎用の [`dense_mm_bwd_weight_bucket`] は L3 形状では (in_dim * num_buckets) cells 分の
-/// threads しか使えず並列度が極小になるため、本 specialized kernel を使う。
-///
-/// host 契約: grad_w は呼出前に 0 reset (accumulate semantics)。`out_dim == 1`、
-/// `num_buckets <= 9`、`block_dim == R * in_dim` で `R` は 2 冪 (tree reduction が R を完全に
-/// 畳める前提)、`block_dim <= 256` (`PARTIAL` 固定容量 = 9 plane × 256)。
-///
-/// 数値: register 累積 → tree reduction → block 跨ぎ atomic は和の項を batch 走査順とは別順序で
-/// 足すため FP32 非結合性で最下位 bit が動き得る (global atomic 集約は項順非決定)。和の値は同一で、
-/// 全部分和が 2^24 未満の整数値入力なら各 f32 加算が exact で順序非依存になる。単体テストは fractional
-/// 入力で CPU 参照と相対 tolerance 一致を確認する。
-#[allow(clippy::too_many_arguments)]
-#[kernel]
-pub fn dense_mm_bwd_weight_bucket_tiled_l3(
-    x: &[f32],
-    dy: &[f32],
-    bucket_idx: &[i32],
-    grad_w: &[f32],
-    batch: u32,
-    in_dim: u32,
-    out_dim: u32,
+// Rounding offsets down and adding the bucket index reserves enough chunks
+// for every segment, including those that cross a chunk boundary.
+#[inline(always)]
+fn bucket_gradient_chunk(
+    offsets: &[u32],
+    counts: &[u32],
+    chunk: u32,
+    row_shift: u32,
     num_buckets: u32,
-) {
-    use core::ptr::addr_of_mut;
-    // 9 bucket plane × block_dim(<=256)。9 KB、GA102 (48 KB/block 上限) で occupancy へ影響軽微。
-    static mut PARTIAL: SharedArray<f32, 2304> = SharedArray::UNINIT;
-    let tid = thread::threadIdx_x() as usize;
-    let block_dim = thread::blockDim_x() as usize;
-    let in_dim_u = in_dim as usize;
-    let out_dim_u = out_dim as usize;
-    let batch_u = batch as usize;
-    let ii = tid % in_dim_u; // 担当列
-    let r = tid / in_dim_u; // 列内の batch-lane (0..R)
-    let rows_per_iter = block_dim / in_dim_u; // R: host が block_dim % in_dim == 0 を保証
-
-    // grid-stride: block bx の lane r は row {bx*R + r, + gridDim*R, ...} を担当。
-    let grid = thread::gridDim_x() as usize;
-    let stride = grid * rows_per_iter;
-    let mut row = thread::blockIdx_x() as usize * rows_per_iter + r;
-
-    let mut a0 = 0.0_f32;
-    let mut a1 = 0.0_f32;
-    let mut a2 = 0.0_f32;
-    let mut a3 = 0.0_f32;
-    let mut a4 = 0.0_f32;
-    let mut a5 = 0.0_f32;
-    let mut a6 = 0.0_f32;
-    let mut a7 = 0.0_f32;
-    let mut a8 = 0.0_f32;
-
-    while row < batch_u {
-        let buc = bucket_idx[row];
-        let xv = x[row * in_dim_u + ii];
-        // out_dim=1 想定 (oi=0 のみ)。dy[row][0] を読む。
-        let mul = xv * dy[row * out_dim_u];
-        if buc == 0 {
-            a0 += mul;
-        } else if buc == 1 {
-            a1 += mul;
-        } else if buc == 2 {
-            a2 += mul;
-        } else if buc == 3 {
-            a3 += mul;
-        } else if buc == 4 {
-            a4 += mul;
-        } else if buc == 5 {
-            a5 += mul;
-        } else if buc == 6 {
-            a6 += mul;
-        } else if buc == 7 {
-            a7 += mul;
-        } else if buc == 8 {
-            a8 += mul;
-        }
-        row += stride;
-    }
-
-    // 各 bucket plane を PARTIAL[buc * block_dim + tid] に置く。
-    let pp: *mut f32 = addr_of_mut!(PARTIAL) as *mut f32;
-    unsafe {
-        pp.add(tid).write(a0);
-        pp.add(block_dim + tid).write(a1);
-        pp.add(2 * block_dim + tid).write(a2);
-        pp.add(3 * block_dim + tid).write(a3);
-        pp.add(4 * block_dim + tid).write(a4);
-        pp.add(5 * block_dim + tid).write(a5);
-        pp.add(6 * block_dim + tid).write(a6);
-        pp.add(7 * block_dim + tid).write(a7);
-        pp.add(8 * block_dim + tid).write(a8);
-    }
-    thread::sync_threads();
-
-    // r 軸 tree reduction: partner は同 ii の `r + s` lane (`tid + s * in_dim`)。R が 2 冪なので
-    // s=R/2..1 で R 本の部分和が r==0 に集まる。各 step で 9 plane すべてを畳む。
-    let mut s = rows_per_iter / 2;
-    while s >= 1 {
-        if r < s {
-            let off = s * in_dim_u;
-            unsafe {
-                let mut p = 0;
-                while p < 9 {
-                    let base = p * block_dim + tid;
-                    let v = pp.add(base).read() + pp.add(base + off).read();
-                    pp.add(base).write(v);
-                    p += 1;
-                }
-            }
-        }
-        thread::sync_threads();
-        s /= 2;
-    }
-
-    // r==0 (tid < in_dim) が列 ii の block 総和を持つ。列あたり block で 1 atomic/bucket。
-    // layout は buc * (out_dim * in_dim) + oi * in_dim + ii、oi=0 なので buc * in_dim + ii。
-    if r == 0 {
-        let num_buc_u = num_buckets as usize;
-        let raw = grad_w.as_ptr();
-        let mut p = 0;
-        while p < num_buc_u {
-            // SAFETY: r==0 ⇒ p*block_dim+tid は plane p の lane0 slot (tid==ii<in_dim)。grad_w
-            // index buc*in_dim+ii < num_buckets*in_dim == grad_w.len() (host 契約、out_dim=1)。
-            // `f32`/`DeviceAtomicF32` 同 align、atomic add 同士のみ serialize。
-            unsafe {
-                let v = pp.add(p * block_dim + tid).read();
-                let c = &*(raw.add(p * in_dim_u + ii) as *const DeviceAtomicF32);
-                c.fetch_add(v, AtomicOrdering::Relaxed);
-            }
-            p += 1;
+) -> (usize, usize, usize) {
+    let mut bucket = 0;
+    let mut limit = num_buckets;
+    while bucket + 1 < limit {
+        let mid = bucket + (limit - bucket) / 2;
+        let mid_chunk = (offsets[mid as usize] >> row_shift) + mid;
+        if mid_chunk <= chunk {
+            bucket = mid;
+        } else {
+            limit = mid;
         }
     }
+
+    let start = offsets[bucket as usize];
+    let first_chunk = (start >> row_shift) + bucket;
+    let first_row = start + ((chunk - first_chunk) << row_shift);
+    let end_row = (start + counts[bucket as usize]).min(first_row + (1 << row_shift));
+    (bucket as usize, first_row as usize, end_row as usize)
 }
 
-/// L2 weight backward (`out_dim` は L2 出力次元 `l2_out` (`--l2` 依存)、`in_dim = l2_in`
-/// は `--l1` 依存、`num_buckets <= 9`)。
-///
-/// split-K + per-bucket register accumulator (1 thread = 1 (oi, ii) cell × 9 bucket acc)
-/// で並列度を確保する。weight cell 空間 (per-bucket `out_dim * in_dim`) を `blockIdx_x`、
-/// batch split-K を `blockIdx_y` に分け、`block_dim` は cell 数と独立な固定値で launch
-/// する (`block_dim = out_dim * in_dim` だと `l2_in` 次第で 1024 thread を超えるため)。
-/// 汎用の [`dense_mm_bwd_weight_bucket`] は batch を bucket ごとに再 scan する分遅い。
 #[allow(clippy::too_many_arguments)]
 #[kernel]
-pub fn dense_mm_bwd_weight_bucket_tiled_l2(
+pub fn dense_mm_bwd_weight_bucket_grid_l2(
     x: &[f32],
     dy: &[f32],
-    bucket_idx: &[i32],
+    permutation: &[i32],
+    offsets: &[u32],
+    counts: &[u32],
     grad_w: &[f32],
-    batch: u32,
+    row_shift: u32,
     in_dim: u32,
     out_dim: u32,
     num_buckets: u32,
 ) {
-    let tid_local = thread::threadIdx_x() as usize;
-    let block_cell = thread::blockIdx_x() as usize;
-    let block_dim_u = thread::blockDim_x() as usize;
-    let block_split = thread::blockIdx_y() as usize;
-    let num_splits = thread::gridDim_y() as usize;
-    let in_dim_u = in_dim as usize;
-    let out_dim_u = out_dim as usize;
-    let batch_u = batch as usize;
-    // weight cell 空間 (per-bucket out_dim*in_dim) を blockIdx_x で分割し、1 thread =
-    // 1 (oi, ii) cell。範囲外 thread は早期 return。
-    let per_bucket = out_dim_u * in_dim_u;
-    let cell_in_bucket = block_cell * block_dim_u + tid_local;
-    if cell_in_bucket >= per_bucket {
+    let in_dim = in_dim as usize;
+    let out_dim = out_dim as usize;
+    let cells_per_bucket = in_dim * out_dim;
+    let cell = thread::blockIdx_x() as usize * thread::blockDim_x() as usize
+        + thread::threadIdx_x() as usize;
+    if cell >= cells_per_bucket {
         return;
     }
-    let oi = cell_in_bucket / in_dim_u;
-    let ii = cell_in_bucket % in_dim_u;
-
-    let positions_per_block = batch_u.div_ceil(num_splits);
-    let b_start = block_split * positions_per_block;
-    if b_start >= batch_u {
+    let (bucket, mut sorted_row, end) = bucket_gradient_chunk(
+        offsets,
+        counts,
+        thread::blockIdx_y(),
+        row_shift,
+        num_buckets,
+    );
+    if sorted_row >= end {
         return;
     }
-    let b_end_candidate = b_start + positions_per_block;
-    let b_end = if b_end_candidate < batch_u {
-        b_end_candidate
-    } else {
-        batch_u
-    };
 
-    let mut a0 = 0.0_f32;
-    let mut a1 = 0.0_f32;
-    let mut a2 = 0.0_f32;
-    let mut a3 = 0.0_f32;
-    let mut a4 = 0.0_f32;
-    let mut a5 = 0.0_f32;
-    let mut a6 = 0.0_f32;
-    let mut a7 = 0.0_f32;
-    let mut a8 = 0.0_f32;
-
-    let mut bb = b_start;
-    while bb < b_end {
-        let buc = bucket_idx[bb];
-        let xv = x[bb * in_dim_u + ii];
-        let dyv = dy[bb * out_dim_u + oi];
-        let mul = xv * dyv;
-        if buc == 0 {
-            a0 += mul;
-        } else if buc == 1 {
-            a1 += mul;
-        } else if buc == 2 {
-            a2 += mul;
-        } else if buc == 3 {
-            a3 += mul;
-        } else if buc == 4 {
-            a4 += mul;
-        } else if buc == 5 {
-            a5 += mul;
-        } else if buc == 6 {
-            a6 += mul;
-        } else if buc == 7 {
-            a7 += mul;
-        } else if buc == 8 {
-            a8 += mul;
-        }
-        bb += 1;
+    let ii = cell % in_dim;
+    let oi = cell / in_dim;
+    let mut acc = 0.0_f32;
+    while sorted_row < end {
+        let row = permutation[sorted_row] as usize;
+        acc += x[row * in_dim + ii] * dy[row * out_dim + oi];
+        sorted_row += 1;
     }
 
-    // grad_w layout: buc * (out_dim * in_dim) + oi * in_dim + ii (= per_bucket + cell_in_bucket)。
-    let num_buc_u = num_buckets as usize;
-    let raw = grad_w.as_ptr();
-    if num_buc_u >= 1 {
-        unsafe {
-            let c = &*(raw.add(cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a0, AtomicOrdering::Relaxed);
-        }
+    let index = bucket * cells_per_bucket + cell;
+    let target = unsafe { &*(grad_w.as_ptr().add(index) as *const DeviceAtomicF32) };
+    target.fetch_add(acc, AtomicOrdering::Relaxed);
+}
+
+/// One lane group per input column. The power-of-two group reduces across rows.
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn dense_mm_bwd_weight_bucket_grid_l3(
+    x: &[f32],
+    dy: &[f32],
+    permutation: &[i32],
+    offsets: &[u32],
+    counts: &[u32],
+    grad_w: &[f32],
+    row_shift: u32,
+    in_dim: u32,
+    num_buckets: u32,
+) {
+    static mut PARTIAL: SharedArray<f32, 256> = SharedArray::UNINIT;
+    let (bucket, first, end) = bucket_gradient_chunk(
+        offsets,
+        counts,
+        thread::blockIdx_x(),
+        row_shift,
+        num_buckets,
+    );
+    if first >= end {
+        return;
     }
-    if num_buc_u >= 2 {
-        unsafe {
-            let c = &*(raw.add(per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a1, AtomicOrdering::Relaxed);
-        }
+
+    let tid = thread::threadIdx_x() as usize;
+    let in_dim = in_dim as usize;
+    let ii = tid % in_dim;
+    let lane = tid / in_dim;
+    let lanes = thread::blockDim_x() as usize / in_dim;
+    let mut sorted_row = first + lane;
+    let mut acc = 0.0_f32;
+    while sorted_row < end {
+        let row = permutation[sorted_row] as usize;
+        acc += x[row * in_dim + ii] * dy[row];
+        sorted_row += lanes;
     }
-    if num_buc_u >= 3 {
-        unsafe {
-            let c = &*(raw.add(2 * per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a2, AtomicOrdering::Relaxed);
+
+    unsafe { PARTIAL[tid] = acc };
+    thread::sync_threads();
+    let mut offset = lanes / 2;
+    while offset > 0 {
+        if lane < offset {
+            unsafe { PARTIAL[tid] += PARTIAL[tid + offset * in_dim] };
         }
+        thread::sync_threads();
+        offset /= 2;
     }
-    if num_buc_u >= 4 {
-        unsafe {
-            let c = &*(raw.add(3 * per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a3, AtomicOrdering::Relaxed);
-        }
-    }
-    if num_buc_u >= 5 {
-        unsafe {
-            let c = &*(raw.add(4 * per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a4, AtomicOrdering::Relaxed);
-        }
-    }
-    if num_buc_u >= 6 {
-        unsafe {
-            let c = &*(raw.add(5 * per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a5, AtomicOrdering::Relaxed);
-        }
-    }
-    if num_buc_u >= 7 {
-        unsafe {
-            let c = &*(raw.add(6 * per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a6, AtomicOrdering::Relaxed);
-        }
-    }
-    if num_buc_u >= 8 {
-        unsafe {
-            let c = &*(raw.add(7 * per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a7, AtomicOrdering::Relaxed);
-        }
-    }
-    if num_buc_u >= 9 {
-        unsafe {
-            let c = &*(raw.add(8 * per_bucket + cell_in_bucket) as *const DeviceAtomicF32);
-            c.fetch_add(a8, AtomicOrdering::Relaxed);
-        }
+
+    if lane == 0 {
+        let index = bucket * in_dim + ii;
+        let target = unsafe { &*(grad_w.as_ptr().add(index) as *const DeviceAtomicF32) };
+        target.fetch_add(unsafe { PARTIAL[tid] }, AtomicOrdering::Relaxed);
     }
 }
 
@@ -2245,7 +2180,7 @@ pub fn dense_mm_bwd_weight_bucket_tiled_l2(
 ///
 /// 数値同等性: 加算順が sort 済 batch 順 + per-block reduce 順になるため fp32
 /// associativity で baseline と bit-exact ではないが、reduction tolerance 内で一致。
-/// `block_dim == 256` / `padded_batch % 16 == 0` / `num_buckets <= 9` / `out_dim <= 256`
+/// `block_dim == 256` / `padded_batch % 16 == 0` / `out_dim <= 256`
 /// (PARTIAL 固定容量) / `grid_dim_x == padded_batch / 16` は caller 契約。
 #[kernel]
 pub fn bias_grad_bucket_shared_sorted(
@@ -2693,9 +2628,8 @@ pub fn psqt_diff_sparse_fwd_inplace(
 /// `±0.5 * dnet[b]` を atomic-add する。**accumulate semantics** (host が呼出前に
 /// `psqt_w_grad` を 0 初期化する責務)。
 ///
-/// `bucket_idx[b] < 0` または `>= num_buckets` の position は skip。num_buckets
-/// 上限 9 が小さく contention は限定的 (例: N=9, batch=65536 / nnz=40 / stm+nstm
-/// 両 add で 5.2M atomic-add / 660K cells ≒ 平均 8 thread/cell)。
+/// `bucket_idx[b] < 0` または `>= num_buckets` の position は skip。
+/// 勾配の列数は `num_buckets` で、同じ feature と bucket の組に atomic add が集中する。
 ///
 /// `nnz_arr[bi]` は position bi の実 active 数で、`ni >= nnz_arr[bi]` の padding slot
 /// は index / bucket / dnet を DRAM から読む前に捨てる (dataloader が padding slot を
@@ -2753,5 +2687,160 @@ pub fn psqt_diff_sparse_bwd(
                 as *const DeviceAtomicF32)
         };
         cell.fetch_add(-half_g, AtomicOrdering::Relaxed);
+    }
+}
+
+#[kernel]
+pub fn clear_padding_rows_f32(perm: &[i32], output: &[f32], dim: u32) {
+    let row = thread::blockIdx_x() as usize;
+    if perm[row] >= 0 {
+        return;
+    }
+    let mut col = thread::threadIdx_x() as usize;
+    while col < dim as usize {
+        // SAFETY: each block owns one padding row and each lane owns disjoint columns.
+        unsafe {
+            *(output.as_ptr().add(row * dim as usize + col) as *mut f32) = 0.0;
+        }
+        col += thread::blockDim_x() as usize;
+    }
+}
+
+#[inline(always)]
+#[expect(clippy::manual_clamp, reason = "cuda-oxide cannot lower f32::clamp")]
+fn dense_concat_clip(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// l2_out == 0 produces the prefix consumed by L2.
+#[kernel]
+pub fn dense_concat_activations(
+    l1: &[f32],
+    l2: &[f32],
+    mut output: DisjointSlice<f32>,
+    batch: u32,
+    l1_out: u32,
+    l2_out: u32,
+    scale: f32,
+) {
+    let tid = thread::index_1d();
+    let l1_out = l1_out as usize;
+    let l2_out = l2_out as usize;
+    let width = 2 * (l1_out + l2_out);
+    if tid.get() >= batch as usize * width {
+        return;
+    }
+    let row = tid.get() / width;
+    let col = tid.get() % width;
+    let (x, square) = if col < 2 * l1_out {
+        (l1[row * l1_out + col % l1_out], col < l1_out)
+    } else {
+        let offset = col - 2 * l1_out;
+        (l2[row * l2_out + offset % l2_out], offset < l2_out)
+    };
+    if let Some(out) = output.get_mut(tid) {
+        *out = dense_concat_clip(if square { x * x * scale } else { x });
+    }
+}
+
+#[inline(always)]
+fn dense_concat_pair_grad(x: f32, dsquare: f32, dclip: f32, scale: f32) -> f32 {
+    let square = x * x * scale;
+    let square_grad = if square > 0.0 && square < 1.0 {
+        dsquare * (2.0 * scale * x)
+    } else {
+        0.0
+    };
+    let clip_grad = if x > 0.0 && x < 1.0 { dclip } else { 0.0 };
+    square_grad + clip_grad
+}
+
+#[kernel]
+pub fn dense_concat_l2_grad(
+    l2: &[f32],
+    dy: &[f32],
+    mut dx: DisjointSlice<f32>,
+    batch: u32,
+    l1_out: u32,
+    l2_out: u32,
+    scale: f32,
+) {
+    let tid = thread::index_1d();
+    let l1_out = l1_out as usize;
+    let l2_out = l2_out as usize;
+    if tid.get() >= batch as usize * l2_out {
+        return;
+    }
+    let row = tid.get() / l2_out;
+    let col = tid.get() % l2_out;
+    let base = row * (2 * l1_out + 2 * l2_out) + 2 * l1_out + col;
+    let i = tid.get();
+    if let Some(out) = dx.get_mut(tid) {
+        *out = dense_concat_pair_grad(l2[i], dy[base], dy[base + l2_out], scale);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn dense_concat_l1_grad(
+    l1: &[f32],
+    from_l2: &[f32],
+    from_l3: &[f32],
+    dskip: &[f32],
+    mut dx: DisjointSlice<f32>,
+    batch: u32,
+    l1_out: u32,
+    l3_in: u32,
+    scale: f32,
+) {
+    let tid = thread::index_1d();
+    let l1_out = l1_out as usize;
+    if tid.get() >= batch as usize * l1_out {
+        return;
+    }
+    let row = tid.get() / l1_out;
+    let col = tid.get() % l1_out;
+    let a = row * 2 * l1_out + col;
+    let b = row * l3_in as usize + col;
+    let skip = if col == l1_out - 2 {
+        dskip[row]
+    } else if col == l1_out - 1 {
+        -dskip[row]
+    } else {
+        0.0
+    };
+    let i = tid.get();
+    if let Some(out) = dx.get_mut(tid) {
+        *out = dense_concat_pair_grad(
+            l1[i],
+            from_l2[a] + from_l3[b],
+            from_l2[a + l1_out] + from_l3[b + l1_out],
+            scale,
+        ) + skip;
+    }
+}
+
+#[kernel]
+pub fn dense_concat_output(
+    l1: &[f32],
+    l3: &[f32],
+    mut output: DisjointSlice<f32>,
+    batch: u32,
+    l1_out: u32,
+) {
+    let tid = thread::index_1d();
+    if tid.get() >= batch as usize {
+        return;
+    }
+    let row = tid.get();
+    let end = (row + 1) * l1_out as usize;
+    if let Some(out) = output.get_mut(tid) {
+        *out = l3[row] + (l1[end - 2] - l1[end - 1]);
     }
 }

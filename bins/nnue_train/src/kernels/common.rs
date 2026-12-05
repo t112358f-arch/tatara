@@ -2,6 +2,7 @@
 
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicF64, DeviceAtomicU32};
 use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
+use gpu_kernels::pointwise::wdl_jitter::jittered_lambda;
 
 /// SCReLU activation gradient (fused)。
 ///
@@ -48,8 +49,12 @@ pub fn loss_wdl(
     per_pos_norm: f32, // scalar (= 1/n_pos)
     mut dl_dout: DisjointSlice<f32>,
     loss_acc: &[f64],
-    lambda: f32,
+    lambda: f64,
+    sample_std: f32,
+    sample_key: u64,
+    clamp_lambda: u32,
     scale: f32,
+    ignore_draws: u32,
     n: u32,
 ) {
     let i = thread::index_1d();
@@ -58,7 +63,14 @@ pub fn loss_wdl(
     }
     let p = 1.0_f32 / (1.0_f32 + (-(out[i.get()] * scale)).exp());
     let ys = 1.0_f32 / (1.0_f32 + (-(score[i.get()] * scale)).exp());
-    let y = lambda * wdl[i.get()] + (1.0_f32 - lambda) * ys;
+    let lam = if (ignore_draws != 0 && wdl[i.get()] == 0.5) || wdl[i.get()] < 0.0 {
+        0.0
+    } else if clamp_lambda != 0 {
+        jittered_lambda(lambda, sample_std, sample_key, i.get() as u32)
+    } else {
+        lambda as f32
+    };
+    let y = lam * wdl[i.get()] + (1.0_f32 - lam) * ys;
     let err = p - y;
     let norm = per_pos_norm;
 
@@ -82,7 +94,8 @@ pub fn loss_wdl(
 ///
 /// - target: `pt = (score - target_offset)/target_scaling`、`pmt = (-score -
 ///   target_offset)/target_scaling`、`target_wrm = 0.5*(1 + sigmoid(pt) - sigmoid(pmt))`、
-///   `target = lambda*wdl + (1-lambda)*target_wrm`。`target_offset` / `target_scaling` は
+///   `target = lambda*wdl + (1-lambda)*target_wrm` (`ignore_draws` 有効時は
+///   `wdl == 0.5` の行は lambda を 0 に置換し、`wdl < 0` は常に score のみ)。`target_offset` / `target_scaling` は
 ///   WRM target sigmoid の中心と入力スケールで、CLI `--wrm-target-offset` /
 ///   `--wrm-target-scaling` から渡る (既定 270 / 380、score 分布に応じて再調整可)。
 /// - prediction: `scorenet = out * nnue2score`、`q = sigmoid((scorenet - in_offset)/in_scaling)`、
@@ -137,7 +150,10 @@ pub fn loss_wrm(
     per_pos_norm: f32, // scalar
     mut dl_dout: DisjointSlice<f32>,
     loss_acc: &[f64],
-    lambda: f32,
+    lambda: f64,
+    sample_std: f32,
+    sample_key: u64,
+    clamp_lambda: u32,
     nnue2score: f32,
     in_scaling: f32,
     in_offset: f32,
@@ -149,6 +165,7 @@ pub fn loss_wrm(
     weight_boost_w2: f32,
     sum_w_acc: &[f64], // extended のときのみ参照 (Σw、wrm_weight_sum が事前 reduce)
     extended: u32,     // 0 = 二乗誤差 (bit-identical)、1 = nnue-pytorch 一般化 loss
+    ignore_draws: u32,
     n: u32,
 ) {
     use core::ptr::addr_of_mut;
@@ -169,7 +186,14 @@ pub fn loss_wrm(
         let sig_pt = 1.0_f32 / (1.0_f32 + (-((s - target_offset) / target_scaling)).exp());
         let sig_pmt = 1.0_f32 / (1.0_f32 + (-((-s - target_offset) / target_scaling)).exp());
         let target_wrm = 0.5_f32 * (1.0_f32 + sig_pt - sig_pmt);
-        let target = lambda * wdl[i.get()] + (1.0_f32 - lambda) * target_wrm;
+        let lam = if (ignore_draws != 0 && wdl[i.get()] == 0.5) || wdl[i.get()] < 0.0 {
+            0.0
+        } else if clamp_lambda != 0 {
+            jittered_lambda(lambda, sample_std, sample_key, i.get() as u32)
+        } else {
+            lambda as f32
+        };
+        let target = lam * wdl[i.get()] + (1.0_f32 - lam) * target_wrm;
 
         // --- prediction (WRM applied to net output) ---
         let scorenet = out[i.get()] * nnue2score;

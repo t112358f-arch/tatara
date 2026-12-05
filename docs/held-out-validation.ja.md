@@ -15,18 +15,20 @@ validation を有効化する。validation 用に「勾配更新に一切使わ�
 |---|---|---|
 | `--test-tail-positions <N>` | held-out の **source**: `--data` の末尾 N 局面 | source A |
 | `--test-data <PATH>` | held-out の **source**: 別 PSV または HCPE ファイル | source B |
-| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数** | evaluation size、両 source 共用 |
+| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数の上限** | evaluation size、両 source 共用 |
 
 `--test-tail-positions` と `--test-data` は held-out source の選択肢で、排他
-(どちらか 1 つ、または両方未指定 = held-out 無効)。`--test-positions` は
-source 選択とは別軸のパラメータで、選ばれた source の先頭から K 局面
-(満タン batch 切上げ) を毎 superbatch 末に評価する。
+(どちらか 1 つ、または両方未指定 = held-out 無効)。選んだ source の先頭から
+使用可能な局面を `--test-positions` まで取り、その数を 16 の倍数に切り下げて
+評価する。評価する局面数は学習 batch の大きさに依存せず、十分な局面があれば
+既定値では 10,000 局面を評価する。指定した上限の範囲内で、使用可能な局面が
+16 局面に満たない場合はエラーになる。
 
 ## どちらの source を選ぶか
 
 - **`--test-tail-positions <N>` (推奨)**: `--data` 自身の末尾 N 局面を切り
-  分ける。training は `[0, file_end - N * 40)`、validation は
-  `[file_end - N * 40, file_end)` を読み、両者は byte range レベルで disjoint
+  分ける。training は `[0, file_end - N * R)`、validation は
+  `[file_end - N * R, file_end)` を読み (R は record 長で PSV は 40、HCPE は 38)、両者は byte range レベルで disjoint
   なので contamination は構造的に発生しない。教師ファイル 1 本で training と
   validation 両方をまかなえるので、別 file を用意して同期管理する手間が要らな
   い。唯一のコストは training pool が N 局面減ること。教師全件 ≫ N の典型ケース
@@ -40,24 +42,31 @@ source 選択とは別軸のパラメータで、選ばれた source の先頭�
 
 ## 使用例
 
-末尾 100 万局面を holdout に切り分け、うち先頭 1 万局面を毎 superbatch で評価:
+末尾 100 万局面を holdout に切り分け、うち先頭 1 万局面を毎 superbatch で評価する。
+共有データのディレクトリ構成を使う場合は、[学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先)に従って
+`SHOGI_DATA` を設定する。
 
 ```bash
+run_name=my-held-out-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --test-tail-positions 1000000 \
   --test-positions 10000 \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> --threads <N> \
-  layerstack --progress-coeff <path/to/progress.bin>
+  layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
 ```
 
 ## 指標の読み方
 
-`test_loss` は `train_loss` と同じ loss kernel (sigmoid-MSE または WRM) +
-同じ WDL lambda blend で計算するため、両者は単位・スケールが揃い同 superbatch 内
-で直接比較できる。この blend の設定方法（一定の `--wdl` か、線形の
-`--start-wdl` / `--end-wdl` taper か）は
+`test_loss` は `train_loss` と同じ loss kernel (sigmoid-MSE または WRM) で計算する。
+既定では各 superbatch の WDL スケジュールに従う。`--validation-wdl` を指定すると
+validation の lambda を固定できる。WDL jitter は学習時のみ適用する。
+training の blend は一定の `--wdl`、線形の
+`--start-wdl` / `--end-wdl` taper、または `--wdl` と `--wdl-cycle-delta` の cosine cycle を
+選べる。設定方法は
 [学習スケジュール](training-schedule.ja.md) を参照。`test_loss − train_loss` の差が広がっていけば過学習の兆候、
 `test_loss` が `train_loss` より早く異常値に飛ぶようなら NaN 発散の早期検知に
 なる。
@@ -78,7 +87,7 @@ target/release/nnue-train \
 | `--threat-norm-dump` | load した threat 特徴重みの pair-class 別 L2 ノルム分解を出して終了。評価なし・GPU 不要・`--init-from` だけでよい。 |
 
 `--eval-only` は held-out source (`--test-tail-positions` か `--test-data`) と
-`--test-positions >= 1` が要る。source が `--test-data` のときは `--data` は不要
+`--test-positions >= 16` が要る。source が `--test-data` のときは `--data` は不要
 (`--test-tail-positions` は末尾を `--data` から取るので必須)。`--init-from` ネットの
 feature set (`--threat-profile` 含む) は load 対象のネットと一致させること。
 

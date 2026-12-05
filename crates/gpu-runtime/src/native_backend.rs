@@ -183,11 +183,11 @@ impl CudaModule {
     }
 }
 
-pub struct DeviceBuffer<T: Copy> {
+pub struct DeviceBuffer<T: native::DeviceElement> {
     inner: native::DeviceBuffer<T>,
 }
 
-impl<T: Copy> DeviceBuffer<T> {
+impl<T: native::DeviceElement> DeviceBuffer<T> {
     pub fn from_host(stream: &CudaStream, values: &[T]) -> Result<Self> {
         let inner = native::DeviceBuffer::from_slice(&stream.context.inner, values)?;
         Ok(Self { inner })
@@ -196,6 +196,21 @@ impl<T: Copy> DeviceBuffer<T> {
     pub fn zeroed(stream: &CudaStream, len: usize) -> Result<Self> {
         let inner = native::DeviceBuffer::zeroed(&stream.context.inner, len)?;
         Ok(Self { inner })
+    }
+
+    pub fn zeroed_mapped(stream: &CudaStream, len: usize) -> Result<Self> {
+        let inner = native::DeviceBuffer::zeroed_mapped(&stream.context.inner, len)?;
+        Ok(Self { inner })
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        self.inner.is_mapped()
+    }
+
+    pub fn copy_from_host(&mut self, stream: &CudaStream, values: &[T]) -> Result<()> {
+        stream.synchronize()?;
+        self.inner.copy_from(values)?;
+        Ok(())
     }
 
     pub fn cu_deviceptr(&self) -> u64 {
@@ -270,7 +285,7 @@ impl KernelArgs {
         self.storage.push(storage);
     }
 
-    pub fn push_slice<T: Copy>(&mut self, buffer: &DeviceBuffer<T>) {
+    pub fn push_slice<T: native::DeviceElement>(&mut self, buffer: &DeviceBuffer<T>) {
         self.push_scalar(buffer.cu_deviceptr());
         self.push_scalar(buffer.len() as u64);
     }

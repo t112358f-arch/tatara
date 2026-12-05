@@ -1,18 +1,16 @@
 # Fused kernel pattern catalog
 
 本リポジトリの GPU kernel の **責務 / 配置ファイル** を一覧する。pointwise の
-fused kernel は [fused kernel strategy ADR](../decisions/2026-05-09-fused-kernel-strategy.md)
-が定めた「runtime fusion を build-time hand-fused kernel で代替する」方針の産物。
+fused kernel は「runtime fusion を build-time hand-fused kernel で代替する」方針の産物。
 LayerStack dense kernel と progress trainer kernel もここに併記する。
 
-GPU 側 `#[kernel]` 定義は cuda-oxide の bin-crate reachability 制約により bin
-crate 内に置く: `nnue-train` は `bins/nnue_train/src/kernels/` の 3 file
-(`common` / `layerstack` / `simple`)、`progress-kpabs-train` は
-`bins/progress_kpabs_train/src/main.rs`。主要 kernel には `crates/gpu-kernels/`
-配下に reference CPU 実装があり、GPU↔CPU の数値同等性テストは
-`bins/nnue_train/src/tests/gpu_cpu_equivalence_tests.rs` が持つ
-(progress trainer kernel の同等性テストは `bins/progress_kpabs_train/src/main.rs`
-内のテスト)。ただし **全 kernel が同等性テストで照合されているわけではない**
+cuda-oxide oracle の `#[kernel]` 定義は `bins/nnue_train/src/kernels/` に置く。
+progress trainer の CUDA C++ kernel は
+`crates/cuda-native-runtime/kernels/progress_kernels.cu` に置く。主要 kernel
+には `crates/gpu-kernels/` 配下に reference CPU 実装があり、GPU↔CPU の数値
+同等性テストは `bins/nnue_train/src/tests/gpu_cpu_equivalence_tests.rs` と
+`crates/cuda-native-runtime/tests/progress_smoke.rs` が持つ。ただし **全 kernel
+が同等性テストで照合されているわけではない**
 (Simple 専用 kernel の多くと、trainer から launch されない compile-reach 維持
 kernel は smoke と学習 run での検証のみ)。照合カバレッジの真実源は同テストファイル。
 
@@ -42,7 +40,7 @@ reference CPU: `crates/gpu-kernels/src/sparse/`。
 ## LayerStack dense kernels
 
 LayerStack アーキの FT 後処理と、bucket 別重み行列 (bucket 数は
-`--num-buckets`、既定 9) を選択する per-bucket dense 層。reference CPU:
+`--num-buckets`、既定 8) を選択する per-bucket dense 層。reference CPU:
 `crates/gpu-kernels/src/layerstack/`。
 
 | Pattern | 用途 |
@@ -60,7 +58,7 @@ LayerStack アーキの FT 後処理と、bucket 別重み行列 (bucket 数は
 | `slice_extract_2d` / `slice_scatter_2d` | 2D buffer の行 slice 抽出 / 書き戻し |
 
 device 側の実体は tile / FP16 / sorted などの variant を持つ
-(`dense_mm_fwd_bucket_tiled_l1_sorted` など)。アーキ上の繋がりは
+(`dense_mm_fwd_l1_with_shared_sorted` など)。アーキ上の繋がりは
 `bins/nnue_train/src/kernels/mod.rs` の module doc を参照。
 
 ## Simple アーキ専用 kernels
@@ -97,7 +95,7 @@ host-side wait (launch overhead) が支配的になり、training の実 batch s
 
 ## 新規 fused kernel を追加するとき
 
-fused kernel strategy ADR が想定する「新しい optimizer / activation を試す時はパターンを追加する必要がある」運用に従う。手順:
+新しい optimizer / activation を試すときは、ここにパターンを追加する。手順:
 
 1. 本 catalog にエントリを追加
 2. `crates/gpu-kernels/` 配下に reference CPU 実装 + 数値同等性テスト

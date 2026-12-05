@@ -1,16 +1,22 @@
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 use std::path::Path;
+#[cfg(feature = "gpu")]
+use std::path::PathBuf;
 
 #[cfg(feature = "gpu")]
 use gpu_runtime::CudaContext;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 use nnue_format::LayerStackWeights;
 #[cfg(feature = "gpu")]
 use nnue_format::{SimpleActivation, SimpleId, SimpleWeights};
 #[cfg(any(feature = "gpu", test))]
 use nnue_train::dataloader::BucketMode;
 #[cfg(feature = "gpu")]
-use nnue_train::experiment::{DataInfo, ExperimentDoc, ExperimentLogger, Lineage, Params};
+use nnue_train::dataloader::{DualLabelMode, ScoreSource};
+#[cfg(feature = "gpu")]
+use nnue_train::experiment::{
+    DataInfo, ExperimentDoc, ExperimentLogger, Lineage, LineageKind, Params, SamplingParams,
+};
 #[cfg(feature = "gpu")]
 use nnue_train::init::{LayerStackInit, SimpleInit, WeightLayer};
 #[cfg(any(feature = "gpu", test))]
@@ -19,10 +25,12 @@ use nnue_train::optimizer::OptimizerKind;
 use nnue_train::schedule::WdlScheduler;
 #[cfg(any(feature = "gpu", test))]
 use nnue_train::schedule::{LrSchedulerEnum, WdlSchedulerEnum};
-#[cfg(any(feature = "gpu", test))]
-use nnue_train::trainer::LossKind;
 #[cfg(feature = "gpu")]
 use nnue_train::trainer::TrainingConfig;
+#[cfg(any(feature = "gpu", test))]
+use nnue_train::trainer::{
+    LATEST_CHECKPOINTS_DIR, LossKind, TILED_BATCH_ALIGNMENT, validate_checkpoint_net_id,
+};
 #[cfg(feature = "gpu")]
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 #[cfg(feature = "gpu")]
@@ -32,12 +40,42 @@ use shogi_features::{FeatureSet, FeatureSetSpec, KINGRANK9_NUM_BUCKETS};
 
 #[cfg(any(feature = "gpu", test))]
 use crate::cli::*;
+#[cfg(any(feature = "gpu", test))]
+use crate::optim_groups::OptimGroupConfig;
 #[cfg(feature = "gpu")]
 use crate::{trainer_common::PrecisionFlags, trainer_layerstack::*, trainer_simple::*};
 
 #[cfg(any(feature = "gpu", test))]
 // kernel の per-bucket backward 容量 (arch.rs) が正典。値の乖離を防ぐため再輸出する。
 const MAX_LAYERSTACK_BUCKETS: usize = crate::arch::MAX_SUPPORTED_NUM_BUCKETS;
+
+/// experiment.json へ記録する dual-label mode の canonical 名。両 logger で共有する。
+#[cfg(feature = "gpu")]
+fn dual_label_param(cli: &Cli) -> Option<String> {
+    cli.dual_label_psv
+        .map(DualLabelMode::from)
+        .map(|mode| mode.canonical_name().to_string())
+}
+
+/// 窓サイズと「shuffle 有効」の実効値を一箇所で確定する。config / experiment
+/// logger / 起動ログは全てこの値を使う (導出を重複させて矛盾した記録を残さない)。
+#[cfg(feature = "gpu")]
+fn resolve_teacher_shuffle(cli: &Cli) -> (usize, bool) {
+    let resolved = cli.teacher_shuffle_buffer_mib.resolve();
+    let shuffle = TeacherShuffleBufferMib::effective_shuffle(resolved, cli.no_teacher_shuffle);
+    println!(
+        "[train] teacher shuffle window: {}",
+        cli.teacher_shuffle_buffer_mib
+            .describe(resolved, shuffle, cli.teacher_shuffle_seed)
+    );
+    if resolved == 0 && (cli.no_teacher_shuffle || cli.teacher_shuffle_seed != 0) {
+        eprintln!(
+            "[train] warning: --no-teacher-shuffle / --teacher-shuffle-seed have no effect \
+             without --teacher-shuffle-buffer-mib > 0"
+        );
+    }
+    (resolved, shuffle)
+}
 
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn layerstack_export_fv_scale(
@@ -53,6 +91,37 @@ pub(crate) fn layerstack_export_fv_scale(
         ),
         LossKind::Wrm { .. } => None,
     })
+}
+
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn simple_export_fv_scale(override_value: Option<i32>, score_scale: f32) -> i32 {
+    override_value.unwrap_or_else(|| nnue_format::simple_weights::simple_fv_scale(score_scale))
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn simple_fv_scale_after_load(
+    override_value: Option<i32>,
+    checkpoint_value: Option<i32>,
+    loaded_value: i32,
+) -> i32 {
+    override_value.or(checkpoint_value).unwrap_or(loaded_value)
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn validate_simple_effective_fv_scale(
+    fv_scale: i32,
+    source: &str,
+    score_scale: f32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if fv_scale <= 0 {
+        return Err(format!(
+            "effective fv_scale resolved to {fv_scale} from {source}, but it must be positive; \
+             lower --scale (currently {score_scale}) so round(8128 / --scale) is at least 1, \
+             or set a positive --fv-scale explicitly"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "gpu")]
@@ -150,25 +219,193 @@ fn parse_effect_bucket_config(
 }
 
 #[cfg(any(feature = "gpu", test))]
+pub(crate) fn is_forward_only(cli: &Cli) -> bool {
+    cli.eval_only || cli.rescore_input.is_some()
+}
+
+/// Rescoring takes the record count and the sidecar identity from the input's file size, so a
+/// compressed PSV must be decompressed (`zstd -d`) first.
+#[cfg(any(feature = "gpu", test))]
+fn reject_compressed_rescore_input(
+    input: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if nnue_train::zstd_psv::is_zstd_path(input) {
+        return Err(format!(
+            "--rescore-input requires uncompressed PSV; decompress {} with `zstd -d` first",
+            input.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Resolve the rescore input once and reject a known HCPE target before sidecar handling.
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn canonicalize_rescore_input(
+    input: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let canonical = input.canonicalize().map_err(|e| {
+        format!(
+            "failed to canonicalize --rescore-input {}: {e}",
+            input.display()
+        )
+    })?;
+    if nnue_train::dataloader::is_hcpe_path(&canonical) {
+        return Err(format!(
+            "--rescore-input requires PSV, not HCPE: {}",
+            canonical.display()
+        )
+        .into());
+    }
+    reject_compressed_rescore_input(&canonical)?;
+    Ok(canonical)
+}
+
+/// `--rescore-input` の flag 整合を検証する。リスコアの不変条件は「全行・原順序・
+/// 無フィルタ・strict fp32」なので、行を落とす / score を変える / 数値精度を変える
+/// flag との併用は silent に無視せず明示 reject する (`--eval-only` と同じ検証方針)。
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn validate_rescore_cli(
+    cli: &Cli,
+    layerstack: &LayerstackArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if cli.rescore_input.is_none() {
+        for (name, given) in [
+            ("--rescore-output", cli.rescore_output.is_some()),
+            ("--rescore-score-scale", cli.rescore_score_scale.is_some()),
+        ] {
+            if given {
+                return Err(format!("{name} is only used with --rescore-input").into());
+            }
+        }
+        return Ok(());
+    }
+    if let Some(input) = &cli.rescore_input
+        && nnue_train::dataloader::is_hcpe_path(input)
+    {
+        return Err(format!(
+            "--rescore-input requires PSV, not HCPE: {}",
+            input.display()
+        )
+        .into());
+    }
+    if let Some(input) = &cli.rescore_input {
+        reject_compressed_rescore_input(input)?;
+    }
+    if cli.eval_only {
+        return Err("--rescore-input and --eval-only are mutually exclusive".into());
+    }
+    if cli.init_from.is_none() && cli.resume.is_none() {
+        return Err(
+            "--rescore-input requires --init-from (.bin) or --resume (.ckpt) — the weights \
+             that produce the score labels"
+                .into(),
+        );
+    }
+    if cli.rescore_output.is_none() {
+        return Err("--rescore-input requires --rescore-output (the sidecar directory)".into());
+    }
+    if cli.rescore_score_scale.is_none() {
+        return Err(
+            "--rescore-input requires an explicit --rescore-score-scale (no default: pass the \
+             nnue2score value the net generation was trained with, e.g. 1200 for the n2s1200 \
+             generation)"
+                .into(),
+        );
+    }
+    if !cli.data.is_empty() || cli.test_data.is_some() || cli.test_tail_positions.is_some() {
+        return Err(
+            "--rescore-input cannot be combined with --data / --test-data / \
+             --test-tail-positions (rescore reads every record of --rescore-input in order, \
+             with no training-side filtering)"
+                .into(),
+        );
+    }
+    if cli.score_drop_abs.is_some() || cli.score_clamp_abs.is_some() {
+        return Err(
+            "--rescore-input cannot be combined with --score-drop-abs / --score-clamp-abs; \
+             the sidecar must cover every record and input scores are not read"
+                .into(),
+        );
+    }
+    if cli.threat_ablate.is_some() || cli.threat_norm_dump {
+        return Err(
+            "--rescore-input cannot be combined with --threat-ablate / --threat-norm-dump".into(),
+        );
+    }
+    if cli.batch_size < 16 {
+        return Err(format!(
+            "--rescore-input requires --batch-size >= 16 (got {}); the loader pads the \
+             final chunk to a multiple of 16 and the chunk size must cover at least one \
+             padded tile",
+            cli.batch_size
+        )
+        .into());
+    }
+    if cli.ft_fp16
+        || layerstack.ft_fp16_out
+        || cli.fp16_opt_state
+        || cli.all_optim
+        || layerstack.tf32
+    {
+        return Err(
+            "--rescore-input cannot be combined with --tf32 / --ft-fp16 / --ft-fp16-out / \
+             --fp16-opt-state / --all-optim; rescore labels are produced with the strict \
+             FP32 forward path"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn validate_bucket_mode(
     args: &LayerstackArgs,
 ) -> Result<BucketMode, Box<dyn std::error::Error>> {
-    match args.bucket_mode.as_str() {
-        "progress8kpabs" => {
-            if !(2..=MAX_LAYERSTACK_BUCKETS).contains(&args.num_buckets) {
+    if args.bucket_mode == "spec" {
+        if !(2..=MAX_LAYERSTACK_BUCKETS).contains(&args.num_buckets()) {
+            return Err(format!(
+                "--num-buckets must be in [2, {MAX_LAYERSTACK_BUCKETS}] for spec (got {})",
+                args.num_buckets()
+            )
+            .into());
+        }
+        let spec = args
+            .bucket_spec
+            .ok_or("--bucket-mode spec requires --bucket-spec")?;
+        if args.progress_coeff.is_some() {
+            return Err("--progress-coeff is not used with --bucket-mode spec".into());
+        }
+        if args.num_buckets() != spec.num_buckets() {
+            return Err("--num-buckets does not match --bucket-spec".into());
+        }
+        return Ok(BucketMode::Spec(spec));
+    }
+    if args.bucket_spec.is_some() {
+        return Err("--bucket-spec requires --bucket-mode spec".into());
+    }
+    let (mode, warning) = BucketMode::parse_cli(&args.bucket_mode)?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    match mode {
+        BucketMode::ProgressKpAbs | BucketMode::ProgressKpAbsQ16 => {
+            if !(1..=MAX_LAYERSTACK_BUCKETS).contains(&args.num_buckets()) {
                 return Err(format!(
-                    "--num-buckets must be in [2, {MAX_LAYERSTACK_BUCKETS}] for progress8kpabs (got {}); larger N requires the per-bucket weight backward kernels to be generalised",
-                    args.num_buckets
+                    "--num-buckets must be in [1, {MAX_LAYERSTACK_BUCKETS}] for {} (got {})",
+                    mode.canonical_name(),
+                    args.num_buckets()
                 )
                 .into());
             }
-            Ok(BucketMode::Progress8KpAbs)
+            Ok(mode)
         }
-        "kingrank9" => {
-            if args.num_buckets != KINGRANK9_NUM_BUCKETS {
+        BucketMode::Spec(_) => unreachable!("spec handled above"),
+        BucketMode::KingRank9 => {
+            if args.num_buckets() != KINGRANK9_NUM_BUCKETS {
                 return Err(format!(
                     "--num-buckets must be {KINGRANK9_NUM_BUCKETS} when --bucket-mode kingrank9 is used (got {}); KingRank9 has a fixed 3x3 bucket layout",
-                    args.num_buckets,
+                    args.num_buckets(),
                 )
                 .into());
             }
@@ -179,10 +416,6 @@ pub(crate) fn validate_bucket_mode(
             }
             Ok(BucketMode::KingRank9)
         }
-        other => Err(format!(
-            "--bucket-mode '{other}' is unknown (expected 'progress8kpabs' or 'kingrank9')"
-        )
-        .into()),
     }
 }
 
@@ -193,10 +426,7 @@ pub(crate) fn validate_output_format(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if output_format == OutputFormatArg::Yaneuraou && !matches!(bucket_mode, BucketMode::KingRank9)
     {
-        return Err(
-            "--output-format yaneuraou requires LayerStack --bucket-mode kingrank9; progress8kpabs routing is not representable in YaneuraOu SFNN"
-                .into(),
-        );
+        return Err("--output-format yaneuraou requires LayerStack --bucket-mode kingrank9".into());
     }
     Ok(())
 }
@@ -224,6 +454,7 @@ fn validate_shared_cli(
     ft_fp16_out_raw: bool,
     tf32_raw: bool,
 ) -> Result<SharedCliValidation, Box<dyn std::error::Error>> {
+    cli.validate_score_sources()?;
     let feature_set = FeatureSet::from_canonical_name(&cli.feature_set)
         .ok_or_else(|| -> Box<dyn std::error::Error> {
             let names: Vec<&str> = FeatureSet::ALL
@@ -241,10 +472,16 @@ fn validate_shared_cli(
 
     let optimizer = OptimizerKind::parse(&cli.optimizer).ok_or_else(|| {
         format!(
-            "--optimizer '{}' is not a known optimizer (expected one of: ranger, radam, adamw)",
+            "--optimizer '{}' is not a known optimizer (expected one of: ranger, radam, adamw, sgd)",
             cli.optimizer
         )
     })?;
+    if cli.adam_bias_correction && optimizer != OptimizerKind::AdamW {
+        return Err("--adam-bias-correction requires --optimizer adamw".into());
+    }
+    if cli.transfer_radam_momentum && optimizer != OptimizerKind::Sgd {
+        return Err("--transfer-radam-momentum requires --optimizer sgd".into());
+    }
     // `--ft-fp16-out` は weight FP16 path の上に積む拡張なので `--ft-fp16` を要求する。
     if ft_fp16_out_missing_ft_fp16(ft_fp16_out_raw, cli.ft_fp16, cli.all_optim) {
         return Err(
@@ -260,6 +497,11 @@ fn validate_shared_cli(
     if !cli.lr_gamma.is_finite() || cli.lr_gamma <= 0.0 {
         return Err(format!("--lr-gamma must be finite and > 0 (got {})", cli.lr_gamma).into());
     }
+    if let Some(mult) = cli.l1_lr_mult
+        && (!mult.is_finite() || mult < 0.0)
+    {
+        return Err(format!("--l1-lr-mult must be finite and >= 0 (got {mult})").into());
+    }
     if !cli.weight_decay.is_finite() || cli.weight_decay < 0.0 {
         return Err(format!(
             "--weight-decay must be finite and >= 0 (got {})",
@@ -267,10 +509,10 @@ fn validate_shared_cli(
         )
         .into());
     }
-    if !cli.batch_size.is_multiple_of(16) {
+    if !cli.batch_size.is_multiple_of(TILED_BATCH_ALIGNMENT) {
         return Err(format!(
-            "--batch-size must be a multiple of 16 (got {}); tiled dense matmul kernels \
-             require b % 16 == 0 (block_dim=256 × grid_dim=b/16)",
+            "--batch-size must be a multiple of {TILED_BATCH_ALIGNMENT} (got {}); tiled dense \
+             matmul kernels require b % {TILED_BATCH_ALIGNMENT} == 0",
             cli.batch_size
         )
         .into());
@@ -302,17 +544,101 @@ fn validate_shared_cli(
     })
 }
 
+#[cfg(any(feature = "gpu", test))]
+fn lock_sgd_transfer_destination(
+    output: &Path,
+    net_id: &str,
+) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let filename_prefix = format!("{net_id}-");
+    let namespace = output.join(&filename_prefix);
+    let prefix = namespace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid --net-id")?
+        .to_lowercase();
+    let directory = namespace.parent().ok_or("invalid --output")?;
+    std::fs::create_dir_all(directory)?;
+    let lock_path = directory.join(format!(".{prefix}sgd-transfer.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.try_lock().map_err(|error| {
+        format!(
+            "cannot lock SGD transfer destination {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    let latest_namespace = validate_checkpoint_net_id(output, net_id, true)
+        .is_ok()
+        .then(|| output.join(LATEST_CHECKPOINTS_DIR).join(&filename_prefix));
+    let latest_directory = latest_namespace.as_deref().and_then(Path::parent);
+    for (directory, latest) in
+        std::iter::once((directory, false)).chain(latest_directory.map(|path| (path, true)))
+    {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(e)
+                if latest
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let Some((sb, extension)) = name
+                .strip_prefix(&prefix)
+                .and_then(|suffix| suffix.split_once('.'))
+            else {
+                continue;
+            };
+            let matches = if latest {
+                extension == "ckpt" && sb.bytes().all(|byte| byte.is_ascii_digit())
+            } else {
+                matches!(extension, "bin" | "ckpt" | "loader.json")
+            };
+            if matches && sb.parse::<usize>().is_ok() {
+                return Err(format!(
+                    "--transfer-radam-momentum starts at superbatch 1 and would reuse checkpoint names in {}; select a different --output or --net-id",
+                    directory.display()
+                ).into());
+            }
+        }
+    }
+    Ok(lock)
+}
+
 #[cfg(feature = "gpu")]
-pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn run_training(
+    cli: &Cli,
+    layerstack_head: Option<nnue_format::LayerStackHead>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(cli.arch, ArchCommand::Simple(_)) && (cli.freeze_ft || cli.init_ft_only) {
+        return Err("--freeze-ft and --init-ft-only require layerstack".into());
+    }
     // アーキ種別で host pipeline を分岐する。Simple は別 driver
     // ([`run_simple_training`]) で受け、LayerStack 側はそのまま既存の flow を継続する。
     let layerstack = match &cli.arch {
         ArchCommand::LayerStack(args) => args,
         ArchCommand::Simple(args) => return run_simple_training(cli, args),
+        ArchCommand::BuildInfo => {
+            return Err("build-info does not run training".into());
+        }
         ArchCommand::BenchPos(_) => {
             return Err("bench-pos must be dispatched before run_training".into());
         }
-        #[cfg(any(feature = "native-cuda", feature = "native-cuda-host"))]
+        ArchCommand::LoaderDigest(_) => {
+            return Err("loader-digest must be dispatched before run_training".into());
+        }
+        #[cfg(any(feature = "oxide-parity", feature = "native"))]
         ArchCommand::NativeBench(_) => {
             return Err("native-bench must be dispatched before training".into());
         }
@@ -321,7 +647,7 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
     // --data は通常学習と --eval-only --test-tail-positions では必須だが、
     // --threat-norm-dump と --eval-only --test-data は学習データを読まないので任意。
     // 必須経路では参照点で明示 error にする (None のまま誤って学習に進ませない)。
-    let data = cli.data.as_ref();
+    let data = (!cli.data.is_empty()).then_some(cli.data.as_slice());
 
     if (cli.threat_ablate.is_some() || cli.threat_norm_dump) && cli.init_from.is_none() {
         return Err(
@@ -333,10 +659,25 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
     if cli.eval_only && cli.init_from.is_none() && cli.resume.is_none() {
         return Err("--eval-only requires --init-from or --resume (weights to evaluate)".into());
     }
+    if layerstack.qat_warmup_steps.is_some()
+        && !(is_forward_only(cli) && cli.resume.is_some())
+        && (layerstack.qat == Some(crate::qat::QatMode::Off)
+            || (cli.resume.is_none() && layerstack.qat.is_none()))
+    {
+        return Err("--qat-warmup-steps requires --qat dense".into());
+    }
+    validate_rescore_cli(cli, layerstack)?;
 
     let shared = validate_shared_cli(cli, layerstack.ft_fp16_out, layerstack.tf32)?;
     let feature_set = shared.feature_set;
+    let (teacher_shuffle_buffer_mib, teacher_shuffle) = resolve_teacher_shuffle(cli);
 
+    let head = layerstack_head.ok_or("a LayerStack head is required")?;
+    if head == nnue_format::LayerStackHead::DenseConcat
+        && cli.output_format == OutputFormatArg::Yaneuraou
+    {
+        return Err("DenseConcat cannot be converted to YaneuraOu SFNN".into());
+    }
     // Threat profile の解決。`off` は base と bit-identical (None)。
     let threat_profile = match layerstack.threat_profile.as_str() {
         "off" => None,
@@ -404,6 +745,21 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
             unreachable!("effect bucket and threat are rejected before spec construction")
         }
     };
+    let feature_set = if let Some(width) = layerstack.threat_width {
+        if threat_profile.is_none()
+            || width == 0
+            || !width.is_multiple_of(2)
+            || width > layerstack.ft_out
+        {
+            return Err(
+                "--threat-width requires Threat features and a positive even width <= --ft-out"
+                    .into(),
+            );
+        }
+        feature_set.with_threat_width(width)
+    } else {
+        feature_set
+    };
     let feature_set = if cli.ft_factorize_enabled() {
         if cli.init_from.is_some() {
             println!(
@@ -426,18 +782,24 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
         feature_set
     };
 
+    validate_ft_row_lr_mults(cli, layerstack, feature_set)?;
     let bucket_mode = validate_bucket_mode(layerstack)?;
     validate_output_format(cli.output_format, bucket_mode)?;
-    // per-group override flags は wd / lr_mult とも (指定時) finite かつ >= 0。lr_mult=0
-    // はその group の radam 更新を無効化する opt-in (clamp と norm loss apply は lr_mult
-    // 非依存に掛かる)、bias wd=0 と同様に許容する。
-    for (name, v) in per_group_optim_flags(cli) {
-        if let Some(v) = v
-            && (!v.is_finite() || v < 0.0)
-        {
-            return Err(format!("{name} must be finite and >= 0 (got {v})").into());
-        }
+    let midpoint_bucket = layerstack.num_buckets() / 2;
+    // 学習は progress 係数未指定を中央 bucket に縮退させるが、リスコアで同じ縮退を
+    // 許すと全行が誤 routing のラベルになる。rescore 経路のみ明示エラーにする。
+    if cli.rescore_input.is_some()
+        && bucket_mode.uses_progress_coeff()
+        && layerstack.progress_coeff.is_none()
+    {
+        return Err(format!(
+            "--rescore-input with --bucket-mode {} requires --progress-coeff \
+             (without it every position would silently fall into bucket {midpoint_bucket})",
+            bucket_mode.canonical_name()
+        )
+        .into());
     }
+    validate_nonnegative_optim_flags(per_group_optim_flags(cli))?;
     if cli.norm_loss && (!cli.norm_loss_factor.is_finite() || cli.norm_loss_factor < 0.0) {
         return Err(format!(
             "--norm-loss-factor must be finite and >= 0 (got {})",
@@ -488,22 +850,54 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
         )
         .into());
     }
+    head.validate_dimensions(layerstack.l1, layerstack.l2)?;
     std::fs::create_dir_all(&cli.output)?;
+    let _transfer_lock = cli
+        .transfer_radam_momentum
+        .then(|| lock_sgd_transfer_destination(&cli.output, &cli.net_id))
+        .transpose()?;
 
-    // progress8kpabs のみ process-global coefficient を使う。KingRank9 は玉位置から
+    // progress 系 mode のみ process-global coefficient を使う。KingRank9 は玉位置から
     // 直接求めるため file I/O も progress model 初期化も行わない。
-    if matches!(bucket_mode, BucketMode::Progress8KpAbs) {
+    let mut rescore_coeff_identity: Option<crate::rescore_driver::LoadedArtifact> = None;
+    if bucket_mode.uses_progress_coeff() {
         match &layerstack.progress_coeff {
             Some(p) => {
-                println!("[train] loading progress8kpabs coeff: {}", p.display());
-                ShogiProgressKPAbs::load_from_bin(p).map_err(
-                    |e| -> Box<dyn std::error::Error> {
-                        format!("failed to load --progress-coeff {}: {e}", p.display()).into()
-                    },
-                )?;
+                println!(
+                    "[train] loading {} coeff: {}",
+                    bucket_mode.canonical_name(),
+                    p.display()
+                );
+                if cli.rescore_input.is_some() {
+                    // fingerprint の sha256 をロードに使った byte 列そのものから
+                    // 計算する (読み直すと差し替え時に hash と実体が乖離する)。
+                    // 読みと identity は同じ canonical path。
+                    let canonical = p.canonicalize().map_err(|e| {
+                        format!(
+                            "failed to canonicalize --progress-coeff {}: {e}",
+                            p.display()
+                        )
+                    })?;
+                    let bytes = std::fs::read(&canonical)?;
+                    rescore_coeff_identity =
+                        Some(crate::rescore_driver::LoadedArtifact::from_loaded_bytes(
+                            &canonical, &bytes,
+                        )?);
+                    ShogiProgressKPAbs::load_from_bytes(&bytes).map_err(
+                        |e| -> Box<dyn std::error::Error> {
+                            format!("failed to load --progress-coeff {}: {e}", p.display()).into()
+                        },
+                    )?;
+                } else {
+                    ShogiProgressKPAbs::load_from_bin(p).map_err(
+                        |e| -> Box<dyn std::error::Error> {
+                            format!("failed to load --progress-coeff {}: {e}", p.display()).into()
+                        },
+                    )?;
+                }
             }
             None => eprintln!(
-                "[train] note: --progress-coeff not given; all positions map to bucket 4 (sigmoid(0) = 0.5)"
+                "[train] note: --progress-coeff not given; all positions map to bucket {midpoint_bucket} (sigmoid(0) = 0.5)"
             ),
         }
     }
@@ -523,9 +917,12 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
             layerstack.ft_out,
             layerstack.l1,
             layerstack.l2,
-            layerstack.num_buckets,
+            layerstack.num_buckets(),
             layerstack.psqt,
         )?;
+        if weights.head != head {
+            return Err("input network head does not match --layerstack-head".into());
+        }
         crate::threat_ablate::norm_dump(&weights, layerstack.ft_out);
         return Ok(());
     }
@@ -562,7 +959,7 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
     // domain、PSQT も同 scale で寄与する)、無効時は `scale` (= sigmoid 経路の cp → logit
     // 変換係数)。
     let psqt_init_vec: Option<Vec<f32>> = if layerstack.psqt {
-        let n = feature_set.ft_in() * layerstack.num_buckets;
+        let n = feature_set.ft_in() * layerstack.num_buckets();
         let vec = match layerstack.psqt_init {
             PsqtInit::Zeroed => vec![0.0_f32; n],
             PsqtInit::Material => {
@@ -586,7 +983,7 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
                 }
                 shogi_features::psqt_material_values(
                     &feature_set,
-                    layerstack.num_buckets,
+                    layerstack.num_buckets(),
                     out_scaling,
                 )
             }
@@ -607,45 +1004,52 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
     };
 
     let init_spec = build_layerstack_init_spec(cli);
-    // optimizer の param-group (ft / dense / bias) ごとの weight_decay と lr_mult を
-    // CLI から resolve する。per-group flag 未指定の group は大域 --weight-decay と
-    // lr_mult=1.0 にフォールバック → 全 flag 未指定なら従来挙動と bit-identical。
-    let optim_groups = OptimGroupConfig::resolve(
-        cli.weight_decay,
-        cli.ft_weight_decay,
-        cli.dense_weight_decay,
-        cli.bias_weight_decay,
-        cli.ft_lr_mult,
-        cli.dense_lr_mult,
-        cli.bias_lr_mult,
-    );
+    let optim_groups = resolve_layerstack_optim_groups(cli);
     let per_group_recorded = per_group_optim_overridden(cli);
+    for (name, value) in ft_row_lr_flags(cli) {
+        if let Some(value) = value {
+            println!("[train] {name}={value}");
+        }
+    }
     if per_group_recorded {
         println!(
-            "[train] per-group optim: ft(wd={}, lr_mult={}) dense(wd={}, lr_mult={}) \
+            "[train] per-group optim: ft(wd={}, lr_mult={}) l1(lr_mult={}) dense(wd={}, lr_mult={}) \
              bias(wd={}, lr_mult={})",
             optim_groups.ft.weight_decay,
             optim_groups.ft.lr_mult,
+            optim_groups
+                .effective(crate::optim_groups::OptimGroupKind::L1, 1.0)
+                .1,
             optim_groups.dense.weight_decay,
             optim_groups.dense.lr_mult,
             optim_groups.bias.weight_decay,
             optim_groups.bias.lr_mult,
         );
     }
-    // workspace を batch_size 分で確保 (partial 末尾 batch は grow-only で対応)。
-    let mut trainer = GpuTrainer::new(
+    // --eval-only と --rescore-input は forward (+ eval-only は loss) しか使わない
+    // ため、optimizer state と backward workspace を確保しない forward-only trainer
+    // で構築する (同一 batch size でも device memory が学習構成より大幅に小さく、
+    // 12GB 級 GPU で大 batch が通る)。
+    let construct = if is_forward_only(cli) {
+        GpuTrainer::new_forward_only
+    } else {
+        GpuTrainer::new
+    };
+    let mut trainer = construct(
         &ctx,
         cli.batch_size,
         layerstack.ft_out,
         layerstack.l1,
         layerstack.l2,
-        layerstack.num_buckets,
+        head,
+        layerstack.num_buckets(),
         bucket_mode,
         PrecisionFlags {
             tf32,
             ft_fp16,
             ft_fp16_out,
             fp16_opt_state,
+            ft_state_host: layerstack.ft_state_host,
         },
         feature_set,
         shared.optimizer,
@@ -672,30 +1076,78 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
             e
         }
     })?;
+    trainer.wdl_ignore_draws = cli.wdl_ignore_draws;
+    #[cfg(feature = "native")]
+    if !cli.precision_steps.is_empty() {
+        trainer.configure_precision_diagnostic(
+            &ctx,
+            cli.precision_steps.clone(),
+            cli.precision_samples,
+            cli.precision_seed,
+        )?;
+    }
+    trainer.set_freeze_ft(cli.freeze_ft);
     if layerstack.stack_shared_delta {
         trainer.enable_stack_shared_delta()?;
     }
     // resume / init-from の処理 → 開始 superbatch と (resume なら) 親 run id /
     // 保存済 LR horizon を決める。
-    let (resumed_superbatch, resume_parent_id, resumed_lr_horizon): (
+    // rescore の fingerprint 用に、ロード時点で固定した artifact identity。
+    let mut rescore_net_identity: Option<crate::rescore_driver::LoadedArtifact> = None;
+    trainer.adam_bias_correction = cli.adam_bias_correction;
+    let (resumed_superbatch, resume_producer, resumed_lr_horizon): (
         Option<usize>,
-        Option<String>,
+        Option<crate::ckpt::ResumeProducer>,
         Option<usize>,
     ) = if let Some(init) = &cli.init_from {
         println!(
             "[train] injecting pretrained weights from {} (optimizer state reset)",
             init.display()
         );
-        let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
-        let mut weights = LayerStackWeights::load_quantised_with_psqt(
-            &mut reader,
-            feature_set,
-            layerstack.ft_out,
-            layerstack.l1,
-            layerstack.l2,
-            layerstack.num_buckets,
-            layerstack.psqt,
-        )?;
+        // rescore は fingerprint に「ロードに使った byte 列そのもの」の sha256 を
+        // 書くため、file を一括で読んでから同じ buffer で parse する。学習経路は
+        // 従来どおり streaming (数百 MB を余分に保持しない)。
+        let mut weights = if cli.init_ft_only {
+            load_ft_source(
+                init,
+                feature_set,
+                layerstack.ft_out,
+                layerstack
+                    .psqt
+                    .then_some((bucket_mode, layerstack.num_buckets())),
+            )?
+        } else if cli.rescore_input.is_some() {
+            // hash とロードの対象を同じ実体にするため、canonical path に解決して
+            // から読む (symlink 差し替えで両者が乖離しないように)。
+            let canonical = init.canonicalize().map_err(|e| {
+                format!("failed to canonicalize --init-from {}: {e}", init.display())
+            })?;
+            let bytes = std::fs::read(&canonical)?;
+            rescore_net_identity = Some(crate::rescore_driver::LoadedArtifact::from_loaded_bytes(
+                &canonical, &bytes,
+            )?);
+            let mut reader = std::io::Cursor::new(&bytes[..]);
+            LayerStackWeights::load_quantised_with_psqt(
+                &mut reader,
+                feature_set,
+                layerstack.ft_out,
+                layerstack.l1,
+                layerstack.l2,
+                layerstack.num_buckets(),
+                layerstack.psqt,
+            )?
+        } else {
+            let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
+            LayerStackWeights::load_quantised_with_psqt(
+                &mut reader,
+                feature_set,
+                layerstack.ft_out,
+                layerstack.l1,
+                layerstack.l2,
+                layerstack.num_buckets(),
+                layerstack.psqt,
+            )?
+        };
         if let Some(spec) = cli.threat_ablate.as_deref() {
             let stats = crate::threat_ablate::apply(&mut weights, layerstack.ft_out, spec)
                 .map_err(std::io::Error::other)?;
@@ -706,32 +1158,88 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
                 weights.feature_set.threat_dims(),
             );
         }
-        trainer.load_layerstack_weights(&weights)?;
+        if cli.init_ft_only {
+            trainer.load_ft_weights(&weights)?;
+        } else {
+            trainer.load_layerstack_weights(&weights)?;
+        }
         (None, None, None)
     } else if let Some(ckpt) = &cli.resume {
-        let (sb, parent_id, lr_horizon) = trainer.load_raw_checkpoint(ckpt)?;
-        println!(
-            "[train] resuming from {} at superbatch {}",
-            ckpt.display(),
-            sb + 1
-        );
-        if parent_id.is_none() {
+        // rescore は .ckpt (数 GB 級) を stream hash → 直後にロード → stat 等値の
+        // 検証で identity を固定する (hash とロードの間の差し替えを検出可能にする)。
+        // hash とロードは同じ canonical path を使う (symlink 差し替えで「hash した
+        // 物」と「読んだ物」が乖離しないように)。
+        let ckpt = if cli.rescore_input.is_some() {
+            let canonical = ckpt
+                .canonicalize()
+                .map_err(|e| format!("failed to canonicalize --resume {}: {e}", ckpt.display()))?;
+            rescore_net_identity = Some(crate::rescore_driver::LoadedArtifact::hash_file(
+                &canonical,
+            )?);
+            canonical
+        } else {
+            ckpt.clone()
+        };
+        let (sb, producer, lr_horizon) =
+            trainer.load_raw_checkpoint(&ckpt, cli.transfer_radam_momentum)?;
+        if let Some(identity) = &rescore_net_identity {
+            identity.verify_unchanged("--resume checkpoint")?;
+        }
+        if cli.transfer_radam_momentum {
+            println!(
+                "[train] starting SGD from RAdam weights and momentum in {} (source superbatch {sb})",
+                ckpt.display(),
+            );
+        } else {
+            println!(
+                "[train] resuming from {} at superbatch {}",
+                ckpt.display(),
+                sb + 1
+            );
+        }
+        if producer.run_id.is_none() {
             println!(
                 "[train] note: {} predates producer run id embedding; \
                  experiment.json lineage.parent_id will be omitted",
                 ckpt.display()
             );
         }
-        (Some(sb), parent_id, lr_horizon)
+        (Some(sb), Some(producer), lr_horizon)
     } else {
         (None, None, None)
     };
 
+    trainer.configure_qat(layerstack.qat)?;
+    trainer.qat_warmup_steps = crate::qat::resolve_warmup(
+        layerstack.qat_warmup_steps,
+        trainer.qat_warmup_steps,
+        trainer.qat_mode,
+        cli.resume.is_some() && !cli.transfer_radam_momentum,
+        is_forward_only(cli),
+    )?;
+    if let Some(steps) = trainer.qat_warmup_steps {
+        println!(
+            "[train] QAT warmup: {steps} optimizer updates; active={}",
+            trainer.qat_active()
+        );
+    }
+    if trainer.qat_mode != crate::qat::QatMode::Off && cli.rescore_input.is_some() {
+        return Err("--rescore-input does not support dense QAT; use --qat off".into());
+    }
+    println!(
+        "[train] dense QAT={} (dense weights/biases and activations)",
+        trainer.qat_mode.name()
+    );
+
     // start_superbatch の決定 + 範囲チェック (1 <= start <= --superbatches)。
-    let start_superbatch = shared.start_superbatch(cli, resumed_superbatch)?;
-    // eval-only は学習しないので train-range 制約を課さない。これを課すと最終
-    // checkpoint (start = saved_sb + 1 > --superbatches) を --resume で評価できない。
-    if start_superbatch > cli.superbatches && !cli.eval_only {
+    let start_superbatch = shared.start_superbatch(
+        cli,
+        resumed_superbatch.filter(|_| !cli.transfer_radam_momentum),
+    )?;
+    // 学習しない経路には train-range 制約を課さない。これを課すと最終
+    // checkpoint (start = saved_sb + 1 > --superbatches) を --resume で評価 /
+    // リスコアできない。
+    if start_superbatch > cli.superbatches && !is_forward_only(cli) {
         return Err(format!(
             "--start-superbatch {start_superbatch} > --superbatches {} (nothing to train); pass a larger --superbatches or a smaller start",
             cli.superbatches
@@ -744,9 +1252,15 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
         );
     }
 
-    let lr_scheduler = build_lr_scheduler(cli, resumed_lr_horizon)?;
+    let lr_scheduler =
+        build_layerstack_lr_scheduler(cli, resumed_lr_horizon, trainer.lr_total_steps)?;
     let wdl_scheduler = build_wdl_scheduler(cli)?;
     let cfg = TrainingConfig {
+        control_file: cli.control_file.clone(),
+        resume_checkpoint: cli.resume.clone().filter(|_| !cli.transfer_radam_momentum),
+        resume_superbatch_override: cli.start_superbatch.is_some(),
+        resume_input: cli.resume_input.into(),
+        progress_coeff: layerstack.progress_coeff.clone(),
         net_id: cli.net_id.clone(),
         feature_set,
         output_dir: cli.output.clone(),
@@ -755,18 +1269,29 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
         batches_per_superbatch: cli.batches_per_superbatch,
         batch_size: cli.batch_size,
         save_rate: cli.save_rate,
+        latest_checkpoint_rate: cli.latest_checkpoint_rate,
         fv_scale,
         output_format: cli.output_format.into(),
         keep_raw_checkpoints: cli.keep_checkpoints,
         loss,
+        validation_wdl: cli.validation_wdl,
+        wdl_jitter: cli.wdl_jitter(),
         score_drop_abs: cli.score_drop_abs,
+        sampling: cli.sampling(),
         score_clamp_abs: cli.score_clamp_abs,
+        score_source: cli.score_source().map(ScoreSource::to_path_buf),
+        mix_sources: cli.mix_sources(),
+        mix_seed: cli.mix_seed,
+        tree_sample_eval_only: cli.tree_sample_eval_only,
+        teacher_shuffle_buffer_mib,
+        teacher_shuffle,
+        teacher_shuffle_seed: cli.teacher_shuffle_seed,
         threads: cli.threads,
         test_data: cli.test_data.clone(),
         test_positions: cli.test_positions,
         test_tail_positions: cli.test_tail_positions,
         compute_bucket: true,
-        num_buckets: layerstack.num_buckets,
+        num_buckets: layerstack.num_buckets(),
         monitor_fp16_clamps: cli.monitor_fp16_clamps,
         monitor_active_features: cli.monitor_active_features,
     };
@@ -776,28 +1301,84 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
     // 以降は optimizer (mirror) または step 末の fold (comb) が維持する。
     trainer.sync_ft_forward_weights()?;
 
-    if cli.eval_only {
-        // 通常学習は trainer::run 内の cfg.validate() が held-out 数を検証するが、
-        // eval-only はそこへ到達せず HeldoutSet::load を直接呼ぶため、ここで等価の
-        // 下限を弾く (test_positions==0 は 1 batch に切上げられ無言で縮退する)。
-        // cfg.validate() 丸ごとは呼べない: eval-only では resume 由来の
-        // start_superbatch が --superbatches を超えていても正当なため。
-        // score_clamp_abs は CLI parser (i16 + range 1..) が値域を保証する。
-        if cfg.test_positions == 0 {
-            return Err("--eval-only requires --test-positions >= 1 (held-out batch count)".into());
-        }
-        let wdl_lambda = wdl_scheduler.blend(0, cfg.end_superbatch, cfg.end_superbatch);
+    if let Some(rescore_input) = &cli.rescore_input {
+        // flag 整合は validate_rescore_cli で検証済み。ここでは解決済みの値と
+        // ロード時に固定した identity を driver へ渡すだけ。入力 PSV も一度だけ
+        // canonical に解決し、fingerprint / loader / 最終検証の全消費を同じ実体に
+        // 揃える (worker が chunk ごとに open する path も canonical になる)。
+        let rescore_input = canonicalize_rescore_input(rescore_input)?;
+        let weights_source = if cli.init_from.is_some() {
+            "init-from-bin"
+        } else {
+            "resume-ckpt"
+        };
+        let ft_factorize = if feature_set.ft_factorize() {
+            match feature_set.ft_factorize_mode() {
+                shogi_features::FtFactorizeMode::Base => "base",
+                shogi_features::FtFactorizeMode::PoolEffectBuckets => "pool-effect-buckets",
+                shogi_features::FtFactorizeMode::PerEffectBucket => "per-effect-bucket",
+            }
+        } else {
+            "off"
+        };
+        let rescore_cfg = crate::rescore_driver::RescoreConfig {
+            input: &rescore_input,
+            output_dir: cli
+                .rescore_output
+                .as_deref()
+                .ok_or("--rescore-input requires --rescore-output")?,
+            score_scale: cli
+                .rescore_score_scale
+                .ok_or("--rescore-input requires --rescore-score-scale")?,
+            score_clip: cli.rescore_score_clip,
+            batch_size: cli.batch_size,
+            feature_set,
+            bucket_mode,
+            num_buckets: layerstack.num_buckets(),
+            net: rescore_net_identity.ok_or("--rescore-input requires --init-from or --resume")?,
+            weights_source,
+            arch: layerstack_architecture(
+                layerstack.ft_out,
+                layerstack.l1,
+                layerstack.l2,
+                layerstack.num_buckets(),
+                head,
+            ),
+            threat_profile: layerstack.threat_profile.clone(),
+            effect_bucket: layerstack.effect_bucket_config.clone(),
+            ft_factorize,
+            psqt: layerstack.psqt,
+            stack_shared_delta: layerstack.stack_shared_delta,
+            progress_coeff: rescore_coeff_identity,
+        };
+        return crate::rescore_driver::run_rescore(&mut trainer, &rescore_cfg);
+    }
+
+    let Some(lr_scheduler) = lr_scheduler else {
+        // eval-only は resume の位置が --superbatches を超えていても評価できる。
+        cfg.validate_test_positions()?;
+        let wdl_lambda = cli
+            .validation_wdl
+            .unwrap_or_else(|| wdl_scheduler.blend(0, cfg.end_superbatch, cfg.end_superbatch));
         let set = match (&cfg.test_data, cfg.test_tail_positions) {
-            (Some(test_path), None) => nnue_train::validation::HeldoutSet::load(
-                test_path,
-                cfg.batch_size,
-                cfg.score_drop_abs,
-                cfg.score_clamp_abs,
-                cfg.test_positions,
-                &bucket_mode,
-                cfg.feature_set,
-                cfg.num_buckets,
-            )?,
+            (Some(test_path), None) => {
+                nnue_train::validation::HeldoutSet::load_from_range_with_score_sources(
+                    &[test_path],
+                    0,
+                    nnue_train::dataloader::teacher_file_bytes(test_path)?,
+                    cfg.batch_size,
+                    cfg.score_drop_abs,
+                    cfg.score_clamp_abs,
+                    cfg.test_positions,
+                    &bucket_mode,
+                    cfg.feature_set,
+                    cfg.num_buckets,
+                    nnue_train::dataloader::LabelOptions {
+                        score_source: None,
+                        tree_sample_eval_only: cfg.tree_sample_eval_only,
+                    },
+                )?
+            }
             (None, Some(n)) => {
                 if n == 0 {
                     return Err("--test-tail-positions must be >= 1".into());
@@ -805,14 +1386,15 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
                 let data = data.ok_or(
                     "--eval-only --test-tail-positions requires --data (the file whose tail is the held-out set)",
                 )?;
-                let file_size = std::fs::metadata(data)?.len();
-                let tail_bytes = n.checked_mul(PSV_RECORD_BYTES).ok_or_else(|| {
-                    std::io::Error::other("--test-tail-positions * PSV record size overflows u64")
+                let file_size = nnue_train::dataloader::teacher_data_bytes(data)?;
+                let record_bytes = nnue_train::dataloader::teacher_format(data)?.record_bytes();
+                let tail_bytes = n.checked_mul(record_bytes).ok_or_else(|| {
+                    std::io::Error::other("--test-tail-positions * record size overflows u64")
                 })?;
                 if tail_bytes >= file_size {
                     return Err("--test-tail-positions leaves no data to evaluate".into());
                 }
-                nnue_train::validation::HeldoutSet::load_from_range(
+                nnue_train::validation::HeldoutSet::load_from_range_with_score_sources(
                     data,
                     file_size - tail_bytes,
                     file_size,
@@ -823,6 +1405,10 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
                     &bucket_mode,
                     cfg.feature_set,
                     cfg.num_buckets,
+                    nnue_train::dataloader::LabelOptions {
+                        score_source: cfg.score_source.as_ref().map(ScoreSource::as_deref),
+                        tree_sample_eval_only: cfg.tree_sample_eval_only,
+                    },
                 )?
             }
             _ => {
@@ -839,28 +1425,55 @@ pub(crate) fn run_training(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> 
             report.mean_loss, report.accuracy, report.n_positions, report.n_counted,
         );
         return Ok(());
-    }
+    };
+
+    trainer.lr_total_steps = match &lr_scheduler {
+        LrSchedulerEnum::StepOneCycle(s) => Some(s.total_steps),
+        _ => None,
+    };
 
     // ここに到達 = 通常学習 (eval-only / norm-dump は上で return 済)。学習には --data が要る。
     let data = data.ok_or("training requires --data")?;
 
+    let keep_bucket = cfg.sampling.prepare_keep_bucket()?;
+    let sampling_params = SamplingParams::with_prepared_keep_bucket(
+        cfg.tree_sample_eval_only,
+        cfg.sampling.clone(),
+        keep_bucket.as_ref(),
+    );
     let mut experiment = build_experiment_logger(
         cli,
+        sampling_params,
         layerstack,
+        head,
+        trainer.qat_mode,
+        trainer.qat_warmup_steps,
+        bucket_mode,
         feature_set,
         start_superbatch,
         resumed_superbatch,
-        resume_parent_id,
+        resume_producer,
         data,
-        lr_scheduler.to_string(),
+        teacher_shuffle_buffer_mib,
+        teacher_shuffle,
+        &lr_scheduler,
         fv_scale,
     );
     println!("[train] experiment log: {}", experiment.path().display());
+    if let Some(decay) = cli.l1_shared_weight_decay {
+        println!("[train] l1_shared_weight_decay={decay}");
+    }
+    if cli.adam_bias_correction {
+        println!("[train] adam_bias_correction=true");
+    }
+    if let Some(mult) = cli.l1_lr_mult {
+        println!("[train] l1_lr_mult={mult}");
+    }
 
-    let result = nnue_train::trainer::run(
+    let result = nnue_train::trainer::run_with_prepared_keep_bucket(
         &mut trainer,
         data,
-        &bucket_mode,
+        (&bucket_mode, keep_bucket),
         &lr_scheduler,
         &wdl_scheduler,
         &cfg,
@@ -896,8 +1509,16 @@ pub(crate) fn layerstack_architecture(
     l1_out: usize,
     l2_out: usize,
     num_buckets: usize,
+    head: nnue_format::LayerStackHead,
 ) -> String {
-    format!("LayerStack-{ft_out}-{l1_out}-{l2_out}-{num_buckets}bucket")
+    match head {
+        nnue_format::LayerStackHead::SplitSkip => {
+            format!("LayerStack-{ft_out}-{l1_out}-{l2_out}-{num_buckets}bucket")
+        }
+        nnue_format::LayerStackHead::DenseConcat => {
+            format!("LayerStacks-DenseConcat {ft_out}-{l1_out}-{l2_out} ({num_buckets} buckets)")
+        }
+    }
 }
 
 /// `--lr-schedule` と関連 flag から runtime LR scheduler を構築する。`--lr` /
@@ -918,8 +1539,23 @@ pub(crate) fn build_lr_scheduler(
     cli: &Cli,
     resumed_horizon: Option<usize>,
 ) -> Result<LrSchedulerEnum, Box<dyn std::error::Error>> {
+    build_lr_scheduler_with_steps(cli, resumed_horizon, cli.lr_total_steps)
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn build_lr_scheduler_with_steps(
+    cli: &Cli,
+    resumed_horizon: Option<usize>,
+    total_steps: Option<u64>,
+) -> Result<LrSchedulerEnum, Box<dyn std::error::Error>> {
     use nnue_train::schedule::*;
 
+    if total_steps.is_some() && cli.lr_schedule != LrScheduleArg::OneCycle {
+        return Err("--lr-total-steps requires --lr-schedule one-cycle".into());
+    }
+    if total_steps == Some(0) {
+        return Err("--lr-total-steps must be positive".into());
+    }
     let lr = cli.lr;
     // linear / cosine / exponential の減衰終端 superbatch。優先順位は explicit
     // --lr-final-superbatch > resume した保存 horizon > --superbatches。horizon を
@@ -990,16 +1626,24 @@ pub(crate) fn build_lr_scheduler(
                 )
                 .into());
             }
-            // one-cycle は専用の horizon flag を持たないので、explicit 引数は常に
-            // None。resume した保存 horizon があればそれを、無ければ --superbatches。
-            let total = resolve_lr_horizon(None, resumed_horizon, cli.superbatches).max(1);
-            LrSchedulerEnum::OneCycle(OneCycleLR::new(
-                lr,
-                cli.lr_warmup_pct,
-                cli.lr_div_factor,
-                cli.lr_final_div_factor,
-                total,
-            ))
+            if let Some(total) = total_steps {
+                LrSchedulerEnum::StepOneCycle(StepOneCycleLR::new(
+                    lr,
+                    cli.lr_warmup_pct,
+                    cli.lr_div_factor,
+                    cli.lr_final_div_factor,
+                    total,
+                ))
+            } else {
+                let total = resolve_lr_horizon(None, resumed_horizon, cli.superbatches).max(1);
+                LrSchedulerEnum::OneCycle(OneCycleLR::new(
+                    lr,
+                    cli.lr_warmup_pct,
+                    cli.lr_div_factor,
+                    cli.lr_final_div_factor,
+                    total,
+                ))
+            }
         }
     };
 
@@ -1014,11 +1658,47 @@ pub(crate) fn build_lr_scheduler(
     }
 }
 
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn build_layerstack_lr_scheduler(
+    cli: &Cli,
+    resumed_horizon: Option<usize>,
+    saved_steps: Option<u64>,
+) -> Result<Option<LrSchedulerEnum>, Box<dyn std::error::Error>> {
+    if is_forward_only(cli) {
+        return Ok(None);
+    }
+    build_resumed_lr_scheduler(cli, resumed_horizon, saved_steps).map(Some)
+}
+
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn build_resumed_lr_scheduler(
+    cli: &Cli,
+    resumed_horizon: Option<usize>,
+    saved_steps: Option<u64>,
+) -> Result<LrSchedulerEnum, Box<dyn std::error::Error>> {
+    if let Some(saved) = saved_steps {
+        if cli.lr_schedule != LrScheduleArg::OneCycle
+            || cli.lr_total_steps.is_some_and(|n| n != saved)
+        {
+            return Err("resumed optimizer-step one-cycle requires the same --lr-total-steps and --lr-schedule one-cycle".into());
+        }
+        build_lr_scheduler_with_steps(cli, None, Some(saved))
+    } else {
+        if cli.resume.is_some() && !cli.transfer_radam_momentum && cli.lr_total_steps.is_some() {
+            return Err(
+                "--lr-total-steps does not match the resumed checkpoint's superbatch schedule"
+                    .into(),
+            );
+        }
+        build_lr_scheduler(cli, resumed_horizon)
+    }
+}
+
 /// LR schedule の horizon (decay の `final_superbatch` / one-cycle の
 /// `total_superbatch`) を解決する。優先順位:
 ///
 /// 1. `explicit` — resume か否かに関わらず明示された CLI horizon flag
-///    (decay の `--lr-final-superbatch`)。one-cycle は専用 flag が無いため常に `None`。
+///    (decay の `--lr-final-superbatch`)。superbatch 単位の one-cycle では `None`。
 /// 2. `resumed` — v5+ checkpoint から復元した保存済 horizon。curve を
 ///    `--superbatches` から独立に再現させる。
 /// 3. `default` — `--superbatches` 由来の fallback (新規 run / 保存 horizon 無し)。
@@ -1081,8 +1761,9 @@ pub(crate) fn finite_or_zero(x: f32) -> f32 {
 /// per-group optimizer override flag の `(CLI 名, 指定値)` 一覧。layerstack 経路の
 /// 値 validation と simple 経路の reject が同じ表を参照する (flag 追加時の漏れ防止)。
 #[cfg(any(feature = "gpu", test))]
-pub(crate) fn per_group_optim_flags(cli: &Cli) -> [(&'static str, Option<f32>); 6] {
+pub(crate) fn per_group_optim_flags(cli: &Cli) -> [(&'static str, Option<f32>); 7] {
     [
+        ("--l1-shared-weight-decay", cli.l1_shared_weight_decay),
         ("--ft-weight-decay", cli.ft_weight_decay),
         ("--dense-weight-decay", cli.dense_weight_decay),
         ("--bias-weight-decay", cli.bias_weight_decay),
@@ -1100,6 +1781,76 @@ pub(crate) fn per_group_optim_overridden(cli: &Cli) -> bool {
     per_group_optim_flags(cli).iter().any(|(_, v)| v.is_some())
 }
 
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 2] {
+    [
+        ("--ft-piece-lr-mult", cli.ft_piece_lr_mult),
+        ("--threat-lr-mult", cli.threat_lr_mult),
+    ]
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn validate_nonnegative_optim_flags(
+    flags: impl IntoIterator<Item = (&'static str, Option<f32>)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (name, value) in flags {
+        if let Some(value) = value
+            && (!value.is_finite() || value < 0.0)
+        {
+            return Err(format!("{name} must be finite and >= 0 (got {value})").into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn validate_ft_row_lr_mults(
+    cli: &Cli,
+    layerstack: &LayerstackArgs,
+    feature_set: FeatureSetSpec,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_nonnegative_optim_flags(ft_row_lr_flags(cli))?;
+    if cli.threat_lr_mult.is_some() && feature_set.threat_dims() == 0 {
+        return Err("--threat-lr-mult requires Threat features (--threat-profile)".into());
+    }
+    let groups = resolve_layerstack_optim_groups(cli);
+    if groups.uniform_ft_lr_mult(feature_set).is_some() {
+        return Ok(());
+    }
+    if !cfg!(feature = "native") {
+        return Err("different FT row learning rates require the native CUDA backend".into());
+    }
+    if layerstack.psqt {
+        return Err("different FT row learning rates cannot be combined with --psqt".into());
+    }
+    if !cli.precision_steps.is_empty() {
+        return Err(
+            "different FT row learning rates cannot be combined with --precision-steps".into(),
+        );
+    }
+    let width = feature_set.threat_width(layerstack.ft_out);
+    if width != layerstack.ft_out && !width.is_multiple_of(8) {
+        return Err("different FT row learning rates require --threat-width to be a multiple of 8 for compact Threat rows".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn resolve_layerstack_optim_groups(cli: &Cli) -> OptimGroupConfig {
+    OptimGroupConfig::resolve(
+        cli.weight_decay,
+        cli.ft_weight_decay,
+        cli.dense_weight_decay,
+        cli.bias_weight_decay,
+        cli.ft_lr_mult,
+        cli.dense_lr_mult,
+        cli.bias_lr_mult,
+    )
+    .with_l1_lr_mult(cli.l1_lr_mult)
+    .with_l1_shared_weight_decay(cli.l1_shared_weight_decay)
+    .with_ft_row_lr_mults(cli.ft_piece_lr_mult, cli.threat_lr_mult)
+}
+
 /// simple サブコマンドが解釈しない global フラグを明示エラーで弾く (silent no-op 回避)。
 ///
 /// simple driver ([`run_simple_training`]) と `SimpleGpuTrainer` は、global フラグの
@@ -1110,7 +1861,7 @@ pub(crate) fn per_group_optim_overridden(cli: &Cli) -> bool {
 ///   - `--eval-only` / `--threat-ablate` / `--threat-norm-dump`: layerstack の eval / threat
 ///     経路専用。
 ///   - per-group optimizer override (`--ft/dense/bias-weight-decay` / `--ft/dense/bias-lr-mult`):
-///     simple は単一 `weight_decay` 経路のみ。
+///     simple の weight decay は全層で同じ係数を使う。
 ///
 /// 他の layerstack 専用 flag の enforce は別所が担う: `--optimizer` は
 /// [`validate_shared_cli`] が未知の optimizer 名を reject、`--init-l1-shared` は
@@ -1129,10 +1880,24 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
                 .into(),
         );
     }
-    if let Some((name, _)) = per_group_optim_flags(cli).iter().find(|(_, v)| v.is_some()) {
+    if cli.rescore_input.is_some()
+        || cli.rescore_output.is_some()
+        || cli.rescore_score_scale.is_some()
+    {
+        return Err(
+            "--rescore-input / --rescore-output / --rescore-score-scale are only supported \
+             with the layerstack subcommand"
+                .into(),
+        );
+    }
+    if let Some((name, _)) = per_group_optim_flags(cli)
+        .into_iter()
+        .chain(ft_row_lr_flags(cli))
+        .find(|(_, v)| v.is_some())
+    {
         return Err(format!(
             "{name} is only supported with the layerstack subcommand, not the simple trainer \
-             (simple uses a single --weight-decay path)"
+             (simple supports --l1-lr-mult and global --weight-decay)"
         )
         .into());
     }
@@ -1147,8 +1912,9 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
 /// net_output = logit(WRM(cp)) = O(1) で dense clamp と整合するため安全。この不整合は
 /// 学習中の符号ベース test accuracy には現れないので CLI で早期に弾く。
 ///
-/// WRM の学習出力は `--wrm-nnue2score` 単位だが、simple の `fv_scale` は `--scale` から
-/// 算出される。両者が異なると量子化 net の評価値が同じ比率でずれるため、一致を必須とする。
+/// WRM の学習出力は `--wrm-nnue2score` 単位だが、simple の `fv_scale` は CLI override、
+/// 読み込んだ net / checkpoint、`--scale` からの導出の順で決まる。override 未指定時は
+/// 読み込み元の有無にかかわらず両 scale の一致を必須とする。
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn require_simple_win_rate_model(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if !cli.win_rate_model {
@@ -1159,21 +1925,50 @@ pub(crate) fn require_simple_win_rate_model(cli: &Cli) -> Result<(), Box<dyn std
              (the sign-based test accuracy will not surface this). To recover a plain sigmoid, \
              degenerate the WRM to identity with --scale <scale> --wrm-in-offset 0 \
              --wrm-target-offset 0 --wrm-in-scaling <scale> --wrm-target-scaling <scale> \
-             --wrm-nnue2score <scale> (use the same <scale> everywhere; the simple trainer \
-             derives fv_scale from --scale even under the WRM, so omitting it silently shifts \
-             the evaluation scale)."
+             --wrm-nnue2score <scale> (pass the same explicit <scale> to all four scale options; \
+             when --fv-scale is omitted, --scale must equal --wrm-nnue2score even with \
+             --init-from or --resume. Fresh training and resumes from v8 or earlier derive \
+             fv_scale from --scale, while --init-from and v9+ resume checkpoints retain their \
+             loaded values. Setting --fv-scale explicitly waives the equality requirement)."
                 .into(),
         );
     }
-    if cli.scale != cli.wrm_nnue2score {
+    if !(cli.scale.is_finite() && cli.scale > 0.0) {
+        return Err(format!("--scale must be finite and > 0 (got {})", cli.scale).into());
+    }
+    let fv_scale_is_overridden =
+        matches!(&cli.arch, ArchCommand::Simple(args) if args.fv_scale.is_some());
+    if !fv_scale_is_overridden && cli.scale != cli.wrm_nnue2score {
         return Err(format!(
-            "the simple trainer requires matching training and export score scales: \
-             --scale ({}) must equal --wrm-nnue2score ({})",
+            "the simple trainer requires matching training and export score scales when \
+             --fv-scale is omitted: --scale ({}) must equal --wrm-nnue2score ({}); set \
+             --fv-scale explicitly to waive this equality requirement",
             cli.scale, cli.wrm_nnue2score
         )
         .into());
     }
     Ok(())
+}
+
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn simple_fv_scale_warning(
+    cli: &Cli,
+    fv_scale_is_derived: bool,
+) -> Option<&'static str> {
+    let wdl_is_always_zero = (cli.eval_only || !cli.wdl_jitter().enabled())
+        && cli.wdl == 0.0
+        && cli.wdl_cycle_delta.unwrap_or(0.0) == 0.0
+        && cli.start_wdl.unwrap_or(0.0) == 0.0
+        && cli.end_wdl.unwrap_or(0.0) == 0.0;
+    let derived_scale_is_exact = cli.wrm_in_scaling == cli.wrm_target_scaling
+        && cli.wrm_in_offset.abs() == cli.wrm_target_offset.abs()
+        && wdl_is_always_zero;
+
+    (fv_scale_is_derived && !derived_scale_is_exact).then_some(
+        "derived fv_scale is only a label-scale approximation unless WRM input/target scaling \
+         matches, offset magnitudes match, and WDL lambda stays zero; set --fv-scale explicitly \
+         to use a measured evaluation scale",
+    )
 }
 
 /// `--win-rate-model` 指定時の WRM loss パラメータを検証して [`LossKind::Wrm`] を作る。
@@ -1263,8 +2058,8 @@ pub(crate) fn build_wrm_loss(cli: &Cli) -> Result<LossKind, Box<dyn std::error::
 /// を両方指定すると `start → end` の線形 taper、いずれも未指定なら `--wdl` の
 /// 一定 lambda になる。片方だけの指定は error。`--wdl` と `--start-wdl` /
 /// `--end-wdl` の同時指定は clap の `conflicts_with` で parse 時に reject される。
-/// すべての値が finite かつ `[0.0, 1.0]` であることを要求する (kernel に NaN /
-/// 範囲外を流さない)。
+/// base と schedule の値が finite かつ `[0.0, 1.0]` に収まることを要求する
+/// (kernel に NaN / 範囲外を流さない)。cycle delta は負でもよい。
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn build_wdl_scheduler(
     cli: &Cli,
@@ -1274,6 +2069,40 @@ pub(crate) fn build_wdl_scheduler(
             return Err(format!("{name} must be finite and in [0.0, 1.0] (got {value})").into());
         }
         Ok(value)
+    }
+
+    if let Some(value) = cli.validation_wdl {
+        check("--validation-wdl", value)?;
+    }
+
+    if cli.wdl_cycle_delta.is_some() && (cli.start_wdl.is_some() || cli.end_wdl.is_some()) {
+        return Err("--wdl-cycle-delta cannot be combined with --start-wdl or --end-wdl".into());
+    }
+    if cli.wdl_cycle_delta.is_some()
+        && (!cli.wdl_cycle_warmup_pct.is_finite()
+            || !(0.0..=1.0).contains(&cli.wdl_cycle_warmup_pct))
+    {
+        return Err(format!(
+            "--wdl-cycle-warmup-pct must be finite and in [0.0, 1.0] (got {})",
+            cli.wdl_cycle_warmup_pct
+        )
+        .into());
+    }
+    if cli.wdl_cycle_delta.is_some() && cli.wdl_schedule_superbatch == Some(0) {
+        return Err("--wdl-schedule-superbatch must be >= 1".into());
+    }
+    if let Some(delta) = cli.wdl_cycle_delta {
+        let base = check("--wdl", cli.wdl)?;
+        if !delta.is_finite() {
+            return Err(format!("--wdl-cycle-delta must be finite (got {delta})").into());
+        }
+        check("--wdl plus --wdl-cycle-delta", base + delta)?;
+        return Ok(WdlSchedulerEnum::cycle(
+            base,
+            delta,
+            cli.wdl_cycle_warmup_pct,
+            Some(cli.wdl_schedule_superbatch.unwrap_or(cli.superbatches)),
+        ));
     }
 
     match (cli.start_wdl, cli.end_wdl) {
@@ -1297,41 +2126,16 @@ pub(crate) fn file_basename(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// tatara の git revision を best-effort で取得する。git が見つからない、
-/// または git repository 外で実行された場合は `None`。working tree に未 commit
-/// の変更があれば `-dirty` を付ける。
-#[cfg(feature = "gpu")]
-pub(crate) fn git_commit() -> Option<String> {
-    let rev = std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()?;
-    if !rev.status.success() {
-        return None;
-    }
-    let commit = String::from_utf8(rev.stdout).ok()?.trim().to_string();
-    if commit.is_empty() {
-        return None;
-    }
-    let dirty = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .ok();
-    let is_dirty = dirty.is_some_and(|out| out.status.success() && !out.stdout.is_empty());
-    Some(if is_dirty {
-        format!("{commit}-dirty")
-    } else {
-        commit
-    })
-}
-
 /// 初期化方式を experiment.json 用に要約する。override が無い既定の run、および
 /// `--init-from` / `--resume` で重みが上書きされる run では `None` を返す (初期化
 /// 選択が実 weight に効かないので記録しても reader を混乱させるだけ)。override が
 /// あれば差し替えた層名を記す。
 #[cfg(feature = "gpu")]
 pub(crate) fn init_summary_for_log(cli: &Cli) -> Option<String> {
-    if cli.init_from.is_some() || cli.resume.is_some() {
+    if cli.transfer_radam_momentum {
+        return Some("RAdam checkpoint with momentum transfer".to_string());
+    }
+    if (cli.init_from.is_some() && !cli.init_ft_only) || cli.resume.is_some() {
         return None;
     }
     let overridden: Vec<&str> = [
@@ -1395,19 +2199,223 @@ pub(crate) fn build_simple_init_spec(cli: &Cli) -> Result<SimpleInit, Box<dyn st
     Ok(spec)
 }
 
+/// `--resume` した run の lineage。親 run の id は resume 元 `*.ckpt` (format version 3+)
+/// に埋め込まれたもので、version 1/2 の `*.ckpt` では省略される。続きか派生か
+/// (`kind`) は [`resolve_lineage_kind`] で決める。
+#[cfg(feature = "gpu")]
+pub(crate) fn build_lineage(
+    cli: &Cli,
+    producer: Option<&crate::ckpt::ResumeProducer>,
+    resumed_from_superbatch: usize,
+    params: &Params,
+    data_info: &DataInfo,
+) -> Option<Lineage> {
+    let ckpt = cli.resume.as_ref()?;
+    let recipe = nnue_train::experiment::recipe_fingerprint(params, &data_info.name);
+    Some(Lineage {
+        parent_id: producer.and_then(|p| p.run_id.clone()),
+        resumed_from_checkpoint: file_basename(ckpt),
+        resumed_from_superbatch,
+        kind: resolve_lineage_kind(
+            if cli.transfer_radam_momentum {
+                Some(LineageKind::Fork)
+            } else {
+                cli.lineage_kind.map(Into::into)
+            },
+            producer,
+            &cli.net_id,
+            recipe,
+        ),
+    })
+}
+
+/// resume した run が親の続きか派生か。指定があればそれを使い、無ければ親 checkpoint の
+/// net id とレシピの指紋が今回の run と一致するかで決める。親 checkpoint がどちらかを
+/// 記録していなければ (format version 10 以前) 判定せず `None`。
+#[cfg(feature = "gpu")]
+pub(crate) fn resolve_lineage_kind(
+    requested: Option<LineageKind>,
+    producer: Option<&crate::ckpt::ResumeProducer>,
+    net_id: &str,
+    recipe_fingerprint: u64,
+) -> Option<LineageKind> {
+    if requested.is_some() {
+        return requested;
+    }
+    let producer = producer?;
+    let same_net = producer.net_id.as_deref()? == net_id;
+    let same_recipe = producer.recipe_fingerprint? == recipe_fingerprint;
+    Some(if same_net && same_recipe {
+        LineageKind::Resume
+    } else {
+        LineageKind::Fork
+    })
+}
+
+#[cfg(feature = "gpu")]
+struct ExperimentTrainerParams {
+    qat_warmup_steps: Option<u64>,
+    qat: String,
+    architecture: String,
+    feature_set: FeatureSetSpec,
+    threat_width: Option<usize>,
+    stack_shared_delta: Option<bool>,
+    l0: usize,
+    l1: usize,
+    l2: usize,
+    num_buckets: Option<usize>,
+    bucket_mode: Option<String>,
+    activation: Option<String>,
+    progress_coeff: Option<String>,
+    optim_groups: Option<OptimGroupConfig>,
+    norm_loss_factor: Option<f32>,
+    qa: i32,
+    qb: i32,
+    tf32: bool,
+    ft_fp16: bool,
+    ft_fp16_out: bool,
+    fp16_opt_state: bool,
+}
+
+#[cfg(feature = "gpu")]
+fn build_experiment_params(
+    cli: &Cli,
+    sampling: SamplingParams,
+    start_superbatch: usize,
+    teacher_shuffle_buffer_mib: usize,
+    teacher_shuffle: bool,
+    lr_schedule: &LrSchedulerEnum,
+    trainer: ExperimentTrainerParams,
+) -> Params {
+    let is_wrm = cli.win_rate_model;
+    Params {
+        qat: trainer.qat,
+        trainer_build: Some(crate::build_identity::trainer_build()),
+        trainer_backend: Some(crate::build_identity::runtime_backend().into()),
+        architecture: trainer.architecture,
+        feature_set: trainer.feature_set.canonical_name().to_string(),
+        ft_in: trainer.feature_set.ft_in(),
+        threat_width: trainer.threat_width,
+        ft_factorize: trainer.feature_set.ft_factorize().then_some(true),
+        stack_shared_delta: trainer.stack_shared_delta,
+        l0: trainer.l0,
+        l1: trainer.l1,
+        l2: trainer.l2,
+        num_buckets: trainer.num_buckets,
+        optimizer: cli.optimizer.to_ascii_lowercase(),
+        bucket_mode: trainer.bucket_mode,
+        activation: trainer.activation,
+        progress_coeff: trainer.progress_coeff,
+        lr: finite_or_zero(cli.lr),
+        lr_gamma: finite_or_zero(cli.lr_gamma),
+        lr_step: cli.lr_step.max(1),
+        qat_warmup_steps: trainer.qat_warmup_steps,
+        lr_total_steps: match lr_schedule {
+            LrSchedulerEnum::StepOneCycle(s) => Some(s.total_steps),
+            _ => None,
+        },
+        lr_schedule: lr_schedule.to_string(),
+        batch_size: cli.batch_size,
+        batches_per_superbatch: cli.batches_per_superbatch,
+        superbatches: cli.superbatches,
+        start_superbatch,
+        wdl: finite_or_zero(cli.wdl),
+        start_wdl: cli.start_wdl.map(finite_or_zero),
+        end_wdl: cli.end_wdl.map(finite_or_zero),
+        wdl_cycle_delta: cli.wdl_cycle_delta.map(finite_or_zero),
+        wdl_cycle_warmup_pct: cli
+            .wdl_cycle_delta
+            .map(|_| finite_or_zero(cli.wdl_cycle_warmup_pct)),
+        wdl_schedule_superbatch: cli.wdl_schedule_superbatch,
+        validation_wdl: cli.validation_wdl.map(finite_or_zero),
+        wdl_ignore_draws: cli.wdl_ignore_draws,
+        wdl_jitter: cli.wdl_jitter(),
+        scale: finite_or_zero(cli.scale),
+        weight_decay: finite_or_zero(cli.weight_decay),
+        ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
+        dense_weight_decay: trainer.optim_groups.map(|groups| groups.dense.weight_decay),
+        bias_weight_decay: trainer.optim_groups.map(|groups| groups.bias.weight_decay),
+        ft_lr_mult: trainer.optim_groups.map(|groups| groups.ft.lr_mult),
+        dense_lr_mult: trainer.optim_groups.map(|groups| groups.dense.lr_mult),
+        bias_lr_mult: trainer.optim_groups.map(|groups| groups.bias.lr_mult),
+        l1_lr_mult: cli.l1_lr_mult,
+        l1_shared_weight_decay: cli.l1_shared_weight_decay,
+        adam_bias_correction: cli.adam_bias_correction.then_some(true),
+        ft_piece_lr_mult: cli.ft_piece_lr_mult,
+        threat_lr_mult: cli.threat_lr_mult,
+        norm_loss_factor: trainer.norm_loss_factor,
+        qa: trainer.qa,
+        qb: trainer.qb,
+        loss_kind: if is_wrm { "wrm" } else { "sigmoid" }.to_string(),
+        wrm_in_scaling: is_wrm.then(|| finite_or_zero(cli.wrm_in_scaling)),
+        wrm_in_offset: is_wrm.then(|| finite_or_zero(cli.wrm_in_offset)),
+        wrm_nnue2score: is_wrm.then(|| finite_or_zero(cli.wrm_nnue2score)),
+        wrm_target_offset: is_wrm.then(|| finite_or_zero(cli.wrm_target_offset)),
+        wrm_target_scaling: is_wrm.then(|| finite_or_zero(cli.wrm_target_scaling)),
+        wrm_pow_exp: is_wrm.then(|| finite_or_zero(cli.loss_pow_exp)),
+        wrm_qp_asymmetry: is_wrm.then(|| finite_or_zero(cli.loss_qp_asymmetry)),
+        wrm_weight_boost_w1: is_wrm.then(|| finite_or_zero(cli.loss_weight_boost_w1)),
+        wrm_weight_boost_w2: is_wrm.then(|| finite_or_zero(cli.loss_weight_boost_w2)),
+        score_drop_abs: cli.score_drop_abs,
+        sampling,
+        score_clamp_abs: cli.score_clamp_abs.map(i32::from),
+        mix_data: cli
+            .mix_sources()
+            .iter()
+            .map(|source| nnue_train::experiment::MixDataParam {
+                name: file_basename(&source.path),
+                rate: source.rate,
+                score_drop_abs: source.score_drop_abs,
+                score_clamp_abs: source.score_clamp_abs,
+                keep_rate: source.keep_rate,
+            })
+            .collect(),
+        mix_seed: (!cli.mix_data.is_empty()).then_some(cli.mix_seed),
+        score_override: cli.score_override.as_deref().map(file_basename),
+        score_override_mask: cli.score_override_mask.as_deref().map(file_basename),
+        teacher_shuffle_buffer_mib,
+        teacher_shuffle,
+        teacher_shuffle_seed: cli.teacher_shuffle_seed,
+        dual_label_psv: dual_label_param(cli),
+        init_from: cli.init_from.as_deref().map(file_basename),
+        freeze_ft: cli.freeze_ft,
+        init_ft_only: cli.init_ft_only,
+        init_preset: init_summary_for_log(cli),
+        // test_data / test_positions / test_tail_positions は対応する CLI フラグ
+        // 指定時のみ Some を記録する (未指定 run の experiment.json では省略)。
+        // test_data と test_tail_positions は clap conflicts_with で同時指定不能。
+        test_data: cli.test_data.as_deref().map(file_basename),
+        test_positions: (cli.test_data.is_some() || cli.test_tail_positions.is_some())
+            .then_some(cli.test_positions),
+        test_tail_positions: cli.test_tail_positions,
+        tf32: trainer.tf32,
+        ft_fp16: trainer.ft_fp16,
+        ft_fp16_out: trainer.ft_fp16_out,
+        fp16_opt_state: trainer.fp16_opt_state,
+        threads: cli.threads,
+    }
+}
+
 /// 学習 run の experiment.json ロガーを CLI 設定から組み立てる。書き込み先は
 /// `{--output}/experiments/{id}.json`、`id` は `{net_id}-{UTC 開始時刻}`。
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "gpu")]
 pub(crate) fn build_experiment_logger(
     cli: &Cli,
+    sampling: SamplingParams,
     layerstack: &LayerstackArgs,
+    head: nnue_format::LayerStackHead,
+    qat: crate::qat::QatMode,
+    qat_warmup_steps: Option<u64>,
+    bucket_mode: BucketMode,
     feature_set: FeatureSetSpec,
     start_superbatch: usize,
     resumed_superbatch: Option<usize>,
-    resume_parent_id: Option<String>,
-    data: &Path,
-    lr_schedule: String,
+    resume_producer: Option<crate::ckpt::ResumeProducer>,
+    data: &[PathBuf],
+    teacher_shuffle_buffer_mib: usize,
+    teacher_shuffle: bool,
+    lr_schedule: &LrSchedulerEnum,
     fv_scale: Option<i32>,
 ) -> ExperimentLogger {
     let start_secs = nnue_train::experiment::now_epoch_secs();
@@ -1421,121 +2429,82 @@ pub(crate) fn build_experiment_logger(
         std::process::id()
     );
     let name = cli.experiment_name.clone().unwrap_or_else(|| {
-        if cli.resume.is_some() {
+        if cli.transfer_radam_momentum {
+            format!("{} (RAdam to SGD)", cli.net_id)
+        } else if cli.resume.is_some() {
             format!("{} (resume @sb{start_superbatch})", cli.net_id)
         } else {
             cli.net_id.clone()
         }
     });
 
-    let lineage = cli.resume.as_ref().map(|ckpt| Lineage {
-        // resume 元 `*.ckpt` (format version 3+) に埋め込まれた親 run の
-        // experiment.json `id`。version 1/2 の `*.ckpt` には無く `None` になり、
-        // その resume run の lineage は checkpoint 参照のみになる。
-        parent_id: resume_parent_id.clone(),
-        resumed_from_checkpoint: file_basename(ckpt),
-        resumed_from_superbatch: resumed_superbatch.unwrap_or(start_superbatch.saturating_sub(1)),
-    });
-
-    let is_wrm = cli.win_rate_model;
     // per-group override 指定時のみ experiment.json に有効 per-group 値を記録する。
     // resolve は CLI のみに依存する純関数 (`run_training` の trainer 構築と同じ入力)。
     let per_group_recorded = per_group_optim_overridden(cli);
-    let optim_groups = OptimGroupConfig::resolve(
-        cli.weight_decay,
-        cli.ft_weight_decay,
-        cli.dense_weight_decay,
-        cli.bias_weight_decay,
-        cli.ft_lr_mult,
-        cli.dense_lr_mult,
-        cli.bias_lr_mult,
-    );
-    let params = Params {
-        architecture: layerstack_architecture(
-            layerstack.ft_out,
-            layerstack.l1,
-            layerstack.l2,
-            layerstack.num_buckets,
-        ),
-        feature_set: feature_set.canonical_name().to_string(),
-        ft_in: feature_set.ft_in(),
-        ft_factorize: feature_set.ft_factorize().then_some(true),
-        stack_shared_delta: layerstack.stack_shared_delta.then_some(true),
-        l0: layerstack.ft_out,
-        l1: layerstack.l1,
-        l2: layerstack.l2,
-        num_buckets: Some(layerstack.num_buckets),
-        optimizer: cli.optimizer.to_ascii_lowercase(),
-        bucket_mode: Some(layerstack.bucket_mode.clone()),
-        activation: None,
-        progress_coeff: layerstack.progress_coeff.as_deref().map(file_basename),
-        lr: finite_or_zero(cli.lr),
-        lr_gamma: finite_or_zero(cli.lr_gamma),
-        lr_step: cli.lr_step.max(1),
-        lr_schedule,
-        batch_size: cli.batch_size,
-        batches_per_superbatch: cli.batches_per_superbatch,
-        superbatches: cli.superbatches,
+    let optim_groups = resolve_layerstack_optim_groups(cli);
+    let params = build_experiment_params(
+        cli,
+        sampling,
         start_superbatch,
-        wdl: finite_or_zero(cli.wdl),
-        start_wdl: cli.start_wdl.map(finite_or_zero),
-        end_wdl: cli.end_wdl.map(finite_or_zero),
-        scale: finite_or_zero(cli.scale),
-        weight_decay: finite_or_zero(cli.weight_decay),
-        // per-group override 指定時のみ resolve 済の有効値を記録 (全未指定の既定 run
-        // では省略、大域 weight_decay フィールドで足りる)。
-        ft_weight_decay: per_group_recorded.then_some(optim_groups.ft.weight_decay),
-        dense_weight_decay: per_group_recorded.then_some(optim_groups.dense.weight_decay),
-        bias_weight_decay: per_group_recorded.then_some(optim_groups.bias.weight_decay),
-        ft_lr_mult: per_group_recorded.then_some(optim_groups.ft.lr_mult),
-        dense_lr_mult: per_group_recorded.then_some(optim_groups.dense.lr_mult),
-        bias_lr_mult: per_group_recorded.then_some(optim_groups.bias.lr_mult),
-        norm_loss_factor: cli
-            .norm_loss
-            .then_some(cli.norm_loss_factor)
-            .map(finite_or_zero),
-        qa: nnue_format::layerstack_weights::QA,
-        qb: nnue_format::layerstack_weights::QB,
-        loss_kind: if is_wrm { "wrm" } else { "sigmoid" }.to_string(),
-        wrm_in_scaling: is_wrm.then(|| finite_or_zero(cli.wrm_in_scaling)),
-        wrm_in_offset: is_wrm.then(|| finite_or_zero(cli.wrm_in_offset)),
-        wrm_nnue2score: is_wrm.then(|| finite_or_zero(cli.wrm_nnue2score)),
-        wrm_target_offset: is_wrm.then(|| finite_or_zero(cli.wrm_target_offset)),
-        wrm_target_scaling: is_wrm.then(|| finite_or_zero(cli.wrm_target_scaling)),
-        wrm_pow_exp: is_wrm.then(|| finite_or_zero(cli.loss_pow_exp)),
-        wrm_qp_asymmetry: is_wrm.then(|| finite_or_zero(cli.loss_qp_asymmetry)),
-        wrm_weight_boost_w1: is_wrm.then(|| finite_or_zero(cli.loss_weight_boost_w1)),
-        wrm_weight_boost_w2: is_wrm.then(|| finite_or_zero(cli.loss_weight_boost_w2)),
-        score_drop_abs: cli.score_drop_abs,
-        score_clamp_abs: cli.score_clamp_abs.map(i32::from),
-        init_from: cli.init_from.as_deref().map(file_basename),
-        init_preset: init_summary_for_log(cli),
-        // test_data / test_positions / test_tail_positions は対応する CLI フラグ
-        // 指定時のみ Some を記録する (未指定 run の experiment.json では省略)。
-        // test_data と test_tail_positions は clap conflicts_with で同時指定不能。
-        test_data: cli.test_data.as_deref().map(file_basename),
-        test_positions: (cli.test_data.is_some() || cli.test_tail_positions.is_some())
-            .then_some(cli.test_positions),
-        test_tail_positions: cli.test_tail_positions,
-        // 実効値を記録 (`--all-optim` 経由で ON になった場合も true として残す、
-        // raw 個別 flag が false でも experiment.json から再現可能)。
-        tf32: layerstack.tf32 || cli.all_optim,
-        ft_fp16: cli.ft_fp16 || cli.all_optim,
-        ft_fp16_out: layerstack.ft_fp16_out || cli.all_optim,
-        fp16_opt_state: cli.fp16_opt_state || cli.all_optim,
-        threads: cli.threads,
-    };
+        teacher_shuffle_buffer_mib,
+        teacher_shuffle,
+        lr_schedule,
+        ExperimentTrainerParams {
+            qat: qat.name().into(),
+            qat_warmup_steps,
+            architecture: layerstack_architecture(
+                layerstack.ft_out,
+                layerstack.l1,
+                layerstack.l2,
+                layerstack.num_buckets(),
+                head,
+            ),
+            feature_set,
+            threat_width: (feature_set.threat_width(layerstack.ft_out) != layerstack.ft_out)
+                .then_some(feature_set.threat_width(layerstack.ft_out)),
+            stack_shared_delta: layerstack.stack_shared_delta.then_some(true),
+            l0: layerstack.ft_out,
+            l1: layerstack.l1,
+            l2: layerstack.l2,
+            num_buckets: Some(layerstack.num_buckets()),
+            // CLI の生文字列 (非推奨 alias があり得る) ではなく、パース済み mode の
+            // canonical 名を記録する。experiment.json の bucket_mode は常に canonical。
+            bucket_mode: Some(bucket_mode.identity()),
+            activation: None,
+            progress_coeff: layerstack.progress_coeff.as_deref().map(file_basename),
+            optim_groups: per_group_recorded.then_some(optim_groups),
+            norm_loss_factor: cli
+                .norm_loss
+                .then_some(cli.norm_loss_factor)
+                .map(finite_or_zero),
+            qa: nnue_format::layerstack_weights::QA,
+            qb: nnue_format::layerstack_weights::QB,
+            tf32: layerstack.tf32 || cli.all_optim,
+            ft_fp16: cli.ft_fp16 || cli.all_optim,
+            ft_fp16_out: layerstack.ft_fp16_out || cli.all_optim,
+            fp16_opt_state: cli.fp16_opt_state || cli.all_optim,
+        },
+    );
 
     let data_info = build_data_info(cli, data);
+    let lineage = build_lineage(
+        cli,
+        resume_producer.as_ref(),
+        resumed_superbatch.unwrap_or(start_superbatch.saturating_sub(1)),
+        &params,
+        &data_info,
+    );
 
-    let command = std::env::args().collect::<Vec<_>>().join(" ");
+    let command_args = std::env::args().collect::<Vec<_>>();
+    let command_path_args = crate::cli::path_arg_indices(&command_args);
     let json_path = cli.output.join("experiments").join(format!("{id}.json"));
     let doc = ExperimentDoc::new(
         id,
         name,
         start_secs,
-        git_commit(),
-        command,
+        crate::build_identity::experiment_commit(),
+        command_args,
+        command_path_args,
         lineage,
         params,
         data_info,
@@ -1549,18 +2518,25 @@ pub(crate) fn build_experiment_logger(
 /// 算出ロジックを使うための単一エントリポイント。`data` の metadata 読み
 /// 出しに失敗したときは `0`、`--test-tail-positions` が raw 件数以上の場合は
 /// raw record 数をそのまま返す (`trainer::run` 側で `validate` 経由 reject
-/// される前提の defensive fallback)。
+/// される前提の defensive fallback)。形式を決められない入力は PSV として数える
+/// (その入力は `trainer::run` が error にする)。
 #[cfg(feature = "gpu")]
-pub(crate) fn build_data_info(cli: &Cli, data: &Path) -> DataInfo {
-    let total_records = std::fs::metadata(data)
-        .map(|m| m.len() / PSV_RECORD_BYTES)
+pub(crate) fn build_data_info(cli: &Cli, data: &[PathBuf]) -> DataInfo {
+    let record_bytes = nnue_train::dataloader::teacher_format(data)
+        .map_or(PSV_RECORD_BYTES, |format| format.record_bytes());
+    let total_records = nnue_train::dataloader::teacher_data_bytes(data)
+        .map(|bytes| bytes / record_bytes)
         .unwrap_or(0);
     let train_records = match cli.test_tail_positions {
         Some(n) if n < total_records => total_records - n,
         _ => total_records,
     };
     DataInfo {
-        name: file_basename(data),
+        name: data
+            .iter()
+            .map(|path| file_basename(path))
+            .collect::<Vec<_>>()
+            .join(" + "),
         positions: train_records,
         total_positions: 0,
         dataset_passes: 0.0,
@@ -1568,27 +2544,26 @@ pub(crate) fn build_data_info(cli: &Cli, data: &Path) -> DataInfo {
 }
 
 /// Simple アーキ用の experiment.json ロガーを CLI 設定から組み立てる。
-/// LayerStack 用 [`build_experiment_logger`] と並ぶ Simple 用 helper で、
-/// `Params` の bucket / progress / TF32 / FT-FP16 系フィールドは Simple では
-/// 概念が無い (`bucket_mode` / `num_buckets` / `progress_coeff` は `None`、
-/// `tf32` / `ft_fp16` / `ft_fp16_out` / `fp16_opt_state` は `false`)。
 /// 量子化 multiplier (`qa` / `qb`) は活性化と `simple_weights` の固定値から決める。
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "gpu")]
 pub(crate) fn build_experiment_logger_simple(
     cli: &Cli,
+    sampling: SamplingParams,
     id: SimpleId,
     start_superbatch: usize,
     resumed_superbatch: Option<usize>,
-    resume_parent_id: Option<String>,
-    data: &Path,
+    resume_producer: Option<crate::ckpt::ResumeProducer>,
+    data: &[PathBuf],
+    teacher_shuffle_buffer_mib: usize,
+    teacher_shuffle: bool,
     ft_fp16: bool,
     ft_fp16_out: bool,
     fp16_opt_state: bool,
     tf32: bool,
-    lr_schedule: String,
-    // export される `.bin` の実効値。`--init-from` で入力 `.bin` の値に上書きされるため、
-    // CLI の `--scale` から再計算せず trainer の値を渡す。
+    lr_schedule: &LrSchedulerEnum,
+    // export される `.bin` の実効値。入力 weight と CLI override の解決後に trainer
+    // が保持する値を渡す。
     fv_scale: i32,
 ) -> ExperimentLogger {
     let start_secs = nnue_train::experiment::now_epoch_secs();
@@ -1599,17 +2574,13 @@ pub(crate) fn build_experiment_logger_simple(
         std::process::id()
     );
     let name = cli.experiment_name.clone().unwrap_or_else(|| {
-        if cli.resume.is_some() {
+        if cli.transfer_radam_momentum {
+            format!("{} (RAdam to SGD)", cli.net_id)
+        } else if cli.resume.is_some() {
             format!("{} (resume @sb{start_superbatch})", cli.net_id)
         } else {
             cli.net_id.clone()
         }
-    });
-
-    let lineage = cli.resume.as_ref().map(|ckpt| Lineage {
-        parent_id: resume_parent_id.clone(),
-        resumed_from_checkpoint: file_basename(ckpt),
-        resumed_from_superbatch: resumed_superbatch.unwrap_or(start_superbatch.saturating_sub(1)),
     });
 
     let architecture = format!(
@@ -1621,74 +2592,49 @@ pub(crate) fn build_experiment_logger_simple(
         id.activation.canonical_name(),
     );
 
-    let is_wrm = cli.win_rate_model;
-    let params = Params {
-        architecture,
-        feature_set: id.feature_set.canonical_name().to_string(),
-        ft_in: id.ft_in(),
-        ft_factorize: id.feature_set.ft_factorize().then_some(true),
-        stack_shared_delta: None,
-        l0: id.ft_out,
-        l1: id.l1_out,
-        l2: id.l2_out,
-        num_buckets: None,
-        optimizer: cli.optimizer.to_ascii_lowercase(),
-        bucket_mode: None,
-        activation: Some(id.activation.canonical_name().to_string()),
-        progress_coeff: None,
-        lr: finite_or_zero(cli.lr),
-        lr_gamma: finite_or_zero(cli.lr_gamma),
-        lr_step: cli.lr_step.max(1),
-        lr_schedule,
-        batch_size: cli.batch_size,
-        batches_per_superbatch: cli.batches_per_superbatch,
-        superbatches: cli.superbatches,
+    let params = build_experiment_params(
+        cli,
+        sampling,
         start_superbatch,
-        wdl: finite_or_zero(cli.wdl),
-        start_wdl: cli.start_wdl.map(finite_or_zero),
-        end_wdl: cli.end_wdl.map(finite_or_zero),
-        scale: finite_or_zero(cli.scale),
-        weight_decay: finite_or_zero(cli.weight_decay),
-        // simple は per-group optimizer 非対応 ([`reject_simple_unsupported_flags`] が弾く)。
-        ft_weight_decay: None,
-        dense_weight_decay: None,
-        bias_weight_decay: None,
-        ft_lr_mult: None,
-        dense_lr_mult: None,
-        bias_lr_mult: None,
-        // `--norm-loss` 有効時のみ factor を記録する (無効時 None)。
-        norm_loss_factor: cli.norm_loss.then_some(cli.norm_loss_factor),
-        qa: id.activation.qa(),
-        qb: nnue_format::simple_weights::QB,
-        loss_kind: if is_wrm { "wrm" } else { "sigmoid" }.to_string(),
-        wrm_in_scaling: is_wrm.then(|| finite_or_zero(cli.wrm_in_scaling)),
-        wrm_in_offset: is_wrm.then(|| finite_or_zero(cli.wrm_in_offset)),
-        wrm_nnue2score: is_wrm.then(|| finite_or_zero(cli.wrm_nnue2score)),
-        wrm_target_offset: is_wrm.then(|| finite_or_zero(cli.wrm_target_offset)),
-        wrm_target_scaling: is_wrm.then(|| finite_or_zero(cli.wrm_target_scaling)),
-        wrm_pow_exp: is_wrm.then(|| finite_or_zero(cli.loss_pow_exp)),
-        wrm_qp_asymmetry: is_wrm.then(|| finite_or_zero(cli.loss_qp_asymmetry)),
-        wrm_weight_boost_w1: is_wrm.then(|| finite_or_zero(cli.loss_weight_boost_w1)),
-        wrm_weight_boost_w2: is_wrm.then(|| finite_or_zero(cli.loss_weight_boost_w2)),
-        score_drop_abs: cli.score_drop_abs,
-        score_clamp_abs: cli.score_clamp_abs.map(i32::from),
-        init_from: cli.init_from.as_deref().map(file_basename),
-        init_preset: init_summary_for_log(cli),
-        test_data: cli.test_data.as_deref().map(file_basename),
-        test_positions: (cli.test_data.is_some() || cli.test_tail_positions.is_some())
-            .then_some(cli.test_positions),
-        test_tail_positions: cli.test_tail_positions,
-        // 実効値を記録 (`--all-optim` 展開込み、caller `run_simple_training` 経由)。
-        tf32,
-        ft_fp16,
-        ft_fp16_out,
-        fp16_opt_state,
-        threads: cli.threads,
-    };
+        teacher_shuffle_buffer_mib,
+        teacher_shuffle,
+        lr_schedule,
+        ExperimentTrainerParams {
+            qat: "off".into(),
+            qat_warmup_steps: None,
+            architecture,
+            feature_set: id.feature_set,
+            threat_width: None,
+            stack_shared_delta: None,
+            l0: id.ft_out,
+            l1: id.l1_out,
+            l2: id.l2_out,
+            num_buckets: None,
+            bucket_mode: None,
+            activation: Some(id.activation.canonical_name().to_string()),
+            progress_coeff: None,
+            optim_groups: None,
+            norm_loss_factor: cli.norm_loss.then_some(cli.norm_loss_factor),
+            qa: id.activation.qa(),
+            qb: nnue_format::simple_weights::QB,
+            tf32,
+            ft_fp16,
+            ft_fp16_out,
+            fp16_opt_state,
+        },
+    );
 
     let data_info = build_data_info(cli, data);
+    let lineage = build_lineage(
+        cli,
+        resume_producer.as_ref(),
+        resumed_superbatch.unwrap_or(start_superbatch.saturating_sub(1)),
+        &params,
+        &data_info,
+    );
 
-    let command = std::env::args().collect::<Vec<_>>().join(" ");
+    let command_args = std::env::args().collect::<Vec<_>>();
+    let command_path_args = crate::cli::path_arg_indices(&command_args);
     let json_path = cli
         .output
         .join("experiments")
@@ -1697,8 +2643,9 @@ pub(crate) fn build_experiment_logger_simple(
         net_id_compact,
         name,
         start_secs,
-        git_commit(),
-        command,
+        crate::build_identity::experiment_commit(),
+        command_args,
+        command_path_args,
         lineage,
         params,
         data_info,
@@ -1771,13 +2718,12 @@ pub(crate) fn run_simple_training(
     // reject しないと clean error が panic に化ける。監査内容は関数 doc を参照。
     reject_simple_unsupported_flags(cli)?;
     require_simple_win_rate_model(cli)?;
-    let data = cli
-        .data
-        .as_ref()
-        .expect("run_simple_training called with --data");
+    let data = cli.data.as_slice();
+    assert!(!data.is_empty(), "run_simple_training called with --data");
 
     let shared = validate_shared_cli(cli, simple_args.ft_fp16_out, simple_args.tf32)?;
     let feature_set = shared.feature_set;
+    let (teacher_shuffle_buffer_mib, teacher_shuffle) = resolve_teacher_shuffle(cli);
     if cli.norm_loss && (!cli.norm_loss_factor.is_finite() || cli.norm_loss_factor < 0.0) {
         return Err(format!(
             "--norm-loss-factor must be finite and >= 0 (got {})",
@@ -1844,12 +2790,6 @@ pub(crate) fn run_simple_training(
         l2_out,
     };
 
-    // Simple は loss kind に関わらず `cli.scale` を量子化 `fv_scale` の算出で参照
-    // するため、WRM 経路でも finite / 正値を要求する (LayerStack は WRM 時に scale
-    // を参照しないので sigmoid 経路でのみ検証していた)。
-    if !(cli.scale.is_finite() && cli.scale > 0.0) {
-        return Err(format!("--scale must be finite and > 0 (got {})", cli.scale).into());
-    }
     // loss_wdl は `require_simple_win_rate_model` が入口で弾く (dense int8 clamp と非整合)
     // ため、simple の loss は WRM に限られる。
     let loss = build_wrm_loss(cli)?;
@@ -1859,6 +2799,10 @@ pub(crate) fn run_simple_training(
     let init_spec = build_simple_init_spec(cli)?;
 
     std::fs::create_dir_all(&cli.output)?;
+    let _transfer_lock = cli
+        .transfer_radam_momentum
+        .then(|| lock_sgd_transfer_destination(&cli.output, &cli.net_id))
+        .transpose()?;
 
     // Simple は bucket-aware progress を持たない: dataloader に渡す
     // `ShogiProgressKPAbs` は zero-weight default (全 position が bucket 4)、
@@ -1869,9 +2813,10 @@ pub(crate) fn run_simple_training(
     println!("[train] CUDA context ready, building SimpleGpuTrainer...");
     println!("[train] optimizer: {}", shared.optimizer.name());
     // 推論側 evaluation scale。FT 活性化出力は活性化に依らず 127-scale のため
-    // fv_scale も活性化非依存 (round(FT_OUTPUT_QA × QB / 学習 scale))。`cli.scale`
-    // は前段で有限・正値を保証済。
-    let fv_scale = nnue_format::simple_weights::simple_fv_scale(cli.scale);
+    // fv_scale も活性化非依存。override 未指定時は
+    // round(FT_OUTPUT_QA × QB / 学習 scale) で導出する。`cli.scale` は前段で
+    // 有限・正値を保証済。
+    let fv_scale = simple_export_fv_scale(simple_args.fv_scale, cli.scale);
     let norm_loss_factor = if cli.norm_loss {
         println!(
             "[train] norm loss active (factor = {})",
@@ -1910,6 +2855,7 @@ pub(crate) fn run_simple_training(
             ft_fp16,
             ft_fp16_out,
             fp16_opt_state,
+            ft_state_host: false,
         },
         &init_spec,
     )
@@ -1928,11 +2874,15 @@ pub(crate) fn run_simple_training(
             e
         }
     })?;
+    trainer.wdl_ignore_draws = cli.wdl_ignore_draws;
+    trainer.l1_lr_mult = cli.l1_lr_mult.unwrap_or(1.0);
 
-    let (resumed_superbatch, resume_parent_id, resumed_lr_horizon): (
+    trainer.adam_bias_correction = cli.adam_bias_correction;
+    let (resumed_superbatch, resume_producer, resumed_lr_horizon, checkpoint_fv_scale): (
         Option<usize>,
-        Option<String>,
+        Option<crate::ckpt::ResumeProducer>,
         Option<usize>,
+        Option<i32>,
     ) = if let Some(init) = &cli.init_from {
         println!(
             "[train] injecting pretrained weights from {} (optimizer state reset)",
@@ -1941,18 +2891,49 @@ pub(crate) fn run_simple_training(
         let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
         let weights = SimpleWeights::load(&mut reader, id)?;
         trainer.load_simple_weights(&weights)?;
-        (None, None, None)
+        (None, None, None, None)
     } else if let Some(ckpt) = &cli.resume {
-        let (sb, parent_id, lr_horizon) = trainer.load_raw_checkpoint(ckpt)?;
-        println!(
-            "[train] resuming from {} at superbatch {}",
-            ckpt.display(),
-            sb + 1
-        );
-        (Some(sb), parent_id, lr_horizon)
+        let (sb, producer, lr_horizon, fv_scale) =
+            trainer.load_raw_checkpoint(ckpt, cli.transfer_radam_momentum)?;
+        if cli.transfer_radam_momentum {
+            println!(
+                "[train] starting SGD from RAdam weights and momentum in {} (source superbatch {sb})",
+                ckpt.display(),
+            );
+        } else {
+            println!(
+                "[train] resuming from {} at superbatch {}",
+                ckpt.display(),
+                sb + 1
+            );
+        }
+        (Some(sb), Some(producer), lr_horizon, fv_scale)
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
+
+    let effective_fv_scale = simple_fv_scale_after_load(
+        simple_args.fv_scale,
+        checkpoint_fv_scale,
+        trainer.fv_scale(),
+    );
+    let fv_scale_source = if simple_args.fv_scale.is_some() {
+        "the --fv-scale override"
+    } else if checkpoint_fv_scale.is_some() {
+        "the raw checkpoint"
+    } else if cli.init_from.is_some() {
+        "the --init-from .bin"
+    } else {
+        "the --scale-derived value"
+    };
+    validate_simple_effective_fv_scale(effective_fv_scale, fv_scale_source, cli.scale)?;
+    trainer.set_fv_scale(effective_fv_scale);
+    println!("[train] fv_scale: {}", trainer.fv_scale());
+    let fv_scale_is_derived =
+        simple_args.fv_scale.is_none() && cli.init_from.is_none() && checkpoint_fv_scale.is_none();
+    if let Some(warning) = simple_fv_scale_warning(cli, fv_scale_is_derived) {
+        eprintln!("[train] warning: {warning}");
+    }
 
     // forward が読む FT weight (factorizer の comb / `--ft-fp16` mirror) を学習開始時の
     // `ft_w` (init / --init-from / --resume いずれか) から一度同期する。以降は factorizer
@@ -1960,7 +2941,10 @@ pub(crate) fn run_simple_training(
     // かつ `--ft-fp16` 未指定なら no-op。
     trainer.sync_ft_forward_weights()?;
 
-    let start_superbatch = shared.start_superbatch(cli, resumed_superbatch)?;
+    let start_superbatch = shared.start_superbatch(
+        cli,
+        resumed_superbatch.filter(|_| !cli.transfer_radam_momentum),
+    )?;
     if start_superbatch > cli.superbatches {
         return Err(format!(
             "--start-superbatch {start_superbatch} > --superbatches {} (nothing to train)",
@@ -1969,9 +2953,18 @@ pub(crate) fn run_simple_training(
         .into());
     }
 
-    let lr_scheduler = build_lr_scheduler(cli, resumed_lr_horizon)?;
+    let lr_scheduler = build_resumed_lr_scheduler(cli, resumed_lr_horizon, trainer.lr_total_steps)?;
+    trainer.lr_total_steps = match &lr_scheduler {
+        LrSchedulerEnum::StepOneCycle(s) => Some(s.total_steps),
+        _ => None,
+    };
     let wdl_scheduler = build_wdl_scheduler(cli)?;
     let cfg = TrainingConfig {
+        control_file: cli.control_file.clone(),
+        resume_checkpoint: cli.resume.clone().filter(|_| !cli.transfer_radam_momentum),
+        resume_superbatch_override: cli.start_superbatch.is_some(),
+        resume_input: cli.resume_input.into(),
+        progress_coeff: None,
         net_id: cli.net_id.clone(),
         feature_set,
         output_dir: cli.output.clone(),
@@ -1980,12 +2973,23 @@ pub(crate) fn run_simple_training(
         batches_per_superbatch: cli.batches_per_superbatch,
         batch_size: cli.batch_size,
         save_rate: cli.save_rate,
+        latest_checkpoint_rate: cli.latest_checkpoint_rate,
         fv_scale: Some(trainer.fv_scale()),
         output_format: cli.output_format.into(),
         keep_raw_checkpoints: cli.keep_checkpoints,
         loss,
+        validation_wdl: cli.validation_wdl,
+        wdl_jitter: cli.wdl_jitter(),
         score_drop_abs: cli.score_drop_abs,
+        sampling: cli.sampling(),
         score_clamp_abs: cli.score_clamp_abs,
+        score_source: cli.score_source().map(ScoreSource::to_path_buf),
+        mix_sources: cli.mix_sources(),
+        mix_seed: cli.mix_seed,
+        tree_sample_eval_only: cli.tree_sample_eval_only,
+        teacher_shuffle_buffer_mib,
+        teacher_shuffle,
+        teacher_shuffle_seed: cli.teacher_shuffle_seed,
         threads: cli.threads,
         test_data: cli.test_data.clone(),
         test_positions: cli.test_positions,
@@ -1999,26 +3003,44 @@ pub(crate) fn run_simple_training(
         monitor_active_features: cli.monitor_active_features,
     };
 
+    let keep_bucket = cfg.sampling.prepare_keep_bucket()?;
+    let sampling_params = SamplingParams::with_prepared_keep_bucket(
+        cfg.tree_sample_eval_only,
+        cfg.sampling.clone(),
+        keep_bucket.as_ref(),
+    );
     let mut experiment = build_experiment_logger_simple(
         cli,
+        sampling_params,
         id,
         start_superbatch,
         resumed_superbatch,
-        resume_parent_id,
+        resume_producer,
         data,
+        teacher_shuffle_buffer_mib,
+        teacher_shuffle,
         ft_fp16,
         ft_fp16_out,
         fp16_opt_state,
         tf32,
-        lr_scheduler.to_string(),
+        &lr_scheduler,
         trainer.fv_scale(),
     );
     println!("[train] experiment log: {}", experiment.path().display());
+    if let Some(decay) = cli.l1_shared_weight_decay {
+        println!("[train] l1_shared_weight_decay={decay}");
+    }
+    if cli.adam_bias_correction {
+        println!("[train] adam_bias_correction=true");
+    }
+    if let Some(mult) = cli.l1_lr_mult {
+        println!("[train] l1_lr_mult={mult}");
+    }
 
-    let result = nnue_train::trainer::run(
+    let result = nnue_train::trainer::run_with_prepared_keep_bucket(
         &mut trainer,
         data,
-        &progress,
+        (&progress, keep_bucket),
         &lr_scheduler,
         &wdl_scheduler,
         &cfg,
@@ -2040,6 +3062,100 @@ pub(crate) fn run_simple_training(
 #[cfg(test)]
 mod shared_cli_tests {
     use super::*;
+
+    #[test]
+    fn path_options_refuse_argument_shapes_whose_positions_cannot_be_tracked() {
+        use clap::{Arg, Command, value_parser};
+        let path = || {
+            Arg::new("data")
+                .long("data")
+                .value_parser(value_parser!(std::path::PathBuf))
+        };
+        let collect = |command: Command| crate::cli::collect_path_options_for_test(&command);
+        assert_eq!(
+            collect(Command::new("t").arg(path())),
+            Some(vec!["data".to_string()])
+        );
+        assert_eq!(collect(Command::new("t").arg(path().short('d'))), None);
+        assert_eq!(collect(Command::new("t").arg(path().num_args(1..))), None);
+        assert_eq!(
+            collect(Command::new("t").subcommand(Command::new("sub").arg(path().short('d')))),
+            None
+        );
+        assert_eq!(
+            collect(
+                Command::new("t")
+                    .arg(path())
+                    .arg(Arg::new("label").long("label").allow_hyphen_values(true))
+            ),
+            None
+        );
+        assert_eq!(
+            collect(
+                Command::new("t").arg(path()).arg(
+                    Arg::new("scale")
+                        .long("scale")
+                        .allow_hyphen_values(true)
+                        .value_parser(value_parser!(i32))
+                )
+            ),
+            Some(vec!["data".to_string()])
+        );
+    }
+
+    #[test]
+    fn path_arg_indices_marks_values_of_path_arguments() {
+        let argv: Vec<String> = [
+            "nnue-train",
+            "--data",
+            "/srv/teachers/private alice",
+            "--test-data=floodgate.psv",
+            "--lr",
+            "0.001",
+            "layerstack",
+            "--progress-coeff",
+            "progress.bin",
+            "--fv-scale",
+            "37",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        assert_eq!(crate::cli::path_arg_indices(&argv), Some(vec![2, 3, 8]));
+
+        let repeated: Vec<String> = [
+            "nnue-train",
+            "--data",
+            "/private/a.psv",
+            "layerstack",
+            "--data",
+            "/private/b.psv",
+            "--net-id=/private/b.psv",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        // global 引数を 2 回指定すると clap は最後の値しか持たず、位置の値と食い違うので書かない。
+        assert_eq!(crate::cli::path_arg_indices(&repeated), None);
+
+        let same_value: Vec<String> = [
+            "nnue-train",
+            "--data",
+            "x.psv",
+            "--net-id=x.psv",
+            "layerstack",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        assert_eq!(crate::cli::path_arg_indices(&same_value), Some(vec![2]));
+
+        let invalid: Vec<String> = ["nnue-train", "--no-such-option"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        assert_eq!(crate::cli::path_arg_indices(&invalid), None);
+    }
 
     #[test]
     fn layerstack_fv_scale_follows_loss_and_override() {
@@ -2078,6 +3194,55 @@ mod shared_cli_tests {
             );
         }
     }
+
+    #[test]
+    fn simple_fv_scale_derives_or_uses_override() {
+        assert_eq!(simple_export_fv_scale(None, 1200.0), 7);
+        assert_eq!(simple_export_fv_scale(Some(14), 1200.0), 14);
+
+        let cli =
+            Cli::try_parse_from(["nnue-trainer", "simple", "--fv-scale", "14"]).expect("cli parse");
+        let ArchCommand::Simple(args) = cli.arch else {
+            unreachable!()
+        };
+        assert_eq!(args.fv_scale, Some(14));
+
+        for invalid in ["0", "-1"] {
+            let error = Cli::try_parse_from(["nnue-trainer", "simple", "--fv-scale", invalid])
+                .expect_err("non-positive fv_scale must be rejected")
+                .to_string();
+            assert!(
+                error.contains("fv_scale must be greater than zero"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn simple_fv_scale_resolves_override_then_checkpoint_then_loaded_value() {
+        let loaded_from_bin = 7;
+        let derived = simple_export_fv_scale(None, 1200.0);
+
+        assert_eq!(simple_fv_scale_after_load(Some(21), Some(14), derived), 21);
+        assert_eq!(simple_fv_scale_after_load(None, Some(14), derived), 14);
+        assert_eq!(simple_fv_scale_after_load(None, None, derived), derived);
+        assert_eq!(simple_fv_scale_after_load(None, None, loaded_from_bin), 7);
+    }
+
+    #[test]
+    fn simple_scale_that_derives_zero_fv_scale_is_rejected() {
+        let score_scale = 20_000.0;
+        let fv_scale = simple_export_fv_scale(None, score_scale);
+        assert_eq!(fv_scale, 0);
+
+        let err =
+            validate_simple_effective_fv_scale(fv_scale, "the --scale-derived value", score_scale)
+                .expect_err("zero effective fv_scale must reject");
+        let message = err.to_string();
+        assert!(message.contains("resolved to 0 from the --scale-derived value"));
+        assert!(message.contains("lower --scale (currently 20000)"));
+        assert!(message.contains("set a positive --fv-scale explicitly"));
+    }
     use clap::Parser;
 
     fn parse(extra: &[&str]) -> Cli {
@@ -2088,11 +3253,201 @@ mod shared_cli_tests {
         Cli::try_parse_from(argv).expect("cli parse")
     }
 
+    #[test]
+    fn latest_checkpoint_rate_validates_range_and_training_mode() {
+        assert_eq!(parse(&[]).latest_checkpoint_rate, None);
+        for rate in ["0", "3", "4"] {
+            let cli = parse(&["--save-rate", "3", "--latest-checkpoint-rate", rate]);
+            let error = cli.validate_latest_checkpoint_rate().unwrap_err();
+            assert!(
+                error.contains("must be >= 1 and less than --save-rate"),
+                "{error}"
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "nnue-trainer",
+            "--save-rate",
+            "3",
+            "simple",
+            "--latest-checkpoint-rate",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(cli.latest_checkpoint_rate, Some(1));
+        cli.validate_latest_checkpoint_rate().unwrap();
+
+        for mode in [&["--eval-only"][..], &["--rescore-input", "input.psv"]] {
+            let mut args = vec!["--latest-checkpoint-rate", "1"];
+            args.extend_from_slice(mode);
+            let error = parse(&args).validate_latest_checkpoint_rate().unwrap_err();
+            assert!(
+                error.contains("cannot be combined with evaluation-only or rescoring"),
+                "{error}"
+            );
+        }
+        for mode in [&["--threat-norm-dump"][..], &["--threat-ablate", "all"]] {
+            let mut args = vec!["--latest-checkpoint-rate", "1"];
+            args.extend_from_slice(mode);
+            let error = parse(&args).validate_latest_checkpoint_rate().unwrap_err();
+            assert!(
+                error.contains(&format!("cannot be combined with {}", mode[0])),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ft_row_lr_cli_validates_range_and_requires_threat_features() {
+        use shogi_features::ThreatProfile;
+
+        let base = FeatureSet::HalfKaHmMerged.spec();
+        let threat = base.with_threat_profile(ThreatProfile::CrossSide);
+        let validate = |cli: &Cli, feature_set| {
+            let ArchCommand::LayerStack(args) = &cli.arch else {
+                unreachable!()
+            };
+            validate_ft_row_lr_mults(cli, args, feature_set)
+        };
+        for name in ["--ft-piece-lr-mult", "--threat-lr-mult"] {
+            for value in ["-0.01", "NaN", "inf"] {
+                let flag = format!("{name}={value}");
+                let error = validate(&parse(&[&flag]), threat).unwrap_err().to_string();
+                assert!(error.contains(&format!("{name} must be finite and >= 0")));
+            }
+        }
+        let cli = parse(&["--ft-piece-lr-mult", "0", "--threat-lr-mult", "0"]);
+        assert_eq!(
+            (cli.ft_piece_lr_mult, cli.threat_lr_mult),
+            (Some(0.0), Some(0.0))
+        );
+        assert!(validate(&cli, threat).is_ok());
+        assert!(
+            validate(&cli, base)
+                .unwrap_err()
+                .to_string()
+                .contains("--threat-lr-mult requires Threat features")
+        );
+    }
+
+    #[test]
+    fn different_ft_row_rates_require_an_eligible_fused_optimizer() {
+        use shogi_features::ThreatProfile;
+
+        let base = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let threat = base.with_threat_profile(ThreatProfile::CrossSide);
+        let validate = |cli: &Cli, feature_set| {
+            let ArchCommand::LayerStack(args) = &cli.arch else {
+                unreachable!()
+            };
+            validate_ft_row_lr_mults(cli, args, feature_set)
+        };
+        let cli = parse(&["--ft-piece-lr-mult", "0"]);
+        if cfg!(feature = "native") {
+            assert!(validate(&cli, base).is_ok());
+            assert!(validate(&cli, threat.with_threat_width(32)).is_ok());
+            assert!(
+                validate(&cli, threat.with_threat_width(30))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--threat-width")
+            );
+            let mut diagnostic = parse(&["--ft-piece-lr-mult", "0"]);
+            diagnostic.precision_steps = vec![1];
+            assert!(
+                validate(&diagnostic, base)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--precision-steps")
+            );
+            let mut psqt = parse(&["--ft-piece-lr-mult", "0"]);
+            if let ArchCommand::LayerStack(args) = &mut psqt.arch {
+                args.psqt = true;
+            }
+            assert!(
+                validate(&psqt, base)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--psqt")
+            );
+        } else {
+            assert!(
+                validate(&cli, base)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("native CUDA")
+            );
+        }
+        let identity = parse(&["--ft-piece-lr-mult", "1", "--threat-lr-mult", "1"]);
+        assert!(validate(&identity, threat.with_threat_width(30)).is_ok());
+    }
+
     fn shared_cli_error(extra: &[&str], ft_fp16_out: bool) -> String {
         match validate_shared_cli(&parse(extra), ft_fp16_out, false) {
             Ok(_) => panic!("shared CLI validation unexpectedly accepted input"),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn resume_batch_change_preserves_one_cycle_horizon_and_superbatch_rate() {
+        use nnue_train::schedule::LrScheduler;
+        let original = parse(&[
+            "--lr-schedule",
+            "one-cycle",
+            "--superbatches",
+            "20",
+            "--batch-size",
+            "128",
+            "--batches-per-superbatch",
+            "10",
+        ]);
+        let resumed = parse(&[
+            "--lr-schedule",
+            "one-cycle",
+            "--superbatches",
+            "30",
+            "--batch-size",
+            "64",
+            "--batches-per-superbatch",
+            "20",
+        ]);
+        let before = build_lr_scheduler(&original, None).unwrap();
+        let after = build_lr_scheduler(&resumed, before.horizon()).unwrap();
+        assert_eq!(before.horizon(), after.horizon());
+        for sb in [2, 10, 19, 20] {
+            assert_eq!(before.lr(9, sb).to_bits(), after.lr(19, sb).to_bits());
+        }
+        for value in ["NaN", "inf", "-0.1"] {
+            let flag = format!("--l1-shared-weight-decay={value}");
+            assert!(
+                validate_nonnegative_optim_flags(per_group_optim_flags(&parse(&[&flag]))).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn adam_bias_correction_requires_adamw() {
+        for optimizer in ["ranger", "radam", "sgd"] {
+            assert!(
+                shared_cli_error(&["--optimizer", optimizer, "--adam-bias-correction"], false)
+                    .contains("requires --optimizer adamw")
+            );
+        }
+        let cli = parse(&[
+            "--optimizer",
+            "adamw",
+            "--adam-bias-correction",
+            "--l1-shared-weight-decay",
+            "0.3",
+        ]);
+        assert!(cli.adam_bias_correction);
+        assert!(validate_shared_cli(&cli, false, false).is_ok());
+        assert_eq!(
+            resolve_layerstack_optim_groups(&cli)
+                .effective(crate::optim_groups::OptimGroupKind::L1Shared, 0.1)
+                .0,
+            0.3
+        );
     }
 
     #[test]
@@ -2110,6 +3465,11 @@ mod shared_cli_tests {
             shared_cli_error(&["--lr-gamma", "NaN"], false)
                 .contains("--lr-gamma must be finite and > 0")
         );
+        for arg in ["--l1-lr-mult=NaN", "--l1-lr-mult=inf", "--l1-lr-mult=-1"] {
+            assert!(
+                shared_cli_error(&[arg], false).contains("--l1-lr-mult must be finite and >= 0")
+            );
+        }
         assert!(
             shared_cli_error(&["--weight-decay=-1"], false)
                 .contains("--weight-decay must be finite and >= 0")
@@ -2140,6 +3500,124 @@ mod shared_cli_tests {
                 .expect("valid shared CLI");
             assert_eq!(shared.optimizer, expected, "--optimizer {arg}");
         }
+    }
+
+    #[test]
+    fn radam_momentum_transfer_requires_checkpoint_rate_and_data() {
+        let with_checkpoint = [
+            "nnue-trainer",
+            "layerstack",
+            "--resume",
+            "state.ckpt",
+            "--data",
+            "teacher.psv",
+            "--optimizer",
+            "sgd",
+            "--transfer-radam-momentum",
+        ];
+        assert!(
+            Cli::try_parse_from(with_checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("--lr")
+        );
+        let without_data = [
+            "nnue-trainer",
+            "layerstack",
+            "--resume",
+            "state.ckpt",
+            "--optimizer",
+            "sgd",
+            "--transfer-radam-momentum",
+            "--lr",
+            "0.01",
+        ];
+        assert!(
+            Cli::try_parse_from(without_data)
+                .unwrap_err()
+                .to_string()
+                .contains("--data")
+        );
+        let valid = parse(&[
+            "--resume",
+            "state.ckpt",
+            "--data",
+            "teacher.psv",
+            "--optimizer",
+            "sgd",
+            "--transfer-radam-momentum",
+            "--lr",
+            "0.01",
+        ]);
+        let shared = validate_shared_cli(&valid, false, false).expect("valid SGD transfer");
+        assert_eq!(shared.optimizer, OptimizerKind::Sgd);
+        assert_eq!(shared.start_superbatch(&valid, None).unwrap(), 1);
+        let wrong_optimizer = shared_cli_error(
+            &[
+                "--resume",
+                "state.ckpt",
+                "--data",
+                "teacher.psv",
+                "--transfer-radam-momentum",
+                "--lr",
+                "0.01",
+            ],
+            false,
+        );
+        assert!(wrong_optimizer.contains("requires --optimizer sgd"));
+    }
+
+    #[test]
+    fn sgd_transfer_refuses_to_reuse_checkpoint_names() {
+        let dir =
+            std::env::temp_dir().join(format!("tatara-sgd-destination-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Source-1.CKPT"), b"source").unwrap();
+        assert!(lock_sgd_transfer_destination(&dir, "source").is_err());
+        let lock = lock_sgd_transfer_destination(&dir, "team/New-Net").unwrap();
+        assert!(lock_sgd_transfer_destination(&dir, "team/new-net").is_err());
+        drop(lock);
+        assert!(lock_sgd_transfer_destination(&dir, "team/new-net").is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sgd_transfer_refuses_latest_checkpoint_for_nested_net_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "tatara-sgd-latest-destination-{}",
+            std::process::id()
+        ));
+        let latest = dir.join("latest-checkpoints/team");
+        std::fs::create_dir_all(&latest).unwrap();
+        std::fs::write(latest.join("Other-Net-1.ckpt"), b"other").unwrap();
+        std::fs::write(latest.join("New-Net-1.loader.json"), b"orphan").unwrap();
+        assert!(lock_sgd_transfer_destination(&dir, "team/new-net").is_ok());
+
+        std::fs::write(latest.join("New-Net-1.CKPT"), b"source").unwrap();
+        let error = lock_sgd_transfer_destination(&dir, "team/new-net").unwrap_err();
+        assert!(error.to_string().contains("would reuse checkpoint names"));
+        assert!(latest.join("New-Net-1.CKPT").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sgd_transfer_outside_output_checks_only_regular_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "tatara-sgd-outside-destination-{}",
+            std::process::id()
+        ));
+        let output = dir.join("run");
+        let latest = output.join(LATEST_CHECKPOINTS_DIR);
+        std::fs::create_dir_all(&latest).unwrap();
+        std::fs::write(latest.join("x-1.ckpt"), b"unrelated").unwrap();
+        std::fs::write(output.join("x-1.ckpt"), b"unrelated").unwrap();
+        let lock = lock_sgd_transfer_destination(&output, "../x").unwrap();
+        drop(lock);
+
+        std::fs::write(dir.join("x-1.ckpt"), b"conflict").unwrap();
+        let error = lock_sgd_transfer_destination(&output, "../x").unwrap_err();
+        assert!(error.to_string().contains("would reuse checkpoint names"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2250,6 +3728,69 @@ mod tests {
         );
     }
 
+    /// `params.bucket_mode` は CLI の生文字列ではなくパース済み mode の canonical 名
+    /// を記録する。非推奨 alias で起動した run の experiment.json にも alias 綴りが
+    /// 混入しないことを固定する。
+    #[test]
+    fn layerstack_logger_records_canonical_bucket_mode_for_alias_input() {
+        let dir = std::env::temp_dir().join(format!("tatara-bucket-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let data = dir.join("teacher.psv");
+        std::fs::write(&data, [0u8; PSV_RECORD_BYTES as usize]).expect("write teacher");
+
+        let out = dir.join("out");
+        let out_str = out.to_str().expect("utf8 path");
+        let cli = Cli::try_parse_from([
+            "nnue-trainer",
+            "--output",
+            out_str,
+            "layerstack",
+            "--bucket-mode",
+            BucketMode::LEGACY_PROGRESS_KPABS_NAME,
+        ])
+        .expect("cli parse");
+        let ArchCommand::LayerStack(ref layerstack) = cli.arch else {
+            unreachable!("layerstack subcommand was requested");
+        };
+        let bucket_mode = validate_bucket_mode(layerstack).expect("alias must be accepted");
+
+        let logger = build_experiment_logger(
+            &cli,
+            SamplingParams::default(),
+            layerstack,
+            nnue_format::LayerStackHead::SplitSkip,
+            crate::qat::QatMode::Dense,
+            Some(100),
+            bucket_mode,
+            FeatureSet::HalfKaHmMerged.spec(),
+            1,
+            None,
+            None,
+            std::slice::from_ref(&data),
+            256,
+            false,
+            &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
+            None,
+        );
+        logger.write().expect("write experiment.json");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(logger.path()).expect("read json"))
+                .expect("parse json");
+        assert_eq!(
+            json["params"]["bucket_mode"],
+            serde_json::json!(BucketMode::ProgressKpAbs.canonical_name())
+        );
+        assert_eq!(json["params"]["qat"], "dense");
+        assert_eq!(json["params"]["qat_warmup_steps"], 100);
+        assert!(
+            layerstack.qat.is_none(),
+            "metadata uses the inherited effective mode"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `results.fv_scale` は builder に渡された実効値 (trainer が export に使う値) を
     /// 記録する。CLI の `--scale` から再計算すると `--init-from` で入力 `.bin` の値を
     /// 引き継いだ場合に export と食い違うため、素通しであることを固定する。
@@ -2275,6 +3816,7 @@ mod tests {
 
         let logger = build_experiment_logger_simple(
             &cli,
+            SamplingParams::default(),
             SimpleId {
                 feature_set: FeatureSet::HalfKp.spec(),
                 activation: SimpleActivation::CReLU,
@@ -2285,12 +3827,14 @@ mod tests {
             0,
             None,
             None,
-            &data,
+            std::slice::from_ref(&data),
+            256,
+            true,
             false,
             false,
             false,
             false,
-            "step".to_string(),
+            &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
             effective,
         );
         logger.write().expect("write experiment.json");
@@ -2328,9 +3872,9 @@ mod tests {
             .collect();
         assert_eq!(specified, ["--bias-weight-decay"]);
 
-        // 6 flag 全指定で表の (CLI 名 → Cli field) 配線を値で照合する (table の
-        // copy-paste 取り違えを検出)。
         let cli = parse(&[
+            "--l1-shared-weight-decay",
+            "0.4",
             "--ft-weight-decay",
             "0.1",
             "--dense-weight-decay",
@@ -2346,9 +3890,9 @@ mod tests {
         ]);
         let values: Vec<f32> = per_group_optim_flags(&cli)
             .iter()
-            .map(|(_, v)| v.expect("all six flags set"))
+            .map(|(_, v)| v.expect("all flags set"))
             .collect();
-        assert_eq!(values, [0.1, 0.2, 0.3, 1.5, 2.0, 0.5]);
+        assert_eq!(values, [0.4, 0.1, 0.2, 0.3, 1.5, 2.0, 0.5]);
     }
 
     #[test]
@@ -2390,5 +3934,181 @@ mod tests {
         assert!(!m2.contains("smaller `--threat-profile`"));
         assert!(m2.contains("lower `--l1`"));
         assert!(m2.contains("smaller `--batch-size`"));
+    }
+
+    fn producer(net_id: Option<&str>, fingerprint: Option<u64>) -> crate::ckpt::ResumeProducer {
+        crate::ckpt::ResumeProducer {
+            run_id: Some("run-a".to_string()),
+            net_id: net_id.map(str::to_string),
+            recipe_fingerprint: fingerprint,
+        }
+    }
+
+    #[test]
+    fn lineage_kind_follows_net_id_and_recipe() {
+        let same = producer(Some("net-a"), Some(7));
+        assert_eq!(
+            resolve_lineage_kind(None, Some(&same), "net-a", 7),
+            Some(LineageKind::Resume)
+        );
+        assert_eq!(
+            resolve_lineage_kind(None, Some(&same), "net-b", 7),
+            Some(LineageKind::Fork)
+        );
+        assert_eq!(
+            resolve_lineage_kind(None, Some(&same), "net-a", 8),
+            Some(LineageKind::Fork)
+        );
+    }
+
+    #[test]
+    fn lineage_kind_is_unknown_for_old_checkpoints_unless_requested() {
+        let legacy = producer(None, None);
+        assert_eq!(resolve_lineage_kind(None, Some(&legacy), "net-a", 7), None);
+        assert_eq!(resolve_lineage_kind(None, None, "net-a", 7), None);
+        assert_eq!(
+            resolve_lineage_kind(
+                Some(LineageKind::Fork),
+                Some(&producer(Some("net-a"), Some(7))),
+                "net-a",
+                7
+            ),
+            Some(LineageKind::Fork)
+        );
+        assert_eq!(
+            resolve_lineage_kind(Some(LineageKind::Resume), Some(&legacy), "net-a", 7),
+            Some(LineageKind::Resume)
+        );
+    }
+
+    #[test]
+    fn lineage_kind_flag_requires_resume() {
+        let argv = ["nnue-trainer", "--lineage-kind", "fork", "layerstack"];
+        assert!(Cli::try_parse_from(argv).is_err());
+        let cli = parse(&["--resume", "net-a-420.ckpt", "--lineage-kind", "fork"]);
+        assert_eq!(cli.lineage_kind, Some(crate::cli::LineageKindArg::Fork));
+    }
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn load_ft_source(
+    path: &std::path::Path,
+    feature_set: shogi_features::FeatureSetSpec,
+    ft_out: usize,
+    psqt_routing: Option<(BucketMode, usize)>,
+) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
+    use nnue_format::layerstack_weights::{read_layerstack_arch, stored_num_buckets};
+    use std::io::{Read, Seek};
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let arch = read_layerstack_arch(&mut file)?;
+    let affine_dims: Vec<usize> = arch
+        .split("AffineTransform[")
+        .skip(1)
+        .map(|s| s.split("<-").next().unwrap().parse::<usize>())
+        .collect::<Result<_, _>>()?;
+    if affine_dims.len() != 3 {
+        return Err("invalid LayerStack affine dimensions".into());
+    }
+    file.rewind()?;
+    let mut header = vec![0; 16 + arch.len()];
+    file.read_exact(&mut header)?;
+    let buckets = stored_num_buckets(&header)?;
+    file.rewind()?;
+    let weights = LayerStackWeights::load_quantised_with_psqt(
+        &mut file,
+        feature_set,
+        ft_out,
+        affine_dims[2],
+        affine_dims[1],
+        buckets,
+        psqt_routing.is_some(),
+    )?;
+    if let Some((target_mode, target_buckets)) = psqt_routing {
+        let source_spec = weights.bucket_spec.ok_or(
+            "--init-ft-only with --psqt requires ls_bucket= in the source net to verify PSQT routing",
+        )?;
+        if !matches!(target_mode, BucketMode::Spec(spec) if spec == source_spec)
+            || target_buckets != weights.num_buckets
+        {
+            return Err(
+                "--init-ft-only with --psqt requires matching bucket mode, count and spec".into(),
+            );
+        }
+    }
+    Ok(weights)
+}
+
+#[cfg(test)]
+mod ft_source_tests {
+    use super::*;
+
+    #[test]
+    fn ft_source_reads_its_own_output_dimensions_and_bucket_count() {
+        let spec = shogi_features::FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(shogi_features::ThreatProfile::CrossSide)
+            .with_threat_width(2);
+        let mut source = LayerStackWeights::zeroed(spec, 4, 6, 8, 3);
+        source.bucket_spec = Some("ownking:2/3".parse().unwrap());
+        source
+            .ft_w
+            .fill(16.0 / nnue_format::layerstack_weights::QA as f32);
+        source
+            .ft_b
+            .fill(32.0 / nnue_format::layerstack_weights::QA as f32);
+        let path =
+            std::env::temp_dir().join(format!("tatara-ft-source-{}.bin", std::process::id()));
+        source
+            .save_quantised(&mut std::fs::File::create(&path).unwrap(), None)
+            .unwrap();
+        let loaded = load_ft_source(&path, spec, 4, None).unwrap();
+        assert!(loaded.ft_w == source.ft_w);
+        assert_eq!(loaded.ft_b, source.ft_b);
+        assert_eq!(loaded.num_buckets, 3);
+        assert_eq!(loaded.bucket_spec, source.bucket_spec);
+        assert!(load_ft_source(&path, spec.with_threat_width(4), 4, None).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ft_source_with_psqt_requires_verifiable_matching_routing() {
+        let features = FeatureSet::HalfKp.spec();
+        let mut source = LayerStackWeights::zeroed_with_psqt(features, 4, 4, 4, 9);
+        let path = std::env::temp_dir().join(format!("tatara-ft-psqt-{}.bin", std::process::id()));
+        let write_source = |source: &LayerStackWeights| {
+            source
+                .save_quantised(&mut std::fs::File::create(&path).unwrap(), None)
+                .unwrap();
+        };
+        write_source(&source);
+        let err = load_ft_source(&path, features, 4, Some((BucketMode::ProgressKpAbs, 9)))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("requires ls_bucket="), "{err}");
+
+        let spec = "handmajor3+ownking:2/3".parse().unwrap();
+        source.bucket_spec = Some(spec);
+        write_source(&source);
+        for target in [
+            (BucketMode::KingRank9, 9),
+            (
+                BucketMode::Spec("handmajor3+oppking:2/3".parse().unwrap()),
+                9,
+            ),
+            (BucketMode::Spec(spec), 8),
+        ] {
+            let err = load_ft_source(&path, features, 4, Some(target))
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("matching bucket mode, count and spec"),
+                "{err}"
+            );
+        }
+        let loaded = load_ft_source(&path, features, 4, Some((BucketMode::Spec(spec), 9))).unwrap();
+        assert_eq!(loaded.bucket_spec, source.bucket_spec);
+        assert_eq!(loaded.psqt_w, source.psqt_w);
+        std::fs::remove_file(path).unwrap();
     }
 }

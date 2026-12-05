@@ -20,9 +20,10 @@ pub use gpu_kernels::pointwise::radam_step::radam_compute_step_size_denom;
 /// | ranger | RAdam rectified schedule            | 0.99  | あり      |
 /// | radam  | RAdam rectified schedule            | 0.9   | なし      |
 /// | adamw  | 常に (1, 1) = bias correction なし  | 0.9   | なし      |
+/// | sgd    | classical momentum, no variance scaling | 0.9 | なし |
 ///
 /// `adamw` は bullet (`trainer/src/optimiser/adam.rs`) の AdamW と同じく
-/// bias correction を持たない `p -= lr * m / (sqrt(v) + eps)` 形。beta1 の
+/// 既定では bias correction を持たない `p -= lr * m / (sqrt(v) + eps)` 形。beta1 の
 /// 既定値も bullet の各 optimiser default (Ranger 0.99 / RAdam・AdamW 0.9)
 /// に合わせている。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,8 +32,10 @@ pub enum OptimizerKind {
     Ranger,
     /// rectified Adam (Liu et al. 2019)。lookahead なし。
     RAdam,
-    /// decoupled weight decay + weight clamp 付き Adam。bias correction なし。
+    /// Decoupled weight decay and weight clamp, with optional bias correction.
     AdamW,
+    /// SGD with classical momentum.
+    Sgd,
 }
 
 impl OptimizerKind {
@@ -44,6 +47,8 @@ impl OptimizerKind {
             Some(Self::RAdam)
         } else if s.eq_ignore_ascii_case("adamw") {
             Some(Self::AdamW)
+        } else if s.eq_ignore_ascii_case("sgd") {
+            Some(Self::Sgd)
         } else {
             None
         }
@@ -55,6 +60,7 @@ impl OptimizerKind {
             Self::Ranger => "ranger",
             Self::RAdam => "radam",
             Self::AdamW => "adamw",
+            Self::Sgd => "sgd",
         }
     }
 
@@ -62,7 +68,47 @@ impl OptimizerKind {
     pub fn beta1(self) -> f32 {
         match self {
             Self::Ranger => RangerParams::DEFAULT.beta1,
-            Self::RAdam | Self::AdamW => 0.9,
+            Self::RAdam | Self::AdamW | Self::Sgd => 0.9,
+        }
+    }
+
+    /// Keep the unused second moment at zero for SGD.
+    pub fn kernel_beta2(self, beta2: f32) -> f32 {
+        match self {
+            Self::Sgd => 1.0,
+            _ => beta2,
+        }
+    }
+
+    /// The kernel applies decay at the scaled step rate, so undo SGD's gradient scaling.
+    pub fn kernel_weight_decay(self, decay: f32) -> f32 {
+        match self {
+            Self::Sgd => decay * (1.0 - self.beta1()),
+            _ => decay,
+        }
+    }
+
+    /// Returns kernel step size, denominator mode, epsilon and decay multiplier.
+    /// Corrected AdamW rescales epsilon with sqrt(1-beta2^t); inverse step scaling
+    /// keeps decoupled decay at the group learning rate rather than the corrected rate.
+    pub fn kernel_scalars(
+        self,
+        step: u64,
+        beta2: f32,
+        threshold: f32,
+        eps: f32,
+        bias_correction: bool,
+    ) -> (f32, i32, f32, f32) {
+        if bias_correction {
+            assert_eq!(self, Self::AdamW);
+            assert!(step > 0);
+            let bc1 = 1.0 - (self.beta1() as f64).powf(step as f64);
+            let sqrt_bc2 = (1.0 - (beta2 as f64).powf(step as f64)).sqrt();
+            let scale = (sqrt_bc2 / bc1) as f32;
+            (scale, 1, eps * sqrt_bc2 as f32, scale.recip())
+        } else {
+            let (scale, denom) = self.step_size_denom(step, beta2, threshold);
+            (scale, denom, eps, 1.0)
         }
     }
 
@@ -83,6 +129,8 @@ impl OptimizerKind {
                 radam_compute_step_size_denom(step, self.beta1(), beta2, n_sma_threshold)
             }
             Self::AdamW => (1.0, 1),
+            // The stored mean is (1 - beta1) times the classical momentum buffer.
+            Self::Sgd => ((1.0 - self.beta1()).recip(), 0),
         }
     }
 }
@@ -141,6 +189,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrected_adamw_matches_unbiased_moments_over_multiple_steps() {
+        use gpu_kernels::pointwise::radam_step::radam_step_cpu;
+        let kind = OptimizerKind::AdamW;
+        let (beta1, beta2, eps, lr, wd) = (kind.beta1(), 0.999_f32, 1e-4_f32, 0.03_f32, 0.2_f32);
+        let (mut w, mut m, mut v) = ([0.4_f32], [0.0_f32], [0.0_f32]);
+        let (mut expected, mut mean, mut variance) = (0.4_f64, 0.0_f64, 0.0_f64);
+        for step in 1..=32 {
+            let gradient = if step % 3 == 0 {
+                -0.0002_f32
+            } else {
+                0.0001_f32
+            };
+            let (scale, denom, epsilon, decay_mult) =
+                kind.kernel_scalars(step, beta2, 5.0, eps, true);
+            radam_step_cpu(
+                &mut w,
+                &mut m,
+                &mut v,
+                &mut [gradient],
+                lr,
+                scale,
+                denom,
+                wd * decay_mult,
+                beta1,
+                beta2,
+                epsilon,
+                -10.0,
+                10.0,
+                1,
+            );
+            let (b1, b2, g) = (f64::from(beta1), f64::from(beta2), f64::from(gradient));
+            mean = b1 * mean + (1.0 - b1) * g;
+            variance = b2 * variance + (1.0 - b2) * g * g;
+            let m_hat = mean / (1.0 - b1.powf(step as f64));
+            let v_hat = variance / (1.0 - b2.powf(step as f64));
+            expected = expected * (1.0 - f64::from(lr) * f64::from(wd))
+                - f64::from(lr) * m_hat / (v_hat.sqrt() + f64::from(eps));
+            assert!((f64::from(w[0]) - expected).abs() < 2e-6, "step {step}");
+        }
+    }
+
+    #[test]
+    fn disabled_bias_correction_keeps_kernel_arguments() {
+        for kind in [
+            OptimizerKind::Ranger,
+            OptimizerKind::RAdam,
+            OptimizerKind::AdamW,
+            OptimizerKind::Sgd,
+        ] {
+            for step in [1, 6, 1000] {
+                let (scale, denom, eps, decay_mult) =
+                    kind.kernel_scalars(step, 0.999, 5.0, 1e-8, false);
+                assert_eq!((scale, denom), kind.step_size_denom(step, 0.999, 5.0));
+                assert_eq!(eps.to_bits(), 1e-8_f32.to_bits());
+                assert_eq!(decay_mult, 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn ranger_params_default_values() {
         let p = RangerParams::default();
         // 標準 default: decay=0.01, beta1=0.99, beta2=0.999, alpha=0.5, k=6,
@@ -163,7 +271,7 @@ mod tests {
         assert_eq!(OptimizerKind::parse("RAdam"), Some(OptimizerKind::RAdam));
         assert_eq!(OptimizerKind::parse("adamw"), Some(OptimizerKind::AdamW));
         assert_eq!(OptimizerKind::parse("AdamW"), Some(OptimizerKind::AdamW));
-        assert_eq!(OptimizerKind::parse("sgd"), None);
+        assert_eq!(OptimizerKind::parse("SGD"), Some(OptimizerKind::Sgd));
         assert_eq!(OptimizerKind::parse(""), None);
     }
 
@@ -239,6 +347,45 @@ mod tests {
             "got {} exp {expected}",
             weights[0]
         );
+    }
+
+    #[test]
+    fn sgd_kernel_scalars_match_classical_momentum_from_a_radam_mean() {
+        use gpu_kernels::pointwise::radam_step::radam_step_cpu;
+
+        let sgd = OptimizerKind::Sgd;
+        let momentum = 0.9;
+        let lr = 0.02;
+        let decay = 0.03;
+        let mut w = [0.5];
+        let mut m = [0.03];
+        let mut v = [0.0];
+        let mut expected_weight = w[0];
+        let mut expected_buffer = m[0] / (1.0 - momentum);
+        for (step, gradient) in [0.12, -0.2, 0.0, 0.08].into_iter().enumerate() {
+            let (step_size, denom) = sgd.step_size_denom(step as u64 + 1, 0.999, 5.0);
+            radam_step_cpu(
+                &mut w,
+                &mut m,
+                &mut v,
+                &mut [gradient],
+                lr,
+                step_size,
+                denom,
+                sgd.kernel_weight_decay(decay),
+                sgd.beta1(),
+                sgd.kernel_beta2(0.999),
+                1e-8,
+                -1.0,
+                1.0,
+                1,
+            );
+            expected_buffer = momentum * expected_buffer + gradient;
+            expected_weight = expected_weight * (1.0 - lr * decay) - lr * expected_buffer;
+            assert!((w[0] - expected_weight).abs() < 1e-7);
+            assert!((m[0] / (1.0 - momentum) - expected_buffer).abs() < 1e-6);
+            assert_eq!(v, [0.0]);
+        }
     }
 
     /// ranger / radam は各自の beta1 で rectified schedule を計算する。

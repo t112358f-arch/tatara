@@ -15,7 +15,7 @@ benchmarkである。benchmark条件、計時、run順序、統計、環境情�
 
 | Architecture | Fixture |
 |---|---|
-| LayerStack | `layerstack-halfka-hm-merged-factorized-v1`: factorized HalfKaHmMerged、FT 1536、L1 16、L2 32、Progress8KpAbs trainerと同じ9-bucket形状 |
+| LayerStack | `layerstack-halfka-hm-merged-factorized-v1`: factorized HalfKaHmMerged、FT 1536、L1 16、L2 32、ProgressKpAbs trainerと同じ9-bucket形状 |
 | Simple | `simple-halfkp-factorized-v1`: factorized HalfKP、CReLU、FT 256、L1 32、L2 32 |
 
 既定では各architectureについて次の2 precisionを測る。
@@ -35,14 +35,14 @@ round-robin（`row % 9`）で決定的に設定し、trainer/GPU throughputだ�
 WindowsとLinux/WSLで使えるCUDA C++単体計測:
 
 ```sh
-cargo run -p nnue-trainer --release --no-default-features --features native-cuda-host -- \
+cargo run -p nnue-trainer --release -- \
   native-bench --architecture all --precision all
 ```
 
 PowerShellでは次のように実行する。
 
 ```powershell
-cargo run -p nnue-trainer --release --no-default-features --features native-cuda-host -- `
+cargo run -p nnue-trainer --release -- `
   native-bench --architecture all --precision all
 ```
 
@@ -50,7 +50,7 @@ Linux/WSLで使えるcuda-oxide対CUDA C++比較:
 
 ```sh
 bash scripts/build-kernels.sh
-cargo run -p nnue-trainer --release --features native-cuda -- \
+cargo run -p nnue-trainer --release --no-default-features --features oxide-parity -- \
   native-bench --mode compare --architecture all --precision all
 ```
 
@@ -78,6 +78,5 @@ feature、完全なcommand lineを記録する。
 native feature testでは実際のRust report型もserializeし、同じschemaへ通す。
 
 既定ではdirty worktreeを拒否する。開発中は`--allow-dirty`を使えるが、JSONには
-`dirty: true`が残る。raw reportはgitignore済みの`target/`に置き、merge/release判断に
-採用する代表結果だけをtatara commitと実行command付きで`rshogi-notes`へコピーまたは
-要約する。
+`dirty: true`が残る。raw reportはgitignore済みの`target/`に置く。結果を共有する際は、
+tataraのコミットと実行したコマンドを併記する。

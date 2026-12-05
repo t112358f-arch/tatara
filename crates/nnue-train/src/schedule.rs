@@ -25,6 +25,11 @@ pub trait LrScheduler: Clone + Debug + Display + Send + Sync + 'static {
     /// 多くの scheduler は `batch` に依存しない (Warmup のみ参照)。
     fn lr(&self, batch: usize, superbatch: usize) -> f32;
 
+    /// Learning rate before the next optimizer update; completed_steps is zero-based.
+    fn lr_at_step(&self, batch: usize, superbatch: usize, _completed_steps: u64) -> f32 {
+        self.lr(batch, superbatch)
+    }
+
     /// curve が終端値に到達する superbatch (horizon)。終端を持つ schedule
     /// (linear / cosine / exponential decay の `final_superbatch`、one-cycle の
     /// `total_superbatch`) は `Some` を、horizon を持たない schedule
@@ -32,6 +37,10 @@ pub trait LrScheduler: Clone + Debug + Display + Send + Sync + 'static {
     /// 保存し、再開時に curve をその superbatch に固定するのに使う。
     fn horizon(&self) -> Option<usize> {
         None
+    }
+
+    fn has_horizon(&self) -> bool {
+        self.horizon().is_some()
     }
 }
 
@@ -293,6 +302,77 @@ impl Display for OneCycleLR {
     }
 }
 
+/// One-cycle over optimizer updates, with the final value held after the cycle.
+#[derive(Clone, Debug)]
+pub struct StepOneCycleLR {
+    pub initial_lr: f32,
+    pub max_lr: f32,
+    pub final_lr: f32,
+    pub warmup_steps: f64,
+    pub total_steps: u64,
+}
+
+impl StepOneCycleLR {
+    pub fn new(
+        max_lr: f32,
+        warmup_pct: f32,
+        div_factor: f32,
+        final_div_factor: f32,
+        total_steps: u64,
+    ) -> Self {
+        let initial_lr = max_lr / div_factor;
+        Self {
+            initial_lr,
+            max_lr,
+            final_lr: initial_lr / final_div_factor,
+            warmup_steps: f64::from(warmup_pct) * total_steps as f64,
+            total_steps,
+        }
+    }
+
+    pub fn at_step(&self, completed: u64) -> f32 {
+        let peak = self.warmup_steps - 1.0;
+        let step = completed.min(self.total_steps.saturating_sub(1)) as f64;
+        // A zero-length phase has no interpolation interval.
+        if step == peak && peak == 0.0 {
+            return self.max_lr;
+        }
+        let (start, end, fraction) = if step <= peak && peak > 0.0 {
+            (self.initial_lr, self.max_lr, step / peak)
+        } else {
+            (
+                self.max_lr,
+                self.final_lr,
+                (step - peak) / (self.total_steps as f64 - 1.0 - peak),
+            )
+        };
+        (f64::from(end)
+            + (f64::from(start) - f64::from(end))
+                * 0.5
+                * (1.0 + (std::f64::consts::PI * fraction).cos())) as f32
+    }
+}
+
+impl LrScheduler for StepOneCycleLR {
+    fn lr(&self, _batch: usize, _superbatch: usize) -> f32 {
+        self.at_step(0)
+    }
+
+    fn lr_at_step(&self, _batch: usize, _superbatch: usize, completed_steps: u64) -> f32 {
+        self.at_step(completed_steps)
+    }
+}
+
+impl Display for StepOneCycleLR {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "one-cycle {} → max {} (warmup {} optimizer updates) → cosine anneal to {} over {} optimizer updates; last update held",
+            self.initial_lr, self.max_lr, self.warmup_steps, self.final_lr, self.total_steps
+        )
+    }
+}
+
 /// `warmup_batches` 期間 (superbatch=1 内) で sub-scheduler の lr を warmup。
 #[derive(Clone, Debug)]
 pub struct WarmupLR<LR: LrScheduler> {
@@ -315,6 +395,10 @@ impl<LR: LrScheduler> LrScheduler for WarmupLR<LR> {
     fn horizon(&self) -> Option<usize> {
         // warmup wrapper は horizon を変えない (batch 単位の起動時 warmup のみ)。
         self.inner.horizon()
+    }
+
+    fn has_horizon(&self) -> bool {
+        self.inner.has_horizon()
     }
 }
 
@@ -345,6 +429,10 @@ impl<First: LrScheduler, Second: LrScheduler> LrScheduler for SequenceLR<First, 
             self.second.lr(batch, superbatch - midpoint)
         }
     }
+
+    fn has_horizon(&self) -> bool {
+        true
+    }
 }
 
 impl<First: LrScheduler, Second: LrScheduler> Display for SequenceLR<First, Second> {
@@ -369,6 +457,7 @@ pub enum LrSchedulerEnum {
     CosineDecay(CosineDecayLR),
     ExponentialDecay(ExponentialDecayLR),
     OneCycle(OneCycleLR),
+    StepOneCycle(StepOneCycleLR),
     Warmup(Box<WarmupLR<LrSchedulerEnum>>),
 }
 
@@ -383,6 +472,13 @@ impl LrSchedulerEnum {
 }
 
 impl LrScheduler for LrSchedulerEnum {
+    fn lr_at_step(&self, batch: usize, superbatch: usize, completed_steps: u64) -> f32 {
+        match self {
+            Self::StepOneCycle(s) => s.at_step(completed_steps),
+            _ => self.lr(batch, superbatch),
+        }
+    }
+
     fn lr(&self, batch: usize, superbatch: usize) -> f32 {
         match self {
             Self::Constant(s) => s.lr(batch, superbatch),
@@ -392,6 +488,7 @@ impl LrScheduler for LrSchedulerEnum {
             Self::CosineDecay(s) => s.lr(batch, superbatch),
             Self::ExponentialDecay(s) => s.lr(batch, superbatch),
             Self::OneCycle(s) => s.lr(batch, superbatch),
+            Self::StepOneCycle(s) => s.lr(batch, superbatch),
             Self::Warmup(s) => s.lr(batch, superbatch),
         }
     }
@@ -405,7 +502,22 @@ impl LrScheduler for LrSchedulerEnum {
             Self::CosineDecay(s) => s.horizon(),
             Self::ExponentialDecay(s) => s.horizon(),
             Self::OneCycle(s) => s.horizon(),
+            Self::StepOneCycle(s) => s.horizon(),
             Self::Warmup(s) => s.horizon(),
+        }
+    }
+
+    fn has_horizon(&self) -> bool {
+        match self {
+            Self::Constant(s) => s.has_horizon(),
+            Self::Step(s) => s.has_horizon(),
+            Self::Drop(s) => s.has_horizon(),
+            Self::LinearDecay(s) => s.has_horizon(),
+            Self::CosineDecay(s) => s.has_horizon(),
+            Self::ExponentialDecay(s) => s.has_horizon(),
+            Self::OneCycle(s) => s.has_horizon(),
+            Self::StepOneCycle(s) => s.has_horizon(),
+            Self::Warmup(s) => s.has_horizon(),
         }
     }
 }
@@ -420,6 +532,7 @@ impl Display for LrSchedulerEnum {
             Self::CosineDecay(s) => Display::fmt(s, f),
             Self::ExponentialDecay(s) => Display::fmt(s, f),
             Self::OneCycle(s) => Display::fmt(s, f),
+            Self::StepOneCycle(s) => Display::fmt(s, f),
             Self::Warmup(s) => Display::fmt(s, f),
         }
     }
@@ -434,6 +547,15 @@ impl Display for LrSchedulerEnum {
 pub trait WdlScheduler: Clone + Debug + Display + Send + Sync + 'static {
     /// 現在の batch / superbatch (max = 総 superbatch 数) に対する WDL lambda。
     fn blend(&self, batch: usize, superbatch: usize, max: usize) -> f32;
+
+    fn jitter_base(&self, batch: usize, superbatch: usize, max: usize) -> (f32, f32) {
+        (self.blend(batch, superbatch, max), 1.0)
+    }
+
+    /// Return false only when the blend and jitter are independent of any horizon.
+    fn has_horizon(&self) -> bool {
+        true
+    }
 }
 
 /// 一定の WDL lambda。
@@ -445,6 +567,10 @@ pub struct ConstantWDL {
 impl WdlScheduler for ConstantWDL {
     fn blend(&self, _batch: usize, _superbatch: usize, _max: usize) -> f32 {
         self.value
+    }
+
+    fn has_horizon(&self) -> bool {
+        false
     }
 }
 
@@ -475,6 +601,62 @@ impl Display for LinearWDL {
     }
 }
 
+/// WDL lambda cycle with a cosine warmup and cooldown around `base`.
+/// Progress uses the same superbatch increments as `OneCycleLR`: the first
+/// superbatch is already `1 / warmup_sb` into warmup rather than at `base`.
+#[derive(Clone, Copy, Debug)]
+pub struct CycleWDL {
+    pub base: f32,
+    pub delta: f32,
+    pub warmup_pct: f32,
+    pub horizon: Option<usize>,
+}
+
+impl CycleWDL {
+    fn coefficient(&self, superbatch: usize, max: usize) -> f32 {
+        let horizon = self.horizon.unwrap_or(max);
+        let warmup = ((self.warmup_pct * horizon as f32).round() as usize).min(horizon);
+        if superbatch >= horizon {
+            0.0
+        } else if superbatch <= warmup {
+            let p = superbatch as f32 / warmup.max(1) as f32;
+            cosine_interp(0.0, 1.0, p.min(1.0))
+        } else {
+            let denom = (horizon - warmup).max(1) as f32;
+            let p = (superbatch - warmup) as f32 / denom;
+            cosine_interp(1.0, 0.0, p.min(1.0))
+        }
+    }
+}
+
+impl WdlScheduler for CycleWDL {
+    fn blend(&self, batch: usize, superbatch: usize, max: usize) -> f32 {
+        self.jitter_base(batch, superbatch, max).0.clamp(0.0, 1.0)
+    }
+
+    fn jitter_base(&self, _batch: usize, superbatch: usize, max: usize) -> (f32, f32) {
+        let c = self.coefficient(superbatch, max);
+        (self.base + self.delta * c, c)
+    }
+}
+
+impl Display for CycleWDL {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let horizon = self
+            .horizon
+            .map_or_else(|| "max".to_string(), |v| v.to_string());
+        let warmup = self
+            .horizon
+            .map(|h| (self.warmup_pct * h as f32).round().to_string())
+            .unwrap_or_else(|| format!("{}% of max", self.warmup_pct * 100.0));
+        write!(
+            f,
+            "cycle base {} delta {} warmup to superbatch {} back to base at superbatch {}",
+            self.base, self.delta, warmup, horizon
+        )
+    }
+}
+
 /// `warmup_batches` 期間 (superbatch=1 内) で sub-scheduler の lambda を warmup。
 #[derive(Clone, Debug)]
 pub struct WarmupWDL<W: WdlScheduler> {
@@ -490,6 +672,10 @@ impl<W: WdlScheduler> WdlScheduler for WarmupWDL<W> {
         } else {
             base_wdl
         }
+    }
+
+    fn has_horizon(&self) -> bool {
+        self.inner.has_horizon()
     }
 }
 
@@ -521,6 +707,11 @@ impl<First: WdlScheduler, Second: WdlScheduler> WdlScheduler for SequenceWDL<Fir
                 .blend(batch, superbatch - midpoint, max - midpoint)
         }
     }
+
+    fn has_horizon(&self) -> bool {
+        // The second scheduler's span is computed from the original run end.
+        true
+    }
 }
 
 impl<First: WdlScheduler, Second: WdlScheduler> Display for SequenceWDL<First, Second> {
@@ -539,6 +730,7 @@ impl<First: WdlScheduler, Second: WdlScheduler> Display for SequenceWDL<First, S
 pub enum WdlSchedulerEnum {
     Constant(ConstantWDL),
     Linear(LinearWDL),
+    Cycle(CycleWDL),
 }
 
 impl WdlSchedulerEnum {
@@ -551,6 +743,15 @@ impl WdlSchedulerEnum {
     pub fn linear(start: f32, end: f32) -> Self {
         Self::Linear(LinearWDL { start, end })
     }
+
+    pub fn cycle(base: f32, delta: f32, warmup_pct: f32, horizon: Option<usize>) -> Self {
+        Self::Cycle(CycleWDL {
+            base,
+            delta,
+            warmup_pct,
+            horizon,
+        })
+    }
 }
 
 impl WdlScheduler for WdlSchedulerEnum {
@@ -558,6 +759,21 @@ impl WdlScheduler for WdlSchedulerEnum {
         match self {
             Self::Constant(s) => s.blend(batch, superbatch, max),
             Self::Linear(s) => s.blend(batch, superbatch, max),
+            Self::Cycle(s) => s.blend(batch, superbatch, max),
+        }
+    }
+    fn jitter_base(&self, batch: usize, superbatch: usize, max: usize) -> (f32, f32) {
+        match self {
+            Self::Cycle(s) => s.jitter_base(batch, superbatch, max),
+            _ => (self.blend(batch, superbatch, max), 1.0),
+        }
+    }
+
+    fn has_horizon(&self) -> bool {
+        match self {
+            Self::Constant(s) => s.has_horizon(),
+            Self::Linear(s) => s.has_horizon(),
+            Self::Cycle(s) => s.has_horizon(),
         }
     }
 }
@@ -567,6 +783,7 @@ impl Display for WdlSchedulerEnum {
         match self {
             Self::Constant(s) => Display::fmt(s, f),
             Self::Linear(s) => Display::fmt(s, f),
+            Self::Cycle(s) => Display::fmt(s, f),
         }
     }
 }
@@ -576,6 +793,63 @@ mod tests {
     use super::*;
 
     const EPS: f32 = 1e-6;
+
+    #[test]
+    fn step_one_cycle_matches_pytorch_cosine_phases() {
+        for (n, pct) in [(20, 0.3), (41, 0.21), (100, 0.2), (41, 1.0)] {
+            let schedule = StepOneCycleLR::new(1.0, pct, 25.0, 100.0, n);
+            let reference = |step: u64| {
+                let phases = [
+                    (f64::from(pct) * n as f64 - 1.0, 0.04, 1.0),
+                    (n as f64 - 1.0, 1.0, 0.0004),
+                ];
+                let mut start_step = 0.0;
+                for (index, (end_step, start_lr, end_lr)) in phases.into_iter().enumerate() {
+                    if step as f64 <= end_step || index == phases.len() - 1 {
+                        let pct = (step as f64 - start_step) / (end_step - start_step);
+                        return end_lr
+                            + (start_lr - end_lr) / 2.0
+                                * ((std::f64::consts::PI * pct).cos() + 1.0);
+                    }
+                    start_step = end_step;
+                }
+                unreachable!()
+            };
+            for step in 0..n {
+                assert!((f64::from(schedule.at_step(step)) - reference(step)).abs() < 1e-7);
+            }
+            for step in [n, n + 10, u64::MAX] {
+                assert_eq!(schedule.at_step(step), schedule.at_step(n - 1));
+            }
+            if pct == 1.0 {
+                assert_eq!(schedule.at_step(n - 1), schedule.max_lr);
+            }
+            assert_eq!(schedule.at_step(0).to_bits(), schedule.initial_lr.to_bits());
+        }
+    }
+
+    #[test]
+    fn step_one_cycle_degenerate_phases_are_finite_and_saturate() {
+        for n in [1, 2, 10] {
+            for pct in [0.0, 0.1, 1.0] {
+                let s = StepOneCycleLR::new(1.0, pct, 25.0, 100.0, n);
+                for step in 0..n + 2 {
+                    assert!(s.at_step(step).is_finite());
+                }
+                assert_eq!(s.at_step(n), s.at_step(n - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_one_cycle_step_dispatch_is_bit_identical() {
+        let s = LrSchedulerEnum::OneCycle(OneCycleLR::new(0.001, 0.2, 25.0, 100.0, 10));
+        for sb in 0..20 {
+            for step in [0, 1, 100, u64::MAX] {
+                assert_eq!(s.lr_at_step(3, sb, step).to_bits(), s.lr(3, sb).to_bits());
+            }
+        }
+    }
 
     #[test]
     fn constant_lr_is_invariant() {
@@ -842,6 +1116,45 @@ mod tests {
         // max=1 のとき grad = 1/1、superbatch=1 で start + 1*0 = 0.0。
         let v = w.blend(0, 1, 1);
         assert!(v.is_finite());
+    }
+
+    #[test]
+    fn cycle_wdl_has_cosine_warmup_and_cooldown() {
+        let w = CycleWDL {
+            base: 0.2,
+            delta: 0.3,
+            warmup_pct: 0.25,
+            horizon: Some(8),
+        };
+        assert!((w.blend(0, 1, 99) - 0.35).abs() < EPS);
+        assert!((w.blend(0, 2, 99) - 0.5).abs() < EPS);
+        assert!((w.blend(0, 5, 99) - 0.35).abs() < EPS);
+        assert!((w.blend(0, 8, 99) - 0.2).abs() < EPS);
+        assert!((w.blend(0, 9, 99) - 0.2).abs() < EPS);
+    }
+
+    #[test]
+    fn cycle_wdl_clamps_and_uses_max_without_horizon() {
+        let w = CycleWDL {
+            base: 0.9,
+            delta: 0.3,
+            warmup_pct: 0.0,
+            horizon: None,
+        };
+        assert!((w.blend(0, 1, 4) - 1.0).abs() < EPS);
+        assert_eq!(w.blend(0, 4, 4), 0.9);
+    }
+
+    #[test]
+    fn cycle_wdl_warmup_pct_one_returns_to_base_at_horizon() {
+        let w = CycleWDL {
+            base: 0.2,
+            delta: 0.3,
+            warmup_pct: 1.0,
+            horizon: Some(4),
+        };
+        assert!((w.blend(0, 2, 4) - 0.35).abs() < EPS);
+        assert_eq!(w.blend(0, 4, 4), 0.2);
     }
 
     #[test]

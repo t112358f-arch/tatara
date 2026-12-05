@@ -90,22 +90,13 @@ rg -n -e '^\s*作成:\s*[0-9]{4}-[0-9]{2}' \
      docs/ README.md CLAUDE.md ATTRIBUTION.md
 ```
 
-ADR の `**Date**: YYYY-MM-DD` field は意味の一部なので OK。それ以外で日付
-header は不要 (git log で確認可能)。
+日付 header は不要 (git log で確認可能)。
 
-### 2.3 ADR (`docs/decisions/`) のルール
+### 2.3 設計判断の記録 (ADR) のルール
 
-- ファイル名: `YYYY-MM-DD-<slug>.md` 形式
-- 連番 (`0NNN-...`) はリジェクト (並行 PR 衝突)
-- 内容: 現在のアーキの WHY のみ。執行済 workflow / 完了済ロードマップは削除
-  候補
-- 不要になった ADR は削除して良い (古い ADR は immutable とは限らない、ただし
-  削除時は他の ADR / doc からのリンク切れを修正する)
-
-```bash
-ls docs/decisions/ | grep -vE '^[0-9]{4}-[0-9]{2}-[0-9]{2}-.+\.md$'
-# 出力ゼロを期待 (= 全 ADR が date-based slug)
-```
+- **ADR・設計判断・計測結果の記録の追加はリジェクト** (`docs/decisions/` も作らない)。
+  設計の WHY はコード近傍のコメント / PR description が担当し、repo 外の記録への
+  参照で済ませない
 
 ### 2.4 directory tree の現状反映
 
@@ -151,7 +142,7 @@ done
 | 内容種別 | 置き場 |
 |---|---|
 | 試行 → revert 経緯 | git log / revert commit message |
-| アーキ判断 (採用 / 不採用の理由) | ADR (`docs/decisions/`) |
+| アーキ判断 (採用 / 不採用の理由) | コード近傍のコメント / PR description |
 | dated 計測ログ | `docs/experiments/` (gitignored、commit 不可) |
 | 「現状こうなっている」事実 | reference doc 本体 |
 
@@ -224,12 +215,12 @@ rg -n '///.*\[\x60' bins
 
 ### 4.1 連番ファイル名の回避
 
-ADR 以外も「`0NNN-` で始まる連番ファイル」は並行 PR 衝突を招く。新しい連番
+「`0NNN-` で始まる連番ファイル」は並行 PR 衝突を招く。新しい連番
 ファイル種を作るときは date-based slug or topic-only slug を検討する。
 
 ```bash
 rg -l '^[0-9]{4}-' --files docs/
-# date-based でないファイルが ADR 以外で見つかったら設計再考
+# date-based でないファイルが見つかったら設計再考
 ```
 
 ### 4.2 path 参照の追従

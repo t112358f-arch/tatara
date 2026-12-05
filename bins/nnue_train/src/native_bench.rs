@@ -34,7 +34,7 @@ use crate::{
     trainer_simple::SimpleGpuTrainer,
 };
 
-#[cfg(feature = "native-cuda")]
+#[cfg(feature = "oxide-parity")]
 use crate::kernel_module::with_native_backend;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -235,8 +235,12 @@ pub(crate) fn run(
     batch_size: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_args(args, batch_size)?;
-    if args.mode == NativeBenchModeArg::Compare && !cfg!(feature = "native-cuda") {
-        return Err("--mode compare requires --features native-cuda (cuda-oxide is unavailable in native-cuda-host builds)".into());
+    if args.mode == NativeBenchModeArg::Compare && !cfg!(feature = "oxide-parity") {
+        return Err(
+            "--mode compare requires --no-default-features --features oxide-parity \
+             (cuda-oxide is unavailable in native builds)"
+                .into(),
+        );
     }
 
     let timestamp_unix_ms = unix_timestamp_ms()?;
@@ -355,6 +359,7 @@ fn selected_precisions(selection: NativeBenchPrecisionArg) -> Vec<PrecisionSpec>
             ft_fp16: true,
             ft_fp16_out: true,
             fp16_opt_state: true,
+            ft_state_host: false,
         },
     };
     match selection {
@@ -484,8 +489,9 @@ fn create_layerstack_trainer(
             1536,
             16,
             32,
+            nnue_format::LayerStackHead::SplitSkip,
             9,
-            BucketMode::Progress8KpAbs,
+            BucketMode::ProgressKpAbs,
             precision,
             fixture_feature_set(Architecture::Layerstack),
             OptimizerKind::Ranger,
@@ -531,13 +537,13 @@ fn create_with_backend<T>(
     backend: Backend,
     operation: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    #[cfg(feature = "native-cuda")]
+    #[cfg(feature = "oxide-parity")]
     return with_native_backend(backend.is_native(), operation);
 
-    #[cfg(feature = "native-cuda-host")]
+    #[cfg(feature = "native")]
     {
         if !backend.is_native() {
-            return Err("cuda-oxide is unavailable in native-cuda-host builds".into());
+            return Err("cuda-oxide is unavailable in native builds".into());
         }
         operation()
     }
@@ -799,9 +805,9 @@ fn capture_environment(device: usize) -> EnvironmentReport {
         git_commit: command_output("git", &["rev-parse", "HEAD"]),
         dirty: git_dirty(),
         cargo_features: [
-            cfg!(feature = "cuda-oxide").then_some("cuda-oxide"),
-            cfg!(feature = "native-cuda").then_some("native-cuda"),
-            cfg!(feature = "native-cuda-host").then_some("native-cuda-host"),
+            cfg!(feature = "oxide").then_some("oxide"),
+            cfg!(feature = "oxide-parity").then_some("oxide-parity"),
+            cfg!(feature = "native").then_some("native"),
         ]
         .into_iter()
         .flatten()
@@ -904,11 +910,10 @@ fn write_report(
         mode_name(mode),
     );
     let path = output_dir.join(filename);
-    let temporary = path.with_extension("json.tmp");
-    let mut json = serde_json::to_vec_pretty(report)?;
-    json.push(b'\n');
-    fs::write(&temporary, json)?;
-    fs::rename(&temporary, &path)?;
+    nnue_train::artifact::write_atomic(&path, |writer| {
+        serde_json::to_writer_pretty(&mut *writer, report).map_err(std::io::Error::other)?;
+        std::io::Write::write_all(writer, b"\n")
+    })?;
     Ok(path)
 }
 
@@ -976,7 +981,7 @@ mod tests {
                 rustc: Some("rustc test".into()),
                 git_commit: Some("0123456789abcdef".into()),
                 dirty: Some(false),
-                cargo_features: vec!["native-cuda"],
+                cargo_features: vec!["oxide-parity"],
                 command_line: vec!["nnue-train".into(), "native-bench".into()],
             },
             measurements: vec![measurement],

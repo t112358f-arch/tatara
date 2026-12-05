@@ -1,3 +1,6 @@
+//! cuBLAS の dynamic link 設定と、training / rescore 用の build 時 git commit
+//! 埋め込み (`TATARA_BUILD_COMMIT`)。
+//!
 //! cuBLAS の dynamic link 設定。`dense_mm_bwd_weight_tiled` (L1 shared weight bwd) を
 //! `cublasSgemm_v2` で置換するため。
 //!
@@ -16,6 +19,9 @@
 //! `-lcublas` が見つからなければ ld が報告)。
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod build_identity;
 
 fn cuda_root_candidates() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -55,6 +61,49 @@ fn find_cuda_lib_dir(roots: &[PathBuf], target_os: &str) -> Option<PathBuf> {
 }
 
 fn main() {
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest"));
+    let root = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let identity = build_identity::capture(root);
+    let legacy = match (&identity.short_commit, identity.dirty) {
+        (Some(commit), Some(false)) => commit.clone(),
+        (Some(commit), Some(true)) => format!("{commit}-dirty"),
+        _ => "unknown".to_owned(),
+    };
+    println!("cargo:rustc-env=TATARA_BUILD_COMMIT={legacy}");
+    println!(
+        "cargo:rustc-env=TATARA_BUILD_FULL_COMMIT={}",
+        identity.commit.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "cargo:rustc-env=TATARA_BUILD_DIRTY={}",
+        match identity.dirty {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        }
+    );
+    for path in build_identity::rerun_paths(root) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_identity.rs");
+    for key in ["TARGET", "PROFILE", "OPT_LEVEL", "DEBUG"] {
+        println!(
+            "cargo:rustc-env=TATARA_BUILD_{key}={}",
+            std::env::var(key).expect("Cargo build setting")
+        );
+    }
+    let rustc = Command::new(std::env::var_os("RUSTC").expect("Cargo rustc"))
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=TATARA_BUILD_RUSTC={}", rustc.trim());
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_GPU");
     if std::env::var_os("CARGO_FEATURE_GPU").is_none() {
         return;

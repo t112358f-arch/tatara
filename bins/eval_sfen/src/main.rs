@@ -1,16 +1,14 @@
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use nnue_format::LayerStackWeights;
+use nnue_format::dense_concat::QuantisedBiases;
 use nnue_format::layerstack_weights::{
-    DEFAULT_L1_OUT, DEFAULT_L2_OUT, DEFAULT_NUM_BUCKETS, FV_SCALE, LEGACY_NNUE_VERSION_BUCKETS9,
-    NNUE_VERSION, QA, QB,
+    DEFAULT_L1_OUT, DEFAULT_L2_OUT, FV_SCALE, LEGACY_IMPLICIT_NUM_BUCKETS,
+    LEGACY_NNUE_VERSION_BUCKETS9, NNUE_VERSION, QA, QB, feature_spec_from_arch,
 };
-use shogi_features::{
-    EffectBucketConfig, FeatureSet, FeatureSetSpec, KINGRANK9_NUM_BUCKETS, ShogiProgressKPAbs,
-    ThreatProfile, kingrank9_bucket_board,
-};
+use nnue_format::{LayerStackHead, LayerStackWeights};
+use nnue_train::dataloader::BucketMode;
+use shogi_features::{FeatureSet, FeatureSetSpec, KINGRANK9_NUM_BUCKETS, ShogiProgressKPAbs};
 use shogi_format::ShogiBoard;
 use shogi_format::types::{Color, Hand, Piece, PieceType, Square};
 
@@ -23,11 +21,13 @@ struct Args {
     #[arg(long)]
     nnue_file: PathBuf,
 
-    /// Bucket assignment used when the net was trained: progress8kpabs or kingrank9.
-    #[arg(long, default_value = "progress8kpabs")]
+    /// Bucket assignment used when the net was trained: progresskpabs,
+    /// progresskpabsq16 or kingrank9. The deprecated spelling progress8kpabs is
+    /// accepted as an alias of progresskpabs. Nets with ls_bucket metadata use it automatically.
+    #[arg(long, default_value = "progresskpabs")]
     bucket_mode: String,
 
-    /// progress8kpabs coefficient file. Required in progress8kpabs mode and unused in kingrank9 mode.
+    /// Progress coefficient file. Required in progresskpabs / progresskpabsq16 mode and unused in kingrank9 mode.
     #[arg(long)]
     progress_coeff: Option<PathBuf>,
 
@@ -42,42 +42,70 @@ struct Args {
     debug: bool,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
-    let (weights, spec) = load_layerstack(&args.nnue_file)?;
-    let progress = match args.bucket_mode.as_str() {
-        "progress8kpabs" => {
-            let path = args
-                .progress_coeff
-                .as_deref()
-                .ok_or("--progress-coeff is required with --bucket-mode progress8kpabs")?;
-            Some(
-                ShogiProgressKPAbs::load_from_bin(path)
-                    .map_err(|e| format!("failed to load progress coeff: {e}"))?,
-            )
-        }
-        "kingrank9" => {
-            if weights.num_buckets != KINGRANK9_NUM_BUCKETS {
-                return Err(format!(
-                    "--bucket-mode kingrank9 requires a 9-bucket net (file has {})",
-                    weights.num_buckets
+/// bucket mode と関連引数・net 格納値の整合を検証し、progress 系 mode なら coefficient
+/// file の path を返す。
+///
+/// - progresskpabs / progresskpabsq16: `--progress-coeff` 必須 (指定 path を `Some` で返す)。
+/// - kingrank9: net の格納 bucket 数は 9 のみ、`--progress-coeff` は不可。
+fn validate_mode_args(
+    mode: BucketMode,
+    progress_coeff: Option<&Path>,
+    stored_num_buckets: usize,
+) -> Result<Option<&Path>, String> {
+    match mode {
+        BucketMode::ProgressKpAbs | BucketMode::ProgressKpAbsQ16 => progress_coeff
+            .ok_or_else(|| {
+                format!(
+                    "--progress-coeff is required with --bucket-mode {}",
+                    mode.canonical_name()
                 )
-                .into());
+            })
+            .map(Some),
+        BucketMode::Spec(spec) => {
+            if spec.num_buckets() != stored_num_buckets {
+                return Err("bucket spec does not match stored bucket count".into());
             }
-            if args.progress_coeff.is_some() {
+            if progress_coeff.is_some() {
+                return Err("--progress-coeff is not used with spec routing".into());
+            }
+            Ok(None)
+        }
+        BucketMode::KingRank9 => {
+            if stored_num_buckets != KINGRANK9_NUM_BUCKETS {
+                return Err(format!(
+                    "--bucket-mode kingrank9 requires a 9-bucket net (file has {stored_num_buckets})"
+                ));
+            }
+            if progress_coeff.is_some() {
                 return Err(
                     "--progress-coeff is not used with --bucket-mode kingrank9; remove it".into(),
                 );
             }
-            None
+            Ok(None)
         }
-        other => {
-            return Err(format!(
-                "--bucket-mode '{other}' is unknown (expected 'progress8kpabs' or 'kingrank9')"
-            )
-            .into());
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let (weights, spec, biases) = load_layerstack(&std::fs::read(&args.nnue_file)?)?;
+    let (mode, warning) = if let Some(spec) = weights.bucket_spec {
+        if !matches!(args.bucket_mode.as_str(), "progresskpabs" | "spec") {
+            return Err("--bucket-mode conflicts with net ls_bucket metadata".into());
         }
+        (BucketMode::Spec(spec), None)
+    } else {
+        BucketMode::parse_cli(&args.bucket_mode)?
     };
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    if let Some(path) =
+        validate_mode_args(mode, args.progress_coeff.as_deref(), weights.num_buckets)?
+    {
+        ShogiProgressKPAbs::load_from_bin(path)
+            .map_err(|e| format!("failed to load progress coeff: {e}"))?;
+    }
     let positions = if args.sfen.is_empty() {
         vec!["startpos".to_string()]
     } else {
@@ -86,12 +114,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for pos in positions {
         let board = parse_position(&pos)?;
-        let bucket = progress.map_or_else(
-            || kingrank9_bucket_board(&board),
-            |progress| progress.bucket_board(&board, weights.num_buckets),
-        ) as usize;
-        let raw = forward_one_raw(&weights, spec, &board, bucket)?;
-        let cp = raw / args.fv_scale;
+        let bucket = usize::from(mode.bucket_board(&board, weights.num_buckets));
+        let raw = forward_one_raw(&weights, spec, &biases, &board, bucket)?;
+        let cp = raw / i64::from(args.fv_scale);
         if args.debug {
             eprintln!("{pos}\tbucket={bucket}\traw={raw}\tcp={cp}");
         }
@@ -101,42 +126,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn load_layerstack(
-    path: &Path,
-) -> Result<(LayerStackWeights, FeatureSetSpec), Box<dyn std::error::Error>> {
-    let bytes = std::fs::read(path)?;
-    let meta = read_arch_meta(&bytes)?;
-    let mut spec = FeatureSet::HalfKaHmMerged.spec();
-    if let Some(effect_bucket_config) = meta.effect_bucket_config {
-        spec = spec.with_effect_bucket_config(effect_bucket_config);
-    }
-    if let Some(threat_profile) = meta.threat_profile {
-        if meta.effect_bucket_config.is_some() {
-            return Err("arch string contains both EffectBucket and Threat tokens".into());
-        }
-        spec = spec.with_threat_profile(threat_profile);
-    }
-    let mut cursor = Cursor::new(&bytes);
-    let weights = LayerStackWeights::load_quantised(
-        &mut cursor,
+    mut bytes: &[u8],
+) -> Result<(LayerStackWeights, FeatureSetSpec, QuantisedBiases), Box<dyn std::error::Error>> {
+    let meta = read_arch_meta(bytes)?;
+    let spec = feature_spec_from_arch(FeatureSet::HalfKaHmMerged, meta.arch, meta.ft_out)?;
+    let with_psqt = LayerStackHead::from_arch(meta.arch)? == LayerStackHead::DenseConcat
+        && meta.arch.split(',').any(|token| token.starts_with("PSQT="));
+    let (weights, biases) = LayerStackWeights::load_quantised_for_integer_eval(
+        &mut bytes,
         spec,
         meta.ft_out,
         meta.l1_out,
         meta.l2_out,
         meta.num_buckets,
+        with_psqt,
     )?;
-    Ok((weights, spec))
+    Ok((weights, spec, biases))
 }
 
-struct ArchMeta {
-    effect_bucket_config: Option<EffectBucketConfig>,
-    threat_profile: Option<ThreatProfile>,
+struct ArchMeta<'a> {
+    arch: &'a str,
     ft_out: usize,
     l1_out: usize,
     l2_out: usize,
     num_buckets: usize,
 }
 
-fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta, Box<dyn std::error::Error>> {
+fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta<'_>, Box<dyn std::error::Error>> {
     if bytes.len() < 16 {
         return Err("NNUE file is too short".into());
     }
@@ -152,7 +168,7 @@ fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta, Box<dyn std::error::Error>> 
     }
     let arch = std::str::from_utf8(&bytes[arch_start..arch_end])?;
     let num_buckets = if version == LEGACY_NNUE_VERSION_BUCKETS9 {
-        DEFAULT_NUM_BUCKETS
+        LEGACY_IMPLICIT_NUM_BUCKETS
     } else {
         if arch_end + 4 > bytes.len() {
             return Err("NNUE num_buckets field extends past end of file".into());
@@ -163,57 +179,17 @@ fn read_arch_meta(bytes: &[u8]) -> Result<ArchMeta, Box<dyn std::error::Error>> 
                 .expect("slice has 4 bytes"),
         ) as usize
     };
+    if num_buckets == 0 {
+        return Err("NNUE num_buckets field is 0".into());
+    }
     let affine_outs = parse_affine_outs(arch);
     Ok(ArchMeta {
-        effect_bucket_config: parse_effect_bucket_config(arch)?,
-        threat_profile: parse_threat_profile(arch)?,
+        arch,
         ft_out: parse_between(arch, "->", "x2]")?,
         l1_out: affine_outs.last().copied().unwrap_or(DEFAULT_L1_OUT),
         l2_out: affine_outs.get(1).copied().unwrap_or(DEFAULT_L2_OUT),
-        num_buckets: if num_buckets == 0 {
-            DEFAULT_NUM_BUCKETS
-        } else {
-            num_buckets
-        },
+        num_buckets,
     })
-}
-
-fn parse_effect_bucket_config(
-    arch: &str,
-) -> Result<Option<EffectBucketConfig>, Box<dyn std::error::Error>> {
-    let Some(value) = parse_token_str(arch, "EffectBucket=") else {
-        return Ok(None);
-    };
-    match value {
-        "2x2fixed" => Ok(Some(EffectBucketConfig::KINGFIXED_2X2)),
-        "2x2bucketed" => Ok(Some(EffectBucketConfig::KINGBUCKETED_2X2)),
-        "3x3fixed" => Ok(Some(EffectBucketConfig::KINGFIXED_3X3)),
-        "3x3bucketed" => Ok(Some(EffectBucketConfig::KINGBUCKETED_3X3)),
-        _ => Err(format!("unsupported EffectBucket value `{value}`").into()),
-    }
-}
-
-fn parse_threat_profile(arch: &str) -> Result<Option<ThreatProfile>, Box<dyn std::error::Error>> {
-    let Some(dims) = parse_token_usize(arch, "Threat=")? else {
-        return Ok(None);
-    };
-    let profile = match parse_token_usize(arch, "ThreatProfile=")? {
-        None | Some(0) => ThreatProfile::Full,
-        Some(1) => ThreatProfile::SameClass,
-        Some(2) => ThreatProfile::SameClassMajorPawn,
-        Some(3) => ThreatProfile::StepAttacker,
-        Some(4) => ThreatProfile::FullSymDedup,
-        Some(10) => ThreatProfile::CrossSide,
-        Some(id) => return Err(format!("unsupported ThreatProfile id {id}").into()),
-    };
-    let expected = shogi_features::threat_dimensions_of(profile);
-    if dims != expected {
-        return Err(format!(
-            "Threat dims/profile mismatch in arch string: dims={dims}, profile={profile}, expected={expected}"
-        )
-        .into());
-    }
-    Ok(Some(profile))
 }
 
 fn parse_affine_outs(arch: &str) -> Vec<usize> {
@@ -248,33 +224,14 @@ fn parse_between(
     Ok(s[start..end].parse()?)
 }
 
-fn parse_token_usize(s: &str, token: &str) -> Result<Option<usize>, Box<dyn std::error::Error>> {
-    Ok(parse_token_str(s, token).map(str::parse).transpose()?)
-}
-
-fn parse_token_str<'a>(s: &'a str, token: &str) -> Option<&'a str> {
-    let start = s.find(token).map(|pos| pos + token.len())?;
-    let end = s[start..]
-        .find(',')
-        .map(|pos| start + pos)
-        .unwrap_or(s.len());
-    Some(s[start..end].split(']').next().unwrap_or(&s[start..end]))
-}
-
 fn forward_one_raw(
     weights: &LayerStackWeights,
     spec: FeatureSetSpec,
+    biases: &QuantisedBiases,
     board: &ShogiBoard,
     bucket: usize,
-) -> Result<i32, Box<dyn std::error::Error>> {
+) -> Result<i64, Box<dyn std::error::Error>> {
     let ft_out = weights.ft_b.len();
-    let l1_out = weights.l1_b.len() / weights.num_buckets;
-    let l2_out = weights.l2_b.len() / weights.num_buckets;
-    let l1_effective = l1_out
-        .checked_sub(L1_SKIP)
-        .ok_or("l1_out must be larger than L1_SKIP")?;
-    let l2_in = l1_effective * 2;
-
     let mut stm_idx = vec![-1_i32; spec.max_active()];
     let mut nstm_idx = vec![-1_i32; spec.max_active()];
     let active = spec.extract_active_features(board, &mut stm_idx, &mut nstm_idx);
@@ -313,6 +270,36 @@ fn forward_one_raw(
     pairwise_crelu_to_u8(&stm_ft, &mut transformed[..ft_out / 2]);
     pairwise_crelu_to_u8(&nstm_ft, &mut transformed[ft_out / 2..]);
 
+    if weights.head == LayerStackHead::DenseConcat {
+        let raw =
+            nnue_format::dense_concat::forward_quantised(weights, biases, bucket, &transformed);
+        let psqt = if let Some(psqt) = &weights.psqt_w {
+            let sum = |indices: &[i32]| -> i64 {
+                indices
+                    .iter()
+                    .filter_map(|&index| usize::try_from(index).ok())
+                    .map(|index| {
+                        i64::from(quant_i32(
+                            psqt[index * weights.num_buckets + bucket],
+                            QA * QB,
+                        ))
+                    })
+                    .sum()
+            };
+            (sum(&stm_idx[..active]) - sum(&nstm_idx[..active])) / 2
+        } else {
+            0
+        };
+        return Ok(i64::from(raw) + psqt);
+    }
+
+    let l1_out = weights.l1_b.len() / weights.num_buckets;
+    let l2_out = weights.l2_b.len() / weights.num_buckets;
+    let l1_effective = l1_out
+        .checked_sub(L1_SKIP)
+        .ok_or("l1_out must be larger than L1_SKIP")?;
+    let l2_in = l1_effective * 2;
+
     let mut l1_total = vec![0i32; l1_out];
     affine_u8_i8(
         &transformed,
@@ -347,7 +334,7 @@ fn forward_one_raw(
         1,
     );
 
-    Ok(out[0] + l1_total[l1_effective])
+    Ok(i64::from(out[0] + l1_total[l1_effective]))
 }
 
 fn sparse_ft_forward_raw(
@@ -361,9 +348,14 @@ fn sparse_ft_forward_raw(
         if idx < 0 || idx as usize >= ft_in {
             continue;
         }
-        let base = idx as usize * ft_out;
-        for (row, out_cell) in out.iter_mut().enumerate().take(ft_out) {
-            *out_cell += quant_i32(weights.ft_w[base + row], QA);
+        let (base, width) = weights.feature_set.ft_row_layout(idx as usize, ft_out);
+        for col in 0..width {
+            let row = if col < width / 2 {
+                col
+            } else {
+                ft_out / 2 + col - width / 2
+            };
+            out[row] += quant_i32(weights.ft_w[base + col], QA);
         }
     }
 }
@@ -648,4 +640,139 @@ fn remove_hand(board: &mut ShogiBoard, color: Color, pt: PieceType) -> Result<()
     }
     hand.set(pt, count - 1);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shogi_features::ThreatProfile;
+
+    #[test]
+    fn exported_wide_spec_nets_evaluate_the_highest_bucket() {
+        let feature_set = FeatureSet::HalfKaHmMerged.spec();
+        for (routing, count) in [
+            ("ownking:2/3/7+oppking:2/3/7", 16),
+            ("handmajor4+ownking:2/3/4/5/6/7/8", 32),
+            ("handmajor4+ownking:2/3/7+oppking:2/3/7", 64),
+        ] {
+            let mut weights = LayerStackWeights::zeroed(feature_set, 4, 4, 4, count);
+            weights.bucket_spec = Some(routing.parse().unwrap());
+            weights.l3_b[count - 1] = 0.25;
+
+            let mut bytes = Vec::new();
+            weights.save_quantised(&mut bytes, None).unwrap();
+            let (weights, features, biases) = load_layerstack(&bytes).unwrap();
+            let mode = BucketMode::Spec(weights.bucket_spec.unwrap());
+            assert_eq!(
+                validate_mode_args(mode, None, weights.num_buckets),
+                Ok(None)
+            );
+            let board = parse_position("sfen 9/4K4/9/9/9/9/9/4k4/9 b Rr 1").unwrap();
+            let bucket = usize::from(mode.bucket_board(&board, weights.num_buckets));
+            assert_eq!(bucket, count - 1);
+            assert_eq!(
+                forward_one_raw(&weights, features, &biases, &board, bucket).unwrap(),
+                i64::from(QA * QB / 4)
+            );
+        }
+    }
+
+    #[test]
+    fn psqt_load_is_supported_only_for_dense_concat() {
+        let spec = FeatureSet::HalfKaHmMerged.spec();
+        for head in [LayerStackHead::SplitSkip, LayerStackHead::DenseConcat] {
+            let mut weights = LayerStackWeights::zeroed_with_head(spec, 4, 16, 32, 1, head);
+            weights.psqt_w = Some(vec![0.0; spec.ft_in()]);
+            let mut bytes = Vec::new();
+            weights.save_quantised(&mut bytes, None).unwrap();
+            match head {
+                LayerStackHead::SplitSkip => assert!(
+                    load_layerstack(&bytes)
+                        .err()
+                        .expect("SplitSkip PSQT net must be rejected")
+                        .to_string()
+                        .contains("PSQT not requested")
+                ),
+                LayerStackHead::DenseConcat => {
+                    let (loaded, _, _) = load_layerstack(&bytes).unwrap();
+                    assert!(loaded.psqt_w.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_mode_arg_shares_trainer_parse() {
+        // canonical / 非推奨 alias / 未知名の判定は trainer と同じ
+        // `BucketMode::parse_cli` に委譲する (エラー文・警告文も共通)。
+        let (mode, warning) = BucketMode::parse_cli("progresskpabs").unwrap();
+        assert!(matches!(mode, BucketMode::ProgressKpAbs));
+        assert!(warning.is_none());
+
+        let (mode, warning) =
+            BucketMode::parse_cli(BucketMode::LEGACY_PROGRESS_KPABS_NAME).unwrap();
+        assert!(matches!(mode, BucketMode::ProgressKpAbs));
+        assert!(
+            warning
+                .expect("alias must warn")
+                .starts_with("[deprecated]")
+        );
+
+        let err = BucketMode::parse_cli("unknown").unwrap_err();
+        assert!(err.contains("progresskpabs"), "{err}");
+        assert!(err.contains("kingrank9"), "{err}");
+    }
+
+    #[test]
+    fn validate_mode_args_checks_coeff_and_stored_bucket_count() {
+        let coeff = Path::new("progress.bin");
+
+        // progresskpabs: coeff 必須、指定 path を素通しで返す。
+        let path = validate_mode_args(BucketMode::ProgressKpAbs, Some(coeff), 9)
+            .expect("coeff supplied")
+            .expect("progresskpabs returns the coeff path");
+        assert_eq!(path, coeff);
+        let err = validate_mode_args(BucketMode::ProgressKpAbs, None, 9).unwrap_err();
+        assert!(err.contains("--progress-coeff is required"), "{err}");
+        let path = validate_mode_args(BucketMode::ProgressKpAbsQ16, Some(coeff), 8)
+            .expect("coeff supplied")
+            .expect("progresskpabsq16 returns the coeff path");
+        assert_eq!(path, coeff);
+        let err = validate_mode_args(BucketMode::ProgressKpAbsQ16, None, 8).unwrap_err();
+        assert!(err.contains("progresskpabsq16"), "{err}");
+
+        // kingrank9: 格納 9 bucket のみ、coeff 不可。
+        assert!(matches!(
+            validate_mode_args(BucketMode::KingRank9, None, 9),
+            Ok(None)
+        ));
+        let err = validate_mode_args(BucketMode::KingRank9, None, 8).unwrap_err();
+        assert!(err.contains("requires a 9-bucket net"), "{err}");
+        let err = validate_mode_args(BucketMode::KingRank9, Some(coeff), 9).unwrap_err();
+        assert!(err.contains("not used"), "{err}");
+    }
+    #[test]
+    fn compact_threat_accumulates_into_pairwise_bands() {
+        let spec = FeatureSet::HalfKp
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(4);
+        let mut net = LayerStackWeights::zeroed(spec, 8, 2, 2, 2);
+        let base = spec.base_ft_in() * 8;
+        net.ft_w[base..base + 4].copy_from_slice(&[
+            1.0 / 127.0,
+            2.0 / 127.0,
+            -3.0 / 127.0,
+            4.0 / 127.0,
+        ]);
+        let mut output = [0; 8];
+        sparse_ft_forward_raw(
+            &net,
+            &[spec.base_ft_in() as i32, spec.base_ft_in() as i32],
+            &mut output,
+            8,
+            spec.ft_in(),
+        );
+        assert_eq!(output, [2, 4, 0, 0, -6, 8, 0, 0]);
+    }
 }
