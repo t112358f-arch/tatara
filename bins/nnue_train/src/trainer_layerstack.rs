@@ -135,8 +135,10 @@ const FT_POST_FROM_L1_MAX_OUTPUTS: usize = 32;
 
 /// Whether the FT activation backward recomputes the L1 input gradient itself
 /// (`ft_post_grad_from_l1*`) instead of reading it from `dcombined_from_l1*`.
-fn l1_input_gradient_fused(l1_out: usize) -> bool {
-    cfg!(feature = "native") && l1_out <= FT_POST_FROM_L1_MAX_OUTPUTS
+/// wsb (WithSharedBucket) は共有 branch の入力勾配を `dcombined_from_l1` へ足し込み、共有 head の
+/// 勾配も両 branch の和から作るので、融合 path は使えない。
+fn l1_input_gradient_fused(l1_out: usize, shared_bucket: bool) -> bool {
+    cfg!(feature = "native") && !shared_bucket && l1_out <= FT_POST_FROM_L1_MAX_OUTPUTS
 }
 
 /// Launch shape for the `gather_and_sum_per_feature*` kernels: block `x` spans columns, block `y`
@@ -784,7 +786,7 @@ impl GpuTrainer {
         b: usize,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
         let (ft_out, l1_out) = (self.ws.ft_out, self.ws.l1_out);
-        if !l1_input_gradient_fused(l1_out) {
+        if !l1_input_gradient_fused(l1_out, self.wsb_enabled()) {
             return Ok(self.ws.dcombined_from_l1.to_host_vec(&self.stream)?[..b * ft_out].to_vec());
         }
         let padded_b = padded_sort_batch(b, self.num_buckets);
@@ -989,7 +991,7 @@ impl GpuTrainer {
                         kernel: ft_post_perspective_grad_fused_fp16,
                         stream: self.stream, module: self.module, config: config,
                         args: [slice(from_l1), slice(from_shared), slice(output), slice(self.ft_b),
-                               slice(scratch), slice(bias_grad), slice(clamp), b as u32,
+                               slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")), slice(bias_grad), slice(clamp), b as u32,
                                ft_out as u32, offset, ft_out as u32, FT_POST_SCALE, dft_scale]
                     }
                 }?;
@@ -1015,7 +1017,7 @@ impl GpuTrainer {
                         kernel: ft_post_perspective_grad_fused,
                         stream: self.stream, module: self.module, config: config,
                         args: [slice(from_l1), slice(from_shared), slice(output), slice(self.ft_b),
-                               slice(scratch), slice(bias_grad), b as u32, ft_out as u32, offset,
+                               slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")), slice(bias_grad), b as u32, ft_out as u32, offset,
                                ft_out as u32, FT_POST_SCALE]
                     }
                 }?;
@@ -1181,7 +1183,7 @@ impl GpuTrainer {
                         kernel: sparse_ft_forward_fp16_out,
                         stream: self.stream, module: self.module, config: cfg_1d(n / 4),
                         args: [slice(self.ft_w_h.as_ref().expect("ft_w_h")), slice(indices),
-                               slice(self.ws.nnz_dev), slice(scratch),
+                               slice(self.ws.nnz_dev), slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")),
                                b_u32, ft_out_u32, ft_in, max_active]
                     }
                 }?;
@@ -1201,7 +1203,7 @@ impl GpuTrainer {
                             kernel: sparse_ft_forward_fp16,
                             stream: self.stream, module: self.module, config: cfg_1d(n / 4),
                             args: [slice(ft_w_h), slice(indices), slice(self.ws.nnz_dev),
-                                   slice(scratch), b_u32, ft_out_u32, ft_in, max_active]
+                                   slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")), b_u32, ft_out_u32, ft_in, max_active]
                         }
                     }?;
                 } else {
@@ -1212,7 +1214,7 @@ impl GpuTrainer {
                             kernel: sparse_ft_forward,
                             stream: self.stream, module: self.module, config: cfg_1d(n / 4),
                             args: [slice(ft_w_fwd), slice(indices), slice(self.ws.nnz_dev),
-                                   slice(scratch), b_u32, ft_out_u32, ft_in, max_active]
+                                   slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")), b_u32, ft_out_u32, ft_in, max_active]
                         }
                     }?;
                 }
@@ -1693,7 +1695,8 @@ struct StepContext<'a> {
     /// tf32 per-bucket cuBLAS 経路が使う `segs[g] = (sorted 開始行, real row 数)`。
     /// forward / backward で同一値を使うため step 頭で一度だけ算出する
     /// ([`GpuTrainer::l1_bucket_segments`])。non-tf32 経路では参照されない。
-    bucket_segments: [(u32, u32); MAX_SUPPORTED_NUM_BUCKETS],
+    /// tf32 のとき長さは `self.num_buckets` (bucket 数に上限は無い)。
+    bucket_segments: Vec<(u32, u32)>,
 }
 
 pub(crate) struct StepOptions<'a> {
@@ -1789,7 +1792,7 @@ impl<'a> StepContext<'a> {
             bucket_segments: if trainer.tf32 {
                 trainer.l1_bucket_segments(batch)
             } else {
-                [(0, 0); MAX_SUPPORTED_NUM_BUCKETS]
+                Vec::new()
             },
         })
     }
@@ -2017,6 +2020,29 @@ pub(crate) struct GpuTrainer {
     /// (`load_layerstack_weights` / `load_raw_checkpoint`) は optimizer state の
     /// 確保・upload を行わない。
     forward_only: bool,
+    /// `memcpy_htod_async` の host 側ソース (`[shared_bucket_idx, shared_outer_idx]`
+    /// を 2 step 分ping-pongで保持)。`memcpy_htod_async` は「stream 完了まで host
+    /// slice を生かし続ける」契約なので、step ローカルな `Vec` を直接
+    /// ソースにせず、lag-1 pipeline (step N の呼出時点で step N-1 の H2D は完了済、
+    /// したがって step N-2 のソースは確実に再利用可能) の保証に乗って 2 slot を
+    /// 交互に使う。
+    shared_host_ring: [[Vec<i32>; 2]; 2],
+    shared_host_ring_pos: usize,
+    /// `--bucket-mode router` の GPU-resident 学習 state
+    /// (`bins/nnue_train::router_gpu::RouterGpuState`)。`cuda-oxide` backend
+    /// のみ (router 用 GPU kernel は `native-cuda` の `.cu` 側に未実装)。
+    /// `--bucket-mode` にrouter成分 (`routerkpabs<N>`) が無ければ常に `None`。
+    /// あっても、
+    /// `TrainerBackend::router_train_oracle_batch`/`router_train_backprop_batch`
+    /// の初回呼び出しまでは `None` (`ctx`/`stream`/`module` を保持していない
+    /// `GpuTrainer::new` 時点では作らず、初回呼出時に process-global
+    /// `RouterKPAbs::snapshot()` + 渡された `RouterAdamState` から遅延構築する)。
+    #[cfg(feature = "oxide")]
+    router_gpu: Option<crate::router_gpu::RouterGpuState>,
+    /// `cuda-oxide` の default context (`GpuTrainer::new` の `ctx` 引数) を
+    /// [`Self::router_gpu`] の遅延初期化のために保持する。
+    #[cfg(feature = "oxide")]
+    ctx: std::sync::Arc<CudaContext>,
 }
 
 /// PSQT shortcut の weight + optimizer state を集約した sub-struct。
@@ -2166,6 +2192,84 @@ pub(crate) struct GpuWorkspace {
     dft_stm_out: DeviceBuffer<f32>,              // b × ft_out
     dft_nstm_out: DeviceBuffer<f32>,             // b × ft_out
 
+    // -- WSB (WithSharedBucket) 用の共有bucket branch buffer --
+    // `bucket_mode.shared_bucket` が true のときのみ確保する (`Some`、それ以外は
+    // 常に `None` で既存 baseline と完全に同じメモリ使用量・挙動)。`wsb` が
+    // hand/king/progress/router の途中カテゴリに付く一般化された仕様では、共有
+    // bucketのindex (`shared_bucket_idx_dev`) は position ごとに異なりうる
+    // (`bucket_mode.outer_buckets() > 1`) ので、選択bucket側と同じく毎batch
+    // host → device 転送する。forward / bias backward / L1 input backward は
+    // 選択branchの L2/L3 と同じ plain per-bucket kernel (`dense_mm_fwd_bucket` /
+    // `bias_grad_bucket` / `dense_mm_bwd_input_bucket`) をそのまま使う (これらは
+    // 書き込み先が専有buffer、または atomic accumulate なので、`num_buckets`
+    // 全域を対象にしても選択branch側の書き込みと衝突しない)。L1 weight
+    // backward だけは書き込み先 (`l1_w_grad`) を選択branchと共有する
+    // (non-shared slotは選択branch、shared slotはこちらが書く) ので、
+    // `dense_mm_bwd_weight_bucket` を「共有バケットのouter index (compact
+    // 0..outer_buckets-1)」に対してだけ小さな scratch buffer
+    // (`l1_w_grad_shared_scratch`) へ計算してから、`scatter_shared_bucket_slabs`
+    // で `l1_w_grad` の対応する slot にだけ書き戻す (docs/decisions/
+    // 2026-09-16-wsb-shared-bucket.md §2b, §3 (2026-10 改訂: 一般化対応) の
+    // 実装レシピ)。
+    /// batch: 各行の共有バケット (`wsb`) の実際の重み配列index
+    /// (`bucket_mode.shared_bucket_index_for_board` / `dataloader::shared_bucket_board`
+    /// が計算)。選択branchの `bucket_idx_dev` と同じく毎batch host → device 転送
+    /// する (`outer_buckets()==1` のグローバル共有バケットでは全行同じ値になるが、
+    /// 一般化された仕様では position ごとに異なりうる)。
+    shared_bucket_idx_dev: Option<DeviceBuffer<i32>>,
+    /// `shared_bucket_idx_dev` から導出した「共有バケットのouter index」
+    /// (`shared_bucket_idx / (inner_buckets+1)`、compactに0..outer_buckets()-1)。
+    /// L1 weight backward の scratch 計算 (`dense_mm_bwd_weight_bucket` を
+    /// `num_buckets = outer_buckets()` で起動) にだけ使う。
+    shared_outer_idx_dev: Option<DeviceBuffer<i32>>,
+    /// L1 weight backward の共有bucket分を計算する、compactな scratch buffer
+    /// (`outer_buckets() * l1_out * ft_out` 要素、0..outer_buckets()-1 で連続)。
+    /// `dense_mm_bwd_weight_bucket` で計算した後、`scatter_shared_bucket_slabs`
+    /// で `l1_w_grad` の実際の slot (`o*(inner_buckets+1)+inner_buckets`) へ
+    /// 書き戻す。
+    l1_w_grad_shared_scratch: Option<DeviceBuffer<f32>>,
+    l1_bucket_shared: Option<DeviceBuffer<f32>>, // b × l1_out
+    l1_total_shared: Option<DeviceBuffer<f32>>,  // b × l1_out
+    l1_main_shared: Option<DeviceBuffer<f32>>,   // b × l1_effective
+    l1_skip_shared: Option<DeviceBuffer<f32>>,   // b × L1_SKIP
+    l1_sqr_shared: Option<DeviceBuffer<f32>>,    // b × l1_effective
+    l2_pre_shared: Option<DeviceBuffer<f32>>,    // b × l2_in
+    l2_input_shared: Option<DeviceBuffer<f32>>,  // b × l2_in
+    l2_dense_out_shared: Option<DeviceBuffer<f32>>, // b × l2_out
+    l2_acted_shared: Option<DeviceBuffer<f32>>,  // b × l2_out
+    l3_out_shared: Option<DeviceBuffer<f32>>,    // b
+    /// `l3_out_shared + l1_skip_shared` ([+ psqtは非対応、`--psqt`との併用は
+    /// `training.rs::validate_bucket_mode` で reject 済み])。forward 末尾で
+    /// `net_output = 0.5 * (net_output_selected + net_output_shared)` に使う。
+    net_output_shared: Option<DeviceBuffer<f32>>, // b
+    dl2_acted_shared: Option<DeviceBuffer<f32>>, // b × l2_out
+    dl2_out_shared: Option<DeviceBuffer<f32>>,   // b × l2_out
+    dl2_input_shared: Option<DeviceBuffer<f32>>, // b × l2_in
+    dl2_pre_shared: Option<DeviceBuffer<f32>>,   // b × l2_in
+    dl1_sqr_shared: Option<DeviceBuffer<f32>>,   // b × l1_effective
+    dl1_main_from_concat_shared: Option<DeviceBuffer<f32>>, // b × l1_effective
+    dl1_main_from_sqr_shared: Option<DeviceBuffer<f32>>, // b × l1_effective
+    dl1_main_shared: Option<DeviceBuffer<f32>>,  // b × l1_effective
+    dl1_total_shared: Option<DeviceBuffer<f32>>, // b × l1_out
+    /// 共有bucket分の L1 (per-bucket) input backward 出力。選択branchの
+    /// `dcombined_from_l1` に `add_inplace` で畳み込んでから FT backward に渡す
+    /// (`Network::PropagatePairFromAccumulator` 側のコメントと同じ「複数branchから
+    /// 読まれる activation の勾配は和になる」原則)。
+    dcombined_from_wsb: Option<DeviceBuffer<f32>>, // b × ft_out
+    /// wsb: 元の行順に戻した FT 後活性 (`combined_sorted` の inverse permute)。共有 branch の
+    /// L1 / L1 shared head forward と L1 weight backward が読む。
+    combined_wsb: Option<DeviceBuffer<f32>>, // b × ft_out
+    /// wsb: 共有 branch 用に再計算した L1 shared head の出力 (`combined_wsb @ l1_shared_weight +
+    /// l1_shared_bias`)。選択 branch の L1 は融合 kernel が head 込みで `l1_total` を直接書くので、
+    /// head 単独の出力は残らない。
+    l1_head_wsb: Option<DeviceBuffer<f32>>, // b × l1_out
+    /// `dl1_total + dl1_total_shared` (elementwise)。`l1_total = l1_bucket + l1f_out`
+    /// はどちらのbranchでも恒等写像なので、`l1f_w`/`l1f_b` の勾配と
+    /// `dcombined_from_l1f` は選択branch単独ではなく**両branchの`dl1_total`の和**
+    /// から1回だけ計算する (`l1f`は選択/共有どちらのbranchでも同じ値
+    /// `l1f_out`を使う、bucket非依存の共有headのため)。
+    dl1_total_summed: Option<DeviceBuffer<f32>>, // b × l1_out
+
     // FT activation の FP16 版。`ft_fp16_out` (`--ft-fp16-out`) が true のときだけ
     // b × ft_out で確保され、`ft_*_out` / `dft_*_out` (f32) の代わりに使われる
     // (f32 版はそのとき placeholder size でしか確保しない)。false なら全て `None`。
@@ -2257,11 +2361,10 @@ impl GpuWorkspace {
         feature_set: FeatureSetSpec,
         forward_only: bool,
         compact_indices: bool,
+        shared_bucket: bool,
+        outer_buckets: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        assert!(
-            (1..=MAX_SUPPORTED_NUM_BUCKETS).contains(&num_buckets),
-            "GpuWorkspace requires num_buckets in [1, {MAX_SUPPORTED_NUM_BUCKETS}]"
-        );
+        assert!(num_buckets >= 1, "GpuWorkspace requires num_buckets >= 1");
         let ft_in = feature_set.ft_in();
         let max_active = feature_set.max_active();
         // L1 出力のうち skip 1 dim を除いた main 次元と、その平方 + main を連結した
@@ -2285,7 +2388,7 @@ impl GpuWorkspace {
         let bwd_len = |n: usize| if forward_only { 0 } else { n };
         // `ft_post_grad_from_l1*` recomputes the L1 input gradient, so its buffers stay empty.
         let l1_input_grad_len = |n: usize| {
-            if forward_only || l1_input_gradient_fused(l1_out) {
+            if forward_only || l1_input_gradient_fused(l1_out, shared_bucket) {
                 0
             } else {
                 n
@@ -2437,6 +2540,51 @@ impl GpuWorkspace {
                 z(0)?
             },
             dl2_out_sorted: z(bwd_len(padded_sort_batch(batch, num_buckets) * l2_out))?,
+            shared_bucket_idx_dev: shared_bucket
+                .then(|| DeviceBuffer::<i32>::zeroed(stream, batch))
+                .transpose()?,
+            shared_outer_idx_dev: shared_bucket
+                .then(|| DeviceBuffer::<i32>::zeroed(stream, batch))
+                .transpose()?,
+            l1_w_grad_shared_scratch: shared_bucket
+                .then(|| z(outer_buckets * l1_out * ft_out))
+                .transpose()?,
+            l1_bucket_shared: shared_bucket.then(|| z(batch * l1_out)).transpose()?,
+            l1_total_shared: shared_bucket.then(|| z(batch * l1_out)).transpose()?,
+            l1_main_shared: shared_bucket
+                .then(|| z(batch * split_skip_l1))
+                .transpose()?,
+            l1_skip_shared: shared_bucket.then(|| z(batch * L1_SKIP)).transpose()?,
+            l1_sqr_shared: shared_bucket
+                .then(|| z(batch * split_skip_l1))
+                .transpose()?,
+            l2_pre_shared: shared_bucket.then(|| z(batch * l2_in)).transpose()?,
+            l2_input_shared: shared_bucket.then(|| z(batch * l2_in)).transpose()?,
+            l2_dense_out_shared: shared_bucket.then(|| z(batch * l2_out)).transpose()?,
+            l2_acted_shared: shared_bucket.then(|| z(batch * l2_out)).transpose()?,
+            l3_out_shared: shared_bucket.then(|| z(batch)).transpose()?,
+            net_output_shared: shared_bucket.then(|| z(batch)).transpose()?,
+            dl2_acted_shared: shared_bucket.then(|| z(batch * l2_out)).transpose()?,
+            dl2_out_shared: shared_bucket.then(|| z(batch * l2_out)).transpose()?,
+            dl2_input_shared: shared_bucket.then(|| z(batch * l2_in)).transpose()?,
+            dl2_pre_shared: shared_bucket.then(|| z(batch * l2_in)).transpose()?,
+            dl1_sqr_shared: shared_bucket
+                .then(|| z(batch * split_skip_l1))
+                .transpose()?,
+            dl1_main_from_concat_shared: shared_bucket
+                .then(|| z(batch * split_skip_l1))
+                .transpose()?,
+            dl1_main_from_sqr_shared: shared_bucket
+                .then(|| z(batch * split_skip_l1))
+                .transpose()?,
+            dl1_main_shared: shared_bucket
+                .then(|| z(batch * split_skip_l1))
+                .transpose()?,
+            dl1_total_shared: shared_bucket.then(|| z(batch * l1_out)).transpose()?,
+            dcombined_from_wsb: shared_bucket.then(|| z(batch * ft_out)).transpose()?,
+            combined_wsb: shared_bucket.then(|| z(batch * ft_out)).transpose()?,
+            l1_head_wsb: shared_bucket.then(|| z(batch * l1_out)).transpose()?,
+            dl1_total_summed: shared_bucket.then(|| z(batch * l1_out)).transpose()?,
         })
     }
 
@@ -2730,10 +2878,12 @@ impl GpuTrainer {
         init_spec: &LayerStackInit,
         forward_only: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        assert!(
-            (1..=MAX_SUPPORTED_NUM_BUCKETS).contains(&num_buckets),
-            "GpuTrainer requires num_buckets in [1, {MAX_SUPPORTED_NUM_BUCKETS}]"
-        );
+        assert!(num_buckets >= 1, "GpuTrainer requires num_buckets >= 1");
+        // 複合 bucket の wsb (共有バケット) 成分。共有バケットは重み配列の
+        // `shared_bucket_idx` 番目 (`outer_buckets` 個の block 毎に末尾 1 slot) を占める。
+        let composite = bucket_mode.composite();
+        let shared_bucket = composite.is_some_and(|mode| mode.shared_bucket);
+        let outer_buckets = composite.map_or(0, |mode| mode.outer_buckets() as usize);
         // `precision.ft_fp16_out` は `precision.ft_fp16` を必要とする。CLI validation は
         // 無効な組み合わせを拒否するが、smoke/test は constructor を直接呼べるため、ここでも検査する。
         if precision.ft_fp16_out && !precision.ft_fp16 {
@@ -3116,6 +3266,8 @@ impl GpuTrainer {
                 feature_set,
                 forward_only,
                 compact_h2d,
+                shared_bucket,
+                outer_buckets,
             )?,
             // loss + step
             loss_acc: DeviceBuffer::<f64>::zeroed(&stream, 1)?,
@@ -3160,6 +3312,12 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             ft_norm_sums_current: false,
             forward_only,
+            shared_host_ring: Default::default(),
+            shared_host_ring_pos: 0,
+            #[cfg(feature = "oxide")]
+            router_gpu: None,
+            #[cfg(feature = "oxide")]
+            ctx: ctx.clone(),
         };
         // forward 用 FT weight (mirror / comb) を初期重みと同期し、構築直後から
         // step / validate 可能にする (zero のままの buffer を初回 forward が読む
@@ -4562,6 +4720,86 @@ impl GpuTrainer {
     /// 含める。中間 activation / grad buffer は `GpuTrainer` 上の workspace に永続化
     /// しているので、`step_impl` で drop されるのは入力 H2D buffer (`stm_idx_dev` 等、
     /// position 数に比例した小さい buffer) だけになり、teardown tick は ~0 に落ちる。
+    /// `TrainerBackend::set_shared_bucket_idx` (互換のために残している hook)。
+    /// 共有バケットindexは `bucket_idx` から一意に導出できる
+    /// (`shared = (bucket / (inner+1)) * (inner+1) + inner`) ため、
+    /// `step_impl` は毎回 `upload_shared_bucket_idx` で導出し直す。渡された値は使わない。
+    pub(crate) fn set_shared_bucket_idx(&mut self, _shared_bucket_idx: &[i32]) {}
+
+    /// 複合 bucket の `wsb` (WithSharedBucket) 成分が有効か。
+    fn wsb_enabled(&self) -> bool {
+        self.bucket_mode
+            .composite()
+            .is_some_and(|mode| mode.shared_bucket)
+    }
+
+    /// wsb の outer block 数 (`wsb` 無効なら 0)。共有バケットは outer block ごとに 1 個。
+    fn wsb_outer_buckets(&self) -> usize {
+        self.bucket_mode
+            .composite()
+            .map_or(0, |mode| mode.outer_buckets() as usize)
+    }
+
+    /// wsb の 1 outer block あたりの選択可能バケット数 (共有バケットを除く)。
+    fn wsb_inner_buckets(&self) -> usize {
+        self.bucket_mode
+            .composite()
+            .map_or(0, |mode| mode.inner_buckets() as usize)
+    }
+
+    /// wsb: `bucket_idx` (選択側の実際の重み配列index、`0..num_buckets-1`) から、
+    /// 各行の共有バケットindex (`shared_bucket_idx_dev`) と共有バケットのouter index
+    /// (`shared_outer_idx_dev`、L1 weight backward の scratch 計算専用) を導出して
+    /// H2D する。`bucket_mode.shared_bucket` が `false` なら何もしない。
+    fn upload_shared_bucket_idx(
+        &mut self,
+        bucket_idx: &[i32],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.wsb_enabled() {
+            return Ok(());
+        }
+        let block = self.wsb_inner_buckets() as i32 + 1;
+        let inner = block - 1;
+        let slot = self.shared_host_ring_pos;
+        self.shared_host_ring_pos ^= 1;
+        {
+            let [idx_host, outer_host] = &mut self.shared_host_ring[slot];
+            idx_host.clear();
+            outer_host.clear();
+            for &v in bucket_idx {
+                let o = v / block;
+                idx_host.push(o * block + inner);
+                outer_host.push(o);
+            }
+        }
+        let shared_idx_dev = self
+            .ws
+            .shared_bucket_idx_dev
+            .as_ref()
+            .expect("shared_bucket_idx_dev is Some when bucket_mode.shared_bucket");
+        let shared_outer_dev = self
+            .ws
+            .shared_outer_idx_dev
+            .as_ref()
+            .expect("shared_outer_idx_dev is Some when bucket_mode.shared_bucket");
+        // SAFETY: ソースは `self.shared_host_ring[slot]` (2 slot ping-pong)。lag-1
+        // pipeline により、この slot を次に書き換える step N+2 の時点で H2D は完了済。
+        // 以降の kernel は全て同じ `self.stream` 上に enqueue される。
+        unsafe {
+            gpu_runtime::memcpy_htod_async(
+                shared_idx_dev,
+                &self.shared_host_ring[slot][0],
+                &self.stream,
+            )?;
+            gpu_runtime::memcpy_htod_async(
+                shared_outer_dev,
+                &self.shared_host_ring[slot][1],
+                &self.stream,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn step(
         &mut self,
         batch: &BatchData,
@@ -4707,9 +4945,9 @@ impl GpuTrainer {
     /// `bucket_offsets_dev` と bit 一致し、GPU 同期を必要としない。返り値 `segs[g] = (row0, count)`
     /// で `combined_sorted` / `dl1_total_sorted` 上の bucket g の real row は `[row0, row0+count)`。
     /// `count == 0` の bucket は空 (呼び出し側で skip)。
-    fn l1_bucket_segments(&self, batch: &BatchData) -> [(u32, u32); MAX_SUPPORTED_NUM_BUCKETS] {
+    fn l1_bucket_segments(&self, batch: &BatchData) -> Vec<(u32, u32)> {
         let nb = self.num_buckets;
-        let mut segs = [(0_u32, 0_u32); MAX_SUPPORTED_NUM_BUCKETS];
+        let mut segs = vec![(0_u32, 0_u32); nb];
         for &bk in batch.bucket_idx.iter() {
             if bk >= 0 && (bk as usize) < nb {
                 segs[bk as usize].1 += 1;
@@ -4963,7 +5201,7 @@ impl GpuTrainer {
             l2_out,
             n_out_tiles,
             padded_b: _,
-            bucket_segments,
+            ref bucket_segments,
             ..
         } = *context;
         let prof_t0 = &mut *context.prof_t0;
@@ -5192,17 +5430,19 @@ impl GpuTrainer {
         // (grid_y = n_out_tiles) で消化するため任意の値に対応する。
         // 数値同等性: per-row independent (k 加算順保持) のため sort stability に依らない。
         let padded_b = padded_sort_batch(b, self.num_buckets);
-        debug_assert!(
-            ft_out.is_multiple_of(16)
-                && self.num_buckets <= MAX_SUPPORTED_NUM_BUCKETS
-                && b.is_multiple_of(16)
-        );
+        // `num_buckets` は constructor (`GpuTrainer::new`) で既に検証済 (このパス
+        // 自体は L1 の sorted/segment 方式で、以前 L2/L3 backward kernel が
+        // 持っていた register accumulator の bucket 数上限とは無関係)。
+        debug_assert!(ft_out.is_multiple_of(16) && b.is_multiple_of(16));
 
         // histogram + 16-aligned scan + scatter。aligned offset で各 bucket が 16-row
         // 境界に整列し、bucket 末端 / 次 bucket 開始間に padding 行ができる。padding 行は
         // bucket=-1 で initialise (sorted kernel 側で skip)、perm も -1 sentinel (inverse
         // permute が skip)。L2/L3 の weight backward は同じ stream 上で perm と
         // offset を再利用し、count で各 bucket の実データ行だけを読む。
+        // wsb: 共有バケット index を H2D する。router の E-step のように `bucket_idx` が
+        // 候補ごとに変わる呼び出しでも、毎回ここで導出する。
+        self.upload_shared_bucket_idx(batch.bucket_idx)?;
         memset_zero(&self.stream, &self.ws.bucket_counts_dev)?;
         memset_zero(&self.stream, &self.ws.bucket_write_ctr_dev)?;
         memset_minus_one_i32(&self.stream, &self.ws.bucket_perm_dev)?;
@@ -5667,6 +5907,332 @@ impl GpuTrainer {
                 self.qat_activations(3, b)?;
             }
         }
+        // -- WSB (WithSharedBucket): 共有bucket branch の forward --
+        // 選択bucket側 (Forward step 4〜14) と全く同じ計算を、bucket_idx だけ
+        // `shared_bucket_idx_dev` (各行の共有バケットの実際の重み配列index、毎batch H2D)
+        // に差し替えて行う。共有bucketは書き込み先が専有bufferで sort が不要なので、
+        // L1もL2/L3と同じ plain `dense_mm_fwd_bucket` をそのまま使う
+        // (選択branch側の bucket sort/tile scratch には一切触れない)。bucket非依存の
+        // 共有dense head (`l1_shared`) は、選択branchでは融合kernelが `l1_total` へ直接
+        // 足し込んで単独の出力が残らないため、`combined_wsb` から cuBLAS で再計算する
+        // (`l1_head_wsb`)。詳細設計は
+        // docs/decisions/2026-09-16-wsb-shared-bucket.md §2b 参照。
+        if self.wsb_enabled() {
+            debug_assert_eq!(
+                self.ws.head,
+                LayerStackHead::SplitSkip,
+                "wsb is only implemented for the SplitSkip head (rejected for DenseConcat at the CLI)"
+            );
+            // -- WSB: FT 後活性を元の行順へ戻し、L1 shared head を共有 branch 用に再計算する --
+            // 選択 branch の L1 は `combined_sorted` (bucket 昇順に並べ替え済) 上の融合 kernel で
+            // 計算され、元の行順の `combined` も head 単独の出力も残らない。
+            memset_zero(
+                &self.stream,
+                self.ws
+                    .combined_wsb
+                    .as_ref()
+                    .expect("combined_wsb is Some when wsb"),
+            )?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: inverse_permute_rows_f32,
+                    stream: self.stream, module: self.module,
+                    config: cfg_1d(padded_b * ft_out),
+                    args: [
+                        slice(self.ws.combined_sorted),
+                        slice(self.ws.bucket_perm_dev),
+                        slice_mut(self.ws.combined_wsb.as_mut().expect("combined_wsb is Some when wsb")),
+                        padded_b as u32, ft_out as u32
+                    ]
+                }
+            }?;
+            // SAFETY: combined_wsb は b 行、l1_shared_weight は ft_out*l1_out、l1_head_wsb は
+            // b*l1_out の device allocation。cuBLAS は同じ stream に bind 済。
+            unsafe {
+                self.cublas.sgemm_fwd_rowmajor(
+                    b_u32 as i32,  // m = batch
+                    l1_out as i32, // n = out_dim
+                    ft_out as i32, // k = in_dim
+                    self.ws
+                        .combined_wsb
+                        .as_ref()
+                        .expect("combined_wsb is Some when wsb")
+                        .cu_deviceptr() as *const f32,
+                    self.l1_shared_weight.cu_deviceptr() as *const f32,
+                    self.ws
+                        .l1_head_wsb
+                        .as_ref()
+                        .expect("l1_head_wsb is Some when wsb")
+                        .cu_deviceptr() as *mut f32,
+                )?;
+            }
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: bias_add_per_row,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_out),
+                    args: [
+                        slice(self.l1_shared_bias),
+                        slice_mut(self.ws.l1_head_wsb.as_mut().expect("l1_head_wsb is Some when wsb")),
+                        b_u32, l1_out as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB L1: L2/L3と同じ plain per-bucket kernel (共有bucket用にsort不要) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_fwd_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_out),
+                    args: [
+                        slice(self.ws.combined_wsb.as_ref().expect("combined_wsb is Some when wsb")),
+                        slice(self.l1_w),
+                        slice(self.l1_b),
+                        slice(self.ws.shared_bucket_idx_dev.as_ref()
+                            .expect("shared_bucket_idx_dev is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l1_bucket_shared.as_mut()
+                            .expect("l1_bucket_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, ft_out as u32, l1_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: l1_total_shared = l1_bucket_shared + l1f_out --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: elementwise_add,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_out),
+                    args: [
+                        slice(self.ws.l1_bucket_shared.as_ref()
+                            .expect("l1_bucket_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.l1_head_wsb.as_ref().expect("l1_head_wsb is Some when wsb")),
+                        slice_mut(self.ws.l1_total_shared.as_mut()
+                            .expect("l1_total_shared is Some when bucket_mode.shared_bucket")),
+                        (b * l1_out) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: slice l1_total_shared → l1_main_shared + l1_skip_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_extract_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.l1_total_shared.as_ref()
+                            .expect("l1_total_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l1_main_shared.as_mut()
+                            .expect("l1_main_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l1_out as u32, 0_u32, l1_effective as u32
+                    ]
+                }
+            }?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_extract_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * L1_SKIP),
+                    args: [
+                        slice(self.ws.l1_total_shared.as_ref()
+                            .expect("l1_total_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l1_skip_shared.as_mut()
+                            .expect("l1_skip_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l1_out as u32, l1_effective as u32, L1_SKIP as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: l1_sqr_shared = l1_main_shared^2 * scale --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: abs_pow2_scale_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.l1_main_shared.as_ref()
+                            .expect("l1_main_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l1_sqr_shared.as_mut()
+                            .expect("l1_sqr_shared is Some when bucket_mode.shared_bucket")),
+                        L1_SQR_SCALE,
+                        (b * l1_effective) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: l2_pre_shared = concat(l1_sqr_shared, l1_main_shared) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: concat_l1sqr_main_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_in),
+                    args: [
+                        slice(self.ws.l1_sqr_shared.as_ref()
+                            .expect("l1_sqr_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.l1_main_shared.as_ref()
+                            .expect("l1_main_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l2_pre_shared.as_mut()
+                            .expect("l2_pre_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l1_effective as u32, l1_effective as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: l2_input_shared = CReLU(l2_pre_shared) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_in),
+                    args: [
+                        slice(self.ws.l2_pre_shared.as_ref()
+                            .expect("l2_pre_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l2_input_shared.as_mut()
+                            .expect("l2_input_shared is Some when bucket_mode.shared_bucket")),
+                        (b * l2_in) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: L2 per-bucket dense → l2_dense_out_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_fwd_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.l2_input_shared.as_ref()
+                            .expect("l2_input_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.l2_w),
+                        slice(self.l2_b),
+                        slice(self.ws.shared_bucket_idx_dev.as_ref()
+                            .expect("shared_bucket_idx_dev is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l2_dense_out_shared.as_mut()
+                            .expect("l2_dense_out_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l2_in as u32, l2_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: l2_acted_shared = CReLU(l2_dense_out_shared) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_fwd,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.l2_dense_out_shared.as_ref()
+                            .expect("l2_dense_out_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l2_acted_shared.as_mut()
+                            .expect("l2_acted_shared is Some when bucket_mode.shared_bucket")),
+                        (b * l2_out) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: L3 per-bucket dense → l3_out_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_fwd_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b),
+                    args: [
+                        slice(self.ws.l2_acted_shared.as_ref()
+                            .expect("l2_acted_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.l3_w),
+                        slice(self.l3_b),
+                        slice(self.ws.shared_bucket_idx_dev.as_ref()
+                            .expect("shared_bucket_idx_dev is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.l3_out_shared.as_mut()
+                            .expect("l3_out_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l2_out as u32, 1_u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: net_output_shared = l3_out_shared + l1_skip_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: elementwise_add,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b),
+                    args: [
+                        slice(self.ws.l3_out_shared.as_ref()
+                            .expect("l3_out_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.l1_skip_shared.as_ref()
+                            .expect("l1_skip_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.net_output_shared.as_mut()
+                            .expect("net_output_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: net_output ← 0.5 * (net_output_selected + net_output_shared) --
+            // `net_output` (選択branch、Forward step 14で計算済) に対する
+            // in-place 更新なので、`elementwise_add` (出力 `DisjointSlice` が
+            // 入力と host 側で同時に別 borrow を要求し、`net_output` を読みながら
+            // 同じ `net_output` に書く形にできない) ではなく、書き込み先自身を
+            // 読む `average_inplace` (1 mutable borrow で完結) を使う。
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: average_inplace,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b),
+                    args: [
+                        slice_mut(self.ws.net_output),
+                        slice(self.ws.net_output_shared.as_ref()
+                            .expect("net_output_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32
+                    ]
+                }
+            }?;
+        }
+
+        prof_tick!("fwd_wsb_shared");
 
         // -- Forward step 14.5 (optional): PSQT shortcut を net_output に in-place 加算 --
         // 各 thread が 1 batch の delta を計算して `net_output[b] += 0.5*(stm-nstm)`。
@@ -5797,6 +6363,31 @@ impl GpuTrainer {
         }
         prof_tick!("forward");
 
+        // -- WSB (WithSharedBucket): dy_net_output を 0.5 倍する --
+        // 選択bucket branch・共有bucket branch はどちらも `net_output` の平均への
+        // 寄与が 0.5 なので、backward の初期勾配 (`dy_net_output`) も両branchとも
+        // 0.5倍が正しい。ここで in-place に 0.5 倍しておけば、既存の選択branch側
+        // backwardコード (`self.ws.dy_net_output` をそのまま読む) は無変更のまま
+        // 正しい値を読める。新規追加する共有branch側backwardコードも同じ
+        // (この時点で既に0.5倍された) `self.ws.dy_net_output` をそのまま使う。
+        if self.wsb_enabled() {
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: scale_inplace,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b),
+                    args: [
+                        slice_mut(self.ws.dy_net_output),
+                        0.5_f32,
+                        b_u32
+                    ]
+                }
+            }?;
+        }
+
         // held-out validation: backward / optimizer をスキップし、loss kernel が
         // 書いた `loss_acc` (batch の Σ err²) と `net_output` (position ごとの net
         // 出力) を同期読み出しして early return する。weight も optimizer state も
@@ -5830,7 +6421,7 @@ impl GpuTrainer {
             l2_out,
             n_out_tiles,
             padded_b,
-            bucket_segments,
+            ref bucket_segments,
             ..
         } = *context;
         let prof_t0 = &mut *context.prof_t0;
@@ -6336,7 +6927,366 @@ impl GpuTrainer {
 
         prof_tick!("bwd_L1eff");
 
+        // -- WSB (WithSharedBucket): 共有bucket branch の backward (L3 → L2 → L1eff) --
+        // 選択branch側 (この直前までの Backward 14〜6 reverse) と対称な計算を、
+        // `bucket_idx` だけ `shared_bucket_idx_dev` に、各種 activation を対応する
+        // `*_shared` buffer に差し替えて行う。初期勾配は forward 直後に 0.5倍済の
+        // `self.ws.dy_net_output` を選択branchとそのまま共有する (両branchとも
+        // 平均への寄与は0.5で対称)。共有bucketのbucket_idxは全行同一で sort する
+        // 意味が無いので、選択branch側の bucket sort/tile scratch
+        // (`bucket_perm_dev`等) には一切触れず、L3/L2 は既存のまま
+        // `dense_mm_bwd_weight_bucket_tiled_l3`/`_l2` (atomicAdd accumulate、
+        // bucket数上限無し) をそのまま再利用し、L1 (per-bucket) だけは
+        // sort前提の `_tiled_l1_sorted` (9-bucket固定accumulatorの旧
+        // `_tiled_l1`とは別物だが、こちらもsorted-scratch前提) を避けて cuBLAS の
+        // 単一bucket matmul (全行が同じbucketなのでbucket分岐が原理的に不要) で
+        // 計算する。詳細設計は docs/decisions/2026-09-16-wsb-shared-bucket.md
+        // §2b 参照。
+        if self.wsb_enabled() {
+            let shared_bucket_idx = self
+                .ws
+                .shared_bucket_idx_dev
+                .as_ref()
+                .expect("shared_bucket_idx_dev is Some when bucket_mode.shared_bucket");
+
+            // -- WSB Backward 13 reverse: L3 per-bucket dense grad --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_bwd_input_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.dy_net_output),
+                        slice(self.l3_w),
+                        slice(shared_bucket_idx),
+                        slice_mut(self.ws.dl2_acted_shared.as_mut()
+                            .expect("dl2_acted_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l2_out as u32, 1_u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+            // L3 weight/bias grad: 既存 (選択branch用) の `l3_w_grad`/`l3_b_grad` は
+            // atomicAdd accumulate 契約 (host は backward先頭で1回zero化済) なので、
+            // 同じ buffer にこの共有branch分をもう1回 accumulate してよい
+            // (選択branchの bucket集合 (`0..selectable_buckets()`) と共有bucket
+            // index (`selectable_buckets()`) は互いに素なので、書き込み先セルが
+            // 重複することはない)。
+            // L3 weight grad: 共有バケットの outer index に対する汎用 per-bucket kernel で
+            // compact scratch へ計算し、`scatter_shared_bucket_slabs` で共有 slot にだけ書き戻す
+            // (L1 weight backward と同じ方式。共有 slot は選択 branch が一切書かないので
+            // 上書きでよい)。
+            let wsb_outer_idx = self
+                .ws
+                .shared_outer_idx_dev
+                .as_ref()
+                .expect("shared_outer_idx_dev is Some when bucket_mode.shared_bucket");
+            let wsb_outer = self.wsb_outer_buckets();
+            let wsb_inner = self.wsb_inner_buckets();
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_bwd_weight_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(wsb_outer * l2_out),
+                    args: [
+                        slice(self.ws.l2_acted_shared.as_ref()
+                            .expect("l2_acted_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.dy_net_output),
+                        slice(wsb_outer_idx),
+                        slice_mut(self.ws.l1_w_grad_shared_scratch.as_mut().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")),
+                        b_u32, l2_out as u32, 1_u32, wsb_outer as u32
+                    ]
+                }
+            }?;
+            unsafe {
+                cuda_launch! {
+                    kernel: scatter_shared_bucket_slabs,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(wsb_outer * l2_out),
+                    args: [
+                        slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")),
+                        slice(self.l3_w_grad),
+                        wsb_outer as u32, wsb_inner as u32, l2_out as u32
+                    ]
+                }
+            }?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: bias_grad_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b),
+                    args: [
+                        slice(self.ws.dy_net_output),
+                        slice(shared_bucket_idx),
+                        slice(self.l3_b_grad),
+                        b_u32, 1_u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB Backward 12 reverse: crelu_grad on l2_dense_out_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.l2_dense_out_shared.as_ref()
+                            .expect("l2_dense_out_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.dl2_acted_shared.as_ref()
+                            .expect("dl2_acted_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl2_out_shared.as_mut()
+                            .expect("dl2_out_shared is Some when bucket_mode.shared_bucket")),
+                        (b * l2_out) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB Backward 11 reverse: L2 per-bucket dense grad --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_bwd_input_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_in),
+                    args: [
+                        slice(self.ws.dl2_out_shared.as_ref()
+                            .expect("dl2_out_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.l2_w),
+                        slice(shared_bucket_idx),
+                        slice_mut(self.ws.dl2_input_shared.as_mut()
+                            .expect("dl2_input_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l2_in as u32, l2_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+            // L2 weight grad (L3 と同じ scratch + scatter 方式)。
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_bwd_weight_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(wsb_outer * l2_out * l2_in),
+                    args: [
+                        slice(self.ws.l2_input_shared.as_ref()
+                            .expect("l2_input_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.dl2_out_shared.as_ref()
+                            .expect("dl2_out_shared is Some when bucket_mode.shared_bucket")),
+                        slice(wsb_outer_idx),
+                        slice_mut(self.ws.l1_w_grad_shared_scratch.as_mut().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")),
+                        b_u32, l2_in as u32, l2_out as u32, wsb_outer as u32
+                    ]
+                }
+            }?;
+            unsafe {
+                cuda_launch! {
+                    kernel: scatter_shared_bucket_slabs,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(wsb_outer * l2_out * l2_in),
+                    args: [
+                        slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")),
+                        slice(self.l2_w_grad),
+                        wsb_outer as u32, wsb_inner as u32, (l2_out * l2_in) as u32
+                    ]
+                }
+            }?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: bias_grad_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.dl2_out_shared.as_ref()
+                            .expect("dl2_out_shared is Some when bucket_mode.shared_bucket")),
+                        slice(shared_bucket_idx),
+                        slice(self.l2_b_grad),
+                        b_u32, l2_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB Backward 10 reverse: crelu_grad on l2_pre_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: crelu_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_in),
+                    args: [
+                        slice(self.ws.l2_pre_shared.as_ref()
+                            .expect("l2_pre_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.dl2_input_shared.as_ref()
+                            .expect("dl2_input_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl2_pre_shared.as_mut()
+                            .expect("dl2_pre_shared is Some when bucket_mode.shared_bucket")),
+                        (b * l2_in) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB Backward 9 reverse: split dl2_pre_shared → dl1_sqr_shared + dl1_main_from_concat_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: concat_l1sqr_main_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.dl2_pre_shared.as_ref()
+                            .expect("dl2_pre_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl1_sqr_shared.as_mut()
+                            .expect("dl1_sqr_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl1_main_from_concat_shared.as_mut()
+                            .expect("dl1_main_from_concat_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l1_effective as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB Backward 8 reverse: abs_pow2_scale_grad (l1_sqr_shared 経由) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: abs_pow2_scale_grad,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.l1_main_shared.as_ref()
+                            .expect("l1_main_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.dl1_sqr_shared.as_ref()
+                            .expect("dl1_sqr_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl1_main_from_sqr_shared.as_mut()
+                            .expect("dl1_main_from_sqr_shared is Some when bucket_mode.shared_bucket")),
+                        L1_SQR_SCALE,
+                        (b * l1_effective) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: dl1_main_shared = dl1_main_from_concat_shared + dl1_main_from_sqr_shared --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: elementwise_add,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.dl1_main_from_concat_shared.as_ref()
+                            .expect("dl1_main_from_concat_shared is Some when bucket_mode.shared_bucket")),
+                        slice(self.ws.dl1_main_from_sqr_shared.as_ref()
+                            .expect("dl1_main_from_sqr_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl1_main_shared.as_mut()
+                            .expect("dl1_main_shared is Some when bucket_mode.shared_bucket")),
+                        (b * l1_effective) as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB Backward 7 reverse: assemble dl1_total_shared from dl1_main_shared
+            //    (offset 0) + dl1_skip_shared = dy_net_output (offset l1_effective) --
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_scatter_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_effective),
+                    args: [
+                        slice(self.ws.dl1_main_shared.as_ref()
+                            .expect("dl1_main_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl1_total_shared.as_mut()
+                            .expect("dl1_total_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, l1_effective as u32, l1_out as u32, 0_u32
+                    ]
+                }
+            }?;
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: slice_scatter_2d,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * L1_SKIP),
+                    args: [
+                        slice(self.ws.dy_net_output),
+                        slice_mut(self.ws.dl1_total_shared.as_mut()
+                            .expect("dl1_total_shared is Some when bucket_mode.shared_bucket")),
+                        b_u32, L1_SKIP as u32, l1_out as u32, l1_effective as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: dl1_total_summed = dl1_total (選択branch) + dl1_total_shared --
+            // `l1_total = l1_bucket + l1f_out` はどちらのbranchでも恒等写像なので、
+            // `l1f` (bucket非依存の共有head) の勾配は両branchの `dl1_total` の和に
+            // なる (直後の Backward 5 reverse (L1f) がこの `dl1_total_summed` を
+            // 読むよう書き換えてある)。
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: elementwise_add,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_out),
+                    args: [
+                        slice(self.ws.dl1_total),
+                        slice(self.ws.dl1_total_shared.as_ref()
+                            .expect("dl1_total_shared is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dl1_total_summed.as_mut()
+                            .expect("dl1_total_summed is Some when bucket_mode.shared_bucket")),
+                        (b * l1_out) as u32
+                    ]
+                }
+            }?;
+
+            prof_tick!("bwd_wsb_shared_l1eff");
+        }
+
         // -- Backward 5 reverse: L1 shared dense grad --
+        // wsb (WithSharedBucket) 有効時、`l1_total = l1_bucket + l1_shared_out` はどちらの branch でも
+        // 恒等写像なので、L1 shared dense head の勾配 (`dcombined_from_l1_shared` /
+        // `l1_shared_weight_grad` / `l1_shared_bias_grad`) は選択 branch 単独の `dl1_total` ではなく
+        // **両 branch の `dl1_total` の和** (`dl1_total_summed`、直前の WSB backward で計算済) から
+        // 計算する。wsb 無効時は従来通り `dl1_total` を使う。
+        let dl1_total_for_l1_shared: &DeviceBuffer<f32> = if self.wsb_enabled() {
+            self.ws
+                .dl1_total_summed
+                .as_ref()
+                .expect("dl1_total_summed is Some when bucket_mode.shared_bucket")
+        } else {
+            &self.ws.dl1_total
+        };
         // L1 shared input bwd: `dcombined[b][i] = sum_o dl1_total[b][o] * l1_shared_weight[i][o]`
         // (in_dim=ft_out, out_dim=l1_out)。`self.tf32` で cuBLAS Sgemm (X @ Y^T、beta=0
         // overwrite) と手書き tiled kernel を分岐する。手書き kernel の block は 256 thread で、
@@ -6345,7 +7295,7 @@ impl GpuTrainer {
         // (`dense_mm_bwd_input_tiled`、grid=batch/16 × in_dim/16)。out_dim は reduction 軸で
         // kernel 内のループで消化するため grid に現れない。
         debug_assert!(b.is_multiple_of(16) && ft_out.is_multiple_of(16));
-        if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out) {
+        if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out, self.wsb_enabled()) {
             // `ft_post_grad_from_l1*` recomputes this product per FT column.
         } else if self.tf32 {
             // C[b, ft_out] = dl1_total[b, l1_out] @ l1_shared_weight[ft_out, l1_out]^T (reduce 軸 l1_out)。
@@ -6359,7 +7309,7 @@ impl GpuTrainer {
                     b_u32 as i32,  // m = batch
                     ft_out as i32, // n = in_dim
                     l1_out as i32, // k = out_dim (reduce)
-                    self.ws.dl1_total.cu_deviceptr() as *const f32,
+                    dl1_total_for_l1_shared.cu_deviceptr() as *const f32,
                     self.l1_shared_weight.cu_deviceptr() as *const f32,
                     self.ws.dcombined_from_l1_shared.cu_deviceptr() as *mut f32,
                 )?;
@@ -6381,7 +7331,7 @@ impl GpuTrainer {
                         shared_mem_bytes: 0,
                     },
                     args: [
-                        slice(self.ws.dl1_total),
+                        slice(dl1_total_for_l1_shared),
                         slice(self.l1_shared_weight),
                         slice_mut(self.ws.dcombined_from_l1_shared),
                         b_u32, ft_out as u32, l1_out as u32
@@ -6404,17 +7354,39 @@ impl GpuTrainer {
                 ]
             }
         }?;
-        // SAFETY: sorted inputs and gradients span padded_b rows; padding inputs are finite and
-        // padding gradients are zero. cuBLAS uses the same stream as their producers.
-        unsafe {
-            self.cublas.sgemm_xt_y_rowmajor(
-                ft_out as i32,   // m = in_dim
-                l1_out as i32,   // n = out_dim
-                padded_b as i32, // k = sorted batch
-                self.ws.combined_sorted.cu_deviceptr() as *const f32,
-                self.ws.dl1_total_sorted.cu_deviceptr() as *const f32,
-                self.l1_shared_weight_grad.cu_deviceptr() as *mut f32,
-            )?;
+        if self.wsb_enabled() {
+            // wsb: L1 shared head の勾配は両 branch の `dl1_total` の和 (`dl1_total_summed`、
+            // 行順は元のまま) から求める。`dl1_total_sorted` は選択 branch の per-bucket L1 が
+            // 後段で読むので上書きしない。
+            // SAFETY: combined / dl1_total_summed は b 行、l1_shared_weight_grad は
+            // ft_out*l1_out 要素の device allocation。cuBLAS は同じ stream に bind 済。
+            unsafe {
+                self.cublas.sgemm_xt_y_rowmajor(
+                    ft_out as i32, // m = in_dim
+                    l1_out as i32, // n = out_dim
+                    b_u32 as i32,  // k = batch
+                    self.ws
+                        .combined_wsb
+                        .as_ref()
+                        .expect("combined_wsb is Some when wsb")
+                        .cu_deviceptr() as *const f32,
+                    dl1_total_for_l1_shared.cu_deviceptr() as *const f32,
+                    self.l1_shared_weight_grad.cu_deviceptr() as *mut f32,
+                )?;
+            }
+        } else {
+            // SAFETY: sorted inputs and gradients span padded_b rows; padding inputs are finite and
+            // padding gradients are zero. cuBLAS uses the same stream as their producers.
+            unsafe {
+                self.cublas.sgemm_xt_y_rowmajor(
+                    ft_out as i32,   // m = in_dim
+                    l1_out as i32,   // n = out_dim
+                    padded_b as i32, // k = sorted batch
+                    self.ws.combined_sorted.cu_deviceptr() as *const f32,
+                    self.ws.dl1_total_sorted.cu_deviceptr() as *const f32,
+                    self.l1_shared_weight_grad.cu_deviceptr() as *mut f32,
+                )?;
+            }
         }
         // L1 shared bias backward。cuda-oxide 版は 256 要素固定 shared array + 先頭 out_dim thread の
         // 初期化 / flush で block_dim.x (256) >= out_dim (= l1_out) を前提にする。native CUDA C++
@@ -6434,7 +7406,7 @@ impl GpuTrainer {
                 module: self.module,
                 config: cfg_1d(b * l1_out),
                 args: [
-                    slice(self.ws.dl1_total),
+                    slice(dl1_total_for_l1_shared),
                     slice(self.l1_shared_bias_grad),
                     b_u32, l1_out as u32
                 ]
@@ -6445,11 +7417,7 @@ impl GpuTrainer {
 
         // -- Backward 4 reverse: L1 per-bucket dense grad (weight → input、sorted layout)。
         //    combined_sorted / bucket_offsets_dev / bucket_idx_sorted_dev は fwd_L1 で構築済。
-        debug_assert!(
-            ft_out.is_multiple_of(16)
-                && self.num_buckets <= MAX_SUPPORTED_NUM_BUCKETS
-                && b.is_multiple_of(16)
-        );
+        debug_assert!(ft_out.is_multiple_of(16) && b.is_multiple_of(16));
         // L1 weight backward: `grad_w[g][o][i] = Σ_{b∈g} dl1_total_sorted[b][o] * combined_sorted[b][i]`。
         // `self.tf32` で per-bucket cuBLAS Sgemm (X^T @ Y) と手書き tiled kernel を分岐する。
         // 手書き kernel は split-K atomic accumulate なので l1_w_grad の事前 0 化 (step 頭の
@@ -6515,7 +7483,7 @@ impl GpuTrainer {
         // へ直接 scatter する融合版。cuBLAS 経路は sorted dx を dcombined_from_l1_sorted に出す。
         // cuBLAS の sorted dx は inverse_permute で original order へ戻してから ft_post が読む。
         // padding 行 (perm=-1) はどちらも読まれず、real row は perm の単射ですべて covered。
-        if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out) {
+        if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out, self.wsb_enabled()) {
             // `ft_post_grad_from_l1*` recomputes this product per FT column.
         } else if self.tf32 {
             let segs = bucket_segments;
@@ -6621,6 +7589,140 @@ impl GpuTrainer {
             return Ok(());
         }
 
+        // -- WSB (WithSharedBucket): 共有bucket branch の L1 (per-bucket) backward --
+        // 共有bucketの実際のindex (`shared_bucket_idx_dev`) は `outer_buckets()==1`
+        // (`wsb` が先頭トークン/単体、旧仕様のグローバル共有バケット) のときだけ
+        // 全行同一で、`wsb` が hand/king/progress/router の途中カテゴリに付く
+        // 一般化された仕様 (`outer_buckets()>1`) では局面ごとに異なりうる。
+        // bias backward (`bias_grad_bucket`、下記) と forward
+        // (`dense_mm_fwd_bucket`、fwd_L1 節) は元々 per-row 対応の汎用kernelを
+        // そのまま使っているので変更不要。L1 weight backward だけは書き込み先
+        // (`l1_w_grad`) を選択branchと共有するので、「共有バケットのouter index」
+        // (`shared_outer_idx_dev`、compactに0..outer_buckets()-1) に対して汎用
+        // per-bucket kernel `dense_mm_bwd_weight_bucket` で小さな scratch
+        // (`l1_w_grad_shared_scratch`) へ計算してから、`scatter_shared_bucket_slabs`
+        // で `l1_w_grad` の実際の slot (`o*(inner_buckets+1)+inner_buckets`) にだけ
+        // 書き戻す (選択branch側が書いた他のslotのcellには一切触れない)。
+        // L1 input backward (`dcombined_from_wsb`) は書き込み先が共有branch
+        // 専用の buffer なので、`shared_bucket_idx_dev` (実際の重み配列index、
+        // `self.num_buckets` 全域) をそのまま渡す汎用 `dense_mm_bwd_input_bucket`
+        // で計算してよい (衝突しない)。
+        if self.wsb_enabled() {
+            let dl1_total_shared = self
+                .ws
+                .dl1_total_shared
+                .as_ref()
+                .expect("dl1_total_shared is Some when bucket_mode.shared_bucket");
+            let outer_buckets = self.wsb_outer_buckets();
+            let inner_buckets = self.wsb_inner_buckets();
+
+            // L1 weight backward (共有bucket分のみ、compact scratch へ)。
+            let shared_outer_idx_dev = self
+                .ws
+                .shared_outer_idx_dev
+                .as_ref()
+                .expect("shared_outer_idx_dev is Some when bucket_mode.shared_bucket");
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_bwd_weight_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(outer_buckets * l1_out * ft_out),
+                    args: [
+                        slice(self.ws.combined_wsb.as_ref().expect("combined_wsb is Some when wsb")),
+                        slice(dl1_total_shared),
+                        slice(shared_outer_idx_dev),
+                        slice_mut(self.ws.l1_w_grad_shared_scratch.as_mut().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")),
+                        b_u32, ft_out as u32, l1_out as u32, outer_buckets as u32
+                    ]
+                }
+            }?;
+            // scratch (compact 0..outer_buckets-1) を `l1_w_grad` の実際の slot へ
+            // 書き戻す (他のslotのcellには一切触れない、`scatter_shared_bucket_slabs`
+            // の doc 参照)。
+            unsafe {
+                cuda_launch! {
+                    kernel: scatter_shared_bucket_slabs,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(outer_buckets * l1_out * ft_out),
+                    args: [
+                        slice(self.ws.l1_w_grad_shared_scratch.as_ref().expect("l1_w_grad_shared_scratch is Some when bucket_mode.shared_bucket")),
+                        slice(self.l1_w_grad),
+                        outer_buckets as u32, inner_buckets as u32, (l1_out * ft_out) as u32
+                    ]
+                }
+            }?;
+
+            // L1 bias backward (共有bucket分、atomicAdd accumulate — 選択branch側の
+            // sorted kernel が書く他bucketのcellとは独立)。
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: bias_grad_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_out),
+                    args: [
+                        slice(dl1_total_shared),
+                        slice(self.ws.shared_bucket_idx_dev.as_ref()
+                            .expect("shared_bucket_idx_dev is Some when bucket_mode.shared_bucket")),
+                        slice(self.l1_b_grad),
+                        b_u32, l1_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            // L1 input backward (共有branch分の dcombined、専用bufferへの書き込み
+            // なので選択branchとは衝突しない)。
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_bwd_input_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * ft_out),
+                    args: [
+                        slice(dl1_total_shared),
+                        slice(self.l1_w),
+                        slice(self.ws.shared_bucket_idx_dev.as_ref()
+                            .expect("shared_bucket_idx_dev is Some when bucket_mode.shared_bucket")),
+                        slice_mut(self.ws.dcombined_from_wsb.as_mut()
+                            .expect("dcombined_from_wsb is Some when bucket_mode.shared_bucket")),
+                        b_u32, ft_out as u32, l1_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+
+            // -- WSB: 選択branchの dcombined_from_l1 に共有branchの寄与を畳み込む --
+            // これで直後の `ft_post_perspective_grad_fused[_fp16]` (`dcombined_from_l1`
+            // + `dcombined_from_l1f` の2項をそのまま読む契約) が実質的に
+            // `dcombined_from_l1_selected + dcombined_from_wsb + dcombined_from_l1_shared`
+            // の3項の和を計算することになる。
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: add_inplace,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * ft_out),
+                    args: [
+                        slice_mut(self.ws.dcombined_from_l1),
+                        slice(self.ws.dcombined_from_wsb.as_ref()
+                            .expect("dcombined_from_wsb is Some when bucket_mode.shared_bucket")),
+                        (b * ft_out) as u32
+                    ]
+                }
+            }?;
+
+            prof_tick!("bwd_wsb_shared_l1");
+        }
+
         // dft (FT activation gradient) FP16 化の loss scaling 係数。dft ∝ 1/batch なので
         // batch 比例にして batch 非依存に f16 域へ載せる ([`FT_DFT_FP16_BASE_SCALE`])。
         // grad kernel が `* dft_scale` で書き、gather kernel が `* dft_inv_scale` で戻す。
@@ -6635,7 +7737,7 @@ impl GpuTrainer {
         // `ft_b_grad` は両 path とも f32。stm: d_combined_offset = 0、nstm: = ft_out/2。
         // native backend (L1 出力 32 以下) は L1 入力勾配を buffer に置かず、勾配 kernel が
         // `dl1_total_sorted` と L1 重みからその場で計算する。
-        if l1_input_gradient_fused(self.ws.l1_out) {
+        if l1_input_gradient_fused(self.ws.l1_out, self.wsb_enabled()) {
             #[cfg(feature = "native")]
             self.launch_ft_post_grad_from_l1(b, dft_scale)?;
         } else if self.ft_fp16_out {
@@ -7678,6 +8780,154 @@ impl GpuTrainer {
 // ===========================================================================
 // TrainerBackend impl — `nnue-train::trainer::run` から 1 batch ずつ呼ばれる
 // ===========================================================================
+
+// ===========================================================================
+// `--bucket-mode router` GPU-resident 学習 hook (`trainer_backend_impl!` が
+// 呼ぶ inherent method)。`cuda-oxide` backend のみ実装を持ち (router 用 GPU
+// kernel は `bins/nnue_train::kernels` (`oxide` feature 限定) にしか
+// 無いため)、`native-cuda`/`native-cuda-host` backend は trait 既定と同じ
+// no-op stub (`None`/`Ok(())`) を返す — router 学習は CPU
+// (`shogi_features::router_kpabs::RouterKPAbs::train_oracle_batch` /
+// `train_backprop_batch`) にそのまま fall back する。
+// ===========================================================================
+
+impl GpuTrainer {
+    /// `trainer_backend_impl!` マクロの `save_checkpoint` から呼ばれる
+    /// (マクロの `expr` フラグメントとして直接 `self.bucket_mode` を渡すと
+    /// hygiene の関係でマクロ呼び出し site (impl の外、`self` が無い場所) の
+    /// スコープで名前解決されてしまい `self` が見えないので、メソッド呼び出し
+    /// にして回避している)。`oxide` の有無に関わらず常に使えるよう、
+    /// router GPU hook (`oxide` feature 限定) とは別の impl block に置く。
+    fn save_bucket_mode(&self) -> nnue_train::dataloader::BucketMode {
+        self.bucket_mode
+    }
+}
+
+#[cfg(feature = "oxide")]
+impl GpuTrainer {
+    /// [`Self::router_gpu`] が未初期化なら、process-global router 重み
+    /// (`RouterKPAbs::snapshot()`) と渡された `adam` (resume 済なら resume
+    /// 状態を引き継ぐ) から `RouterGpuState` を新規構築する。以後の呼び出し
+    /// では何もしない (2 回目以降は device 側の状態をそのまま使い続ける)。
+    fn ensure_router_gpu(
+        &mut self,
+        adam: &shogi_features::router_kpabs::RouterAdamState,
+    ) -> gpu_runtime::Result<&mut crate::router_gpu::RouterGpuState> {
+        if self.router_gpu.is_none() {
+            let weights = shogi_features::router_kpabs::RouterKPAbs::snapshot();
+            let state = crate::router_gpu::RouterGpuState::new(
+                &self.ctx,
+                std::sync::Arc::clone(&self.stream),
+                std::sync::Arc::clone(&self.module),
+                &weights,
+                adam,
+            )?;
+            self.router_gpu = Some(state);
+        }
+        Ok(self
+            .router_gpu
+            .as_mut()
+            .expect("router_gpu just initialized"))
+    }
+
+    fn router_train_oracle_batch_gpu(
+        &mut self,
+        indices_batch: &[Vec<u32>],
+        oracle_targets: &[Vec<f64>],
+        adam: &shogi_features::router_kpabs::RouterAdamState,
+        lr: f64,
+        weight_decay: f64,
+        balance: shogi_features::router_kpabs::RouterBalance,
+    ) -> Result<Option<shogi_features::router_kpabs::RouterTrainStats>, Box<dyn std::error::Error>>
+    {
+        let state = self.ensure_router_gpu(adam)?;
+        let stats =
+            state.train_oracle_batch(indices_batch, oracle_targets, lr, weight_decay, balance)?;
+        Ok(Some(stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn router_train_backprop_batch_gpu(
+        &mut self,
+        indices_batch: &[Vec<u32>],
+        errs_batch: &[Vec<f64>],
+        adam: &shogi_features::router_kpabs::RouterAdamState,
+        lr: f64,
+        weight_decay: f64,
+        balance: shogi_features::router_kpabs::RouterBalance,
+        top_k: usize,
+    ) -> Result<Option<shogi_features::router_kpabs::RouterTrainStats>, Box<dyn std::error::Error>>
+    {
+        let state = self.ensure_router_gpu(adam)?;
+        let stats = state.train_backprop_batch(
+            indices_batch,
+            errs_batch,
+            lr,
+            weight_decay,
+            balance,
+            top_k,
+        )?;
+        Ok(Some(stats))
+    }
+
+    /// GPU 上の router 重み / Adam moment / step 数を process-global
+    /// `RouterKPAbs` と、呼び出し側が保持する `adam` (checkpoint 保存に使う)
+    /// へ書き戻す。[`Self::router_gpu`] が未初期化 (このバッチまで一度も GPU
+    /// router 学習が起きていない) なら no-op。
+    fn router_sync_to_host_gpu(
+        &mut self,
+        adam: &mut shogi_features::router_kpabs::RouterAdamState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(state) = self.router_gpu.as_ref() else {
+            return Ok(());
+        };
+        let (w, m, v, t) = state.sync_to_host()?;
+        shogi_features::router_kpabs::RouterKPAbs::overwrite_weights(w);
+        shogi_features::router_kpabs::RouterKPAbs::overwrite_bias(state.bias().to_vec());
+        adam.m_w_mut().copy_from_slice(&m);
+        adam.v_w_mut().copy_from_slice(&v);
+        adam.set_t(t);
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "oxide"))]
+impl GpuTrainer {
+    fn router_train_oracle_batch_gpu(
+        &mut self,
+        _indices_batch: &[Vec<u32>],
+        _oracle_targets: &[Vec<f64>],
+        _adam: &shogi_features::router_kpabs::RouterAdamState,
+        _lr: f64,
+        _weight_decay: f64,
+        _balance: shogi_features::router_kpabs::RouterBalance,
+    ) -> Result<Option<shogi_features::router_kpabs::RouterTrainStats>, Box<dyn std::error::Error>>
+    {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn router_train_backprop_batch_gpu(
+        &mut self,
+        _indices_batch: &[Vec<u32>],
+        _errs_batch: &[Vec<f64>],
+        _adam: &shogi_features::router_kpabs::RouterAdamState,
+        _lr: f64,
+        _weight_decay: f64,
+        _balance: shogi_features::router_kpabs::RouterBalance,
+        _top_k: usize,
+    ) -> Result<Option<shogi_features::router_kpabs::RouterTrainStats>, Box<dyn std::error::Error>>
+    {
+        Ok(None)
+    }
+
+    fn router_sync_to_host_gpu(
+        &mut self,
+        _adam: &mut shogi_features::router_kpabs::RouterAdamState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(())
+    }
+}
 
 trainer_backend_impl! {
     trainer: GpuTrainer,

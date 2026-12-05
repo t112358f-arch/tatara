@@ -32,6 +32,8 @@ use std::thread;
 use std::time::Duration;
 
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
+use shogi_features::router_ftbyft::{RouterFtByFt, RouterFtByFtWeights};
+use shogi_features::router_kpabs::RouterKPAbs;
 use shogi_features::{FeatureSetSpec, kingrank9_bucket_board};
 use shogi_format::{HCPE_RECORD_BYTES, HuffmanCodedPosAndEval, PackedSfenValue, ShogiBoard};
 
@@ -733,6 +735,12 @@ pub fn teacher_data_label(paths: &[impl AsRef<Path>]) -> PathBuf {
     }
 }
 
+/// 合成バケット (`hand` / `king` / `progress` / `router` / `wsb` の組み合わせ) の定義。
+/// `hand{4,16,64,64z,256,1024}` × `k3k3/k9k9/k9k9z/k13k13z/k21k21/k29k29` ×
+/// `progress{2,3,4,8,16,32}` × `routerkpabs<N>|routerft<R>ft<R>` を `_` 区切りで
+/// 自由に複合でき、総 bucket 数に上限はない。
+pub type CompositeBucketMode = shogi_features::bucket_mode::BucketMode;
+
 /// LayerStack の position bucket 算出方式。
 #[derive(Clone, Copy, Debug, Default)]
 pub enum BucketMode {
@@ -745,6 +753,9 @@ pub enum BucketMode {
     /// 双方の玉段を手番視点に正規化した固定 9 bucket を使う。
     KingRank9,
     Spec(shogi_features::BucketSpec),
+    /// hand / king / progress / router / wsb を複合した bucket。bucket 数は
+    /// [`CompositeBucketMode::total_buckets`] で決まり、`--num-buckets` は使わない。
+    Composite(CompositeBucketMode),
 }
 
 impl BucketMode {
@@ -755,22 +766,37 @@ impl BucketMode {
 
     /// checkpoint / experiment metadata に記録する canonical 名。
     /// 推論エンジン rshogi の `LayerStackBucketMode::as_str()` と同じ綴り。
+    /// 複合 bucket の完全な綴りは [`Self::identity`] が返す。
     pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::ProgressKpAbs => "progresskpabs",
             Self::ProgressKpAbsQ16 => "progresskpabsq16",
             Self::KingRank9 => "kingrank9",
             Self::Spec(_) => "spec",
+            Self::Composite(_) => "composite",
         }
     }
 
     /// progress 係数ファイル (`--progress-coeff`) で bucket を決める mode か。
-    pub const fn uses_progress_coeff(self) -> bool {
-        matches!(self, Self::ProgressKpAbs | Self::ProgressKpAbsQ16)
+    pub fn uses_progress_coeff(self) -> bool {
+        match self {
+            Self::ProgressKpAbs | Self::ProgressKpAbsQ16 => true,
+            Self::Composite(mode) => mode.progress.is_some(),
+            Self::KingRank9 | Self::Spec(_) => false,
+        }
+    }
+
+    /// 複合 bucket の定義。複合でなければ `None`。
+    pub fn composite(self) -> Option<CompositeBucketMode> {
+        match self {
+            Self::Composite(mode) => Some(mode),
+            _ => None,
+        }
     }
 
     /// bucket mode 名をパースする。canonical 名 (`progresskpabs` / `progresskpabsq16` / `kingrank9`)
-    /// に加え、[`Self::LEGACY_PROGRESS_KPABS_NAME`] も受理する。返り値の bool は
+    /// に加え、[`Self::LEGACY_PROGRESS_KPABS_NAME`] も受理する。上記以外は複合 bucket の
+    /// トークン列 (`hand64z_k9k9_progress4` 等) として解釈する。返り値の bool は
     /// legacy alias 経由で一致したかで、CLI 入力の呼び出し元が非推奨警告を出す
     /// 判断に使う (checkpoint header の読み戻しでは警告不要なので無視する)。
     pub fn parse(name: &str) -> Option<(Self, bool)> {
@@ -779,16 +805,21 @@ impl BucketMode {
             "progresskpabsq16" => Some((Self::ProgressKpAbsQ16, false)),
             Self::LEGACY_PROGRESS_KPABS_NAME => Some((Self::ProgressKpAbs, true)),
             "kingrank9" => Some((Self::KingRank9, false)),
-            _ => name
-                .strip_prefix("spec:")
-                .and_then(|s| s.parse().ok())
-                .map(|s| (Self::Spec(s), false)),
+            "" => None,
+            _ => match name.strip_prefix("spec:") {
+                Some(spec) => spec.parse().ok().map(|s| (Self::Spec(s), false)),
+                None => CompositeBucketMode::parse(name)
+                    .ok()
+                    .map(|mode| (Self::Composite(mode), false)),
+            },
         }
     }
 
+    /// checkpoint header などに書き、[`Self::parse`] で読み戻せる綴り。
     pub fn identity(self) -> String {
         match self {
             Self::Spec(spec) => format!("spec:{spec}"),
+            Self::Composite(mode) => mode.canonical_token(),
             _ => self.canonical_name().to_string(),
         }
     }
@@ -811,13 +842,22 @@ impl BucketMode {
                 Ok((mode, Some(warning)))
             }
             Some((mode, false)) => Ok((mode, None)),
-            None => Err(format!(
-                "--bucket-mode '{name}' is unknown (expected 'progresskpabs', 'progresskpabsq16' or 'kingrank9')"
-            )),
+            None => {
+                let detail = CompositeBucketMode::parse(name)
+                    .err()
+                    .map(|error| format!(": {error}"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "--bucket-mode '{name}' is unknown (expected 'progresskpabs', \
+                     'progresskpabsq16', 'kingrank9', 'spec', or a composite token such as \
+                     'hand64z_k9k9_progress4'{detail})"
+                ))
+            }
         }
     }
 
-    /// decode 済み局面の bucket index を返す。
+    /// decode 済み局面の bucket index を返す。複合 bucket の index が `u8` に収まらない
+    /// 場合や router を含む場合は [`Self::bucket_board_wide`] を使う。
     #[inline]
     pub fn bucket_board(self, board: &ShogiBoard, num_buckets: usize) -> u8 {
         match self {
@@ -825,6 +865,23 @@ impl BucketMode {
             Self::ProgressKpAbsQ16 => ShogiProgressKPAbs.bucket_q16_board(board, num_buckets),
             Self::KingRank9 => kingrank9_bucket_board(board),
             Self::Spec(spec) => spec.bucket_board(board),
+            Self::Composite(_) => u8::try_from(self.bucket_board_wide(board, num_buckets, None))
+                .expect("composite bucket index does not fit in u8; use bucket_board_wide"),
+        }
+    }
+
+    /// [`Self::bucket_board`] の幅広版。複合 bucket の `routerft<R>ft<R>` 成分には
+    /// `ftbyft_ctx` が必要。
+    #[inline]
+    pub fn bucket_board_wide(
+        self,
+        board: &ShogiBoard,
+        num_buckets: usize,
+        ftbyft_ctx: Option<RouterFtByFtContext<'_>>,
+    ) -> u32 {
+        match self {
+            Self::Composite(mode) => bucket_board(mode, board, ftbyft_ctx),
+            other => u32::from(other.bucket_board(board, num_buckets)),
         }
     }
 }
@@ -833,6 +890,115 @@ impl From<ShogiProgressKPAbs> for BucketMode {
     fn from(_: ShogiProgressKPAbs) -> Self {
         Self::ProgressKpAbs
     }
+}
+
+/// `bucket_mode` に `routerft<R>ft<R>` 成分があるときだけ必要な、その
+/// position の評価net本体sparse入力 (stm/nstm active indices) と、現在の
+/// ft-by-ft router重みsnapshotへの参照。kpabs router / router無しでは
+/// `bucket_board` に `None` を渡してよい。
+pub struct RouterFtByFtContext<'a> {
+    pub snapshot: &'a RouterFtByFtWeights,
+    pub stm_row: &'a [i32],
+    pub nstm_row: &'a [i32],
+}
+
+/// decode 済み局面の合成バケットindex (`0..mode.total_buckets()`) を返す。
+///
+/// - progress 成分: `ShogiProgressKPAbs` (係数未ロード時は `progress_board` が
+///   中央 bucket 相当へ静かに fallback する既存契約のまま)
+/// - router (kpabs) 成分: process-global `RouterKPAbs` を読む。未初期化だと
+///   `RouterKPAbs::state()` が panic する (router の重みは学習対象の state なので、
+///   未初期化のまま黙って進めるのは事故の元)
+/// - router (ft-by-ft) 成分: `ftbyft_ctx` が必須。`mode` に routerft<R>ft<R>
+///   成分があるのに `ftbyft_ctx` が `None` なら呼び出し側のバグとして panic
+///   する
+#[inline]
+pub fn bucket_board(
+    mode: CompositeBucketMode,
+    board: &ShogiBoard,
+    ftbyft_ctx: Option<RouterFtByFtContext<'_>>,
+) -> u32 {
+    use shogi_features::bucket_mode::{RouterSubMode, combine_bucket_index};
+
+    let progress_bucket = mode
+        .progress
+        .map(|n| u32::from(ShogiProgressKPAbs.bucket_board(board, n as usize)));
+
+    let router_bucket = mode.router.map(|router| match router {
+        RouterSubMode::Kpabs { n } => u32::from(RouterKPAbs.bucket_board(board, n as usize)),
+        RouterSubMode::FtByFt { r } => {
+            let ctx = ftbyft_ctx.as_ref().expect(
+                "bucket_mode has a routerft<R>ft<R> component but bucket_board() was called \
+                 without a RouterFtByFtContext (dataloader worker bug: ft-by-ft needs this \
+                 position's stm/nstm active indices + the current router-ftbyft snapshot)",
+            );
+            let s = ctx.snapshot.forward_logits(ctx.stm_row);
+            let n = ctx.snapshot.forward_logits(ctx.nstm_row);
+            let combined = shogi_features::router_ftbyft::loss::predict_bucket(&s, &n) as u32;
+            debug_assert!(combined < r * r, "ft-by-ft predict_bucket out of range");
+            combined
+        }
+    });
+
+    combine_bucket_index(&mode, board, progress_bucket, router_bucket)
+}
+
+/// `bucket_board` と同じ局面に対応する、共有バケット (`wsb`) 側の実際の重み配列
+/// index。`mode.shared_bucket` が `false` のときは `None`。
+///
+/// `wsb` がバケット名の先頭にある場合 (`mode.has_single_global_shared_bucket()`) は
+/// 局面によらず常に同じ値を返すが、`wsb` が hand/king/progress/router の途中カテゴリに
+/// 付いている場合は、局面ごとに異なる (`outer_buckets()` 通りの) 値を返しうる。
+/// これが `bucket_idx` と同様、位置ごとに GPU へ転送すべき値になる。
+#[inline]
+pub fn shared_bucket_board(
+    mode: CompositeBucketMode,
+    board: &ShogiBoard,
+    ftbyft_ctx: Option<RouterFtByFtContext<'_>>,
+) -> Option<u32> {
+    use shogi_features::bucket_mode::{RouterSubMode, shared_bucket_index_for_board};
+
+    if !mode.shared_bucket {
+        return None;
+    }
+
+    let progress_bucket = mode
+        .progress
+        .map(|n| u32::from(ShogiProgressKPAbs.bucket_board(board, n as usize)));
+
+    let router_bucket = mode.router.map(|router| match router {
+        RouterSubMode::Kpabs { n } => u32::from(RouterKPAbs.bucket_board(board, n as usize)),
+        RouterSubMode::FtByFt { r } => {
+            let ctx = ftbyft_ctx.as_ref().expect(
+                "bucket_mode has a routerft<R>ft<R> component but shared_bucket_board() was \
+                 called without a RouterFtByFtContext (dataloader worker bug: ft-by-ft needs \
+                 this position's stm/nstm active indices + the current router-ftbyft snapshot)",
+            );
+            let s = ctx.snapshot.forward_logits(ctx.stm_row);
+            let n = ctx.snapshot.forward_logits(ctx.nstm_row);
+            let combined = shogi_features::router_ftbyft::loss::predict_bucket(&s, &n) as u32;
+            debug_assert!(combined < r * r, "ft-by-ft predict_bucket out of range");
+            combined
+        }
+    });
+
+    shared_bucket_index_for_board(&mode, board, progress_bucket, router_bucket)
+}
+
+/// `batch` の `row` 番目の position に対する ft-by-ft router の入力。`snapshot` が
+/// `None` (ft-by-ft router を使わない) なら `None`。
+fn ftbyft_context<'a>(
+    snapshot: Option<&'a RouterFtByFtWeights>,
+    batch: &'a Batch,
+    row: usize,
+) -> Option<RouterFtByFtContext<'a>> {
+    let max_active = batch.max_active;
+    let range = row * max_active..(row + 1) * max_active;
+    snapshot.map(|snapshot| RouterFtByFtContext {
+        snapshot,
+        stm_row: &batch.stm_indices[range.clone()],
+        nstm_row: &batch.nstm_indices[range],
+    })
 }
 
 // =============================================================================
@@ -872,6 +1038,13 @@ pub struct Batch {
     /// Counts of delivered positions from the main teacher followed by each mixed teacher.
     /// Empty when teacher mixing is disabled.
     pub teacher_counts: Vec<u64>,
+    /// position ごとの KP-absolute active index 列
+    /// (`RouterKPAbs::active_indices_board`)。複合 bucket が `routerkpabs<N>` 成分を
+    /// 持つときだけ `n_positions` 個埋まり、それ以外では空。
+    pub router_indices: Vec<Vec<u32>>,
+    /// position ごとの共有バケット (`wsb`) の重み配列 index。複合 bucket が `wsb` を
+    /// 持つときだけ `n_positions` 個埋まり、それ以外では空。
+    pub shared_bucket_idx: Vec<i32>,
 }
 
 impl Batch {
@@ -891,6 +1064,8 @@ impl Batch {
             per_pos_norm: vec![1.0; batch_size],
             n_positions: 0,
             teacher_counts: Vec::new(),
+            router_indices: Vec::new(),
+            shared_bucket_idx: Vec::new(),
         }
     }
 
@@ -909,6 +1084,8 @@ impl Batch {
     pub fn reset(&mut self) {
         self.n_positions = 0;
         self.teacher_counts.fill(0);
+        self.router_indices.clear();
+        self.shared_bucket_idx.clear();
     }
 
     /// 1 position を batch に追加。`Ok(true)` 成功、`Ok(false)` は batch 満杯、
@@ -2852,6 +3029,17 @@ impl BucketedPrefetchedLoader {
                     // のとき) position bucket の両方に使う。`compute_bucket=false`
                     // (Simple アーキ) では bucket mode ごとの per-position 計算を skip し worker CPU を
                     // 軽くする。Simple backend は `bucket_idx` を参照しない契約。
+                    // 複合 bucket の router 成分が `routerft<R>ft<R>` のとき、bucket は
+                    // 評価 net 本体の FT 入力 (stm/nstm active indices) から決まる。
+                    // ft-by-ft の重み snapshot は `(ft_in, R)` 行列の clone を伴うので、
+                    // position ごとではなく batch ごとに 1 回だけ取る。
+                    let composite = bucket_mode.composite();
+                    let is_ftbyft_router = matches!(
+                        composite.and_then(|mode| mode.router),
+                        Some(shogi_features::bucket_mode::RouterSubMode::FtByFt { .. })
+                    );
+                    let router_ftbyft_snapshot: Option<RouterFtByFtWeights> =
+                        is_ftbyft_router.then(RouterFtByFt::snapshot);
                     let mut failure: Option<io::Error> = None;
                     let mut sources = Vec::new();
                     for record in scratch.iter().copied() {
@@ -2888,8 +3076,8 @@ impl BucketedPrefetchedLoader {
                                 }
                             }
                         };
-                        let bucket =
-                            compute_bucket.then(|| bucket_mode.bucket_board(&board, num_buckets));
+                        let bucket = (compute_bucket && composite.is_none())
+                            .then(|| bucket_mode.bucket_board(&board, num_buckets));
                         if bucket_filter && !independent_sampling {
                             match BucketSampling::finish_candidate(
                                 &bucket_samplings,
@@ -2924,6 +3112,34 @@ impl BucketedPrefetchedLoader {
                         }
                         if let Some(bucket) = bucket {
                             buckets.push(i32::from(bucket));
+                        } else if let (true, Some(mode)) = (compute_bucket, composite) {
+                            let row_idx = batch.n_positions - 1;
+                            let ftbyft_snapshot = router_ftbyft_snapshot.as_ref();
+                            let bucket = bucket_board(
+                                mode,
+                                &board,
+                                ftbyft_context(ftbyft_snapshot, &batch, row_idx),
+                            );
+                            let shared = shared_bucket_board(
+                                mode,
+                                &board,
+                                ftbyft_context(ftbyft_snapshot, &batch, row_idx),
+                            );
+                            buckets.push(bucket as i32);
+                            // wsb: この position の共有バケットの重み配列 index。
+                            if let Some(shared) = shared {
+                                batch.shared_bucket_idx.push(shared as i32);
+                            }
+                            // kpabs router の M step は KP-absolute 疎入力上の active index 列を
+                            // 必要とする。ft-by-ft router は評価 net 本体の FT 入力をそのまま
+                            // 使うので index 列は空のまま。
+                            if mode.router.is_some() {
+                                batch.router_indices.push(if is_ftbyft_router {
+                                    Vec::new()
+                                } else {
+                                    RouterKPAbs::active_indices_board(&board)
+                                });
+                            }
                         }
                     }
                     if let Some(e) = failure {
@@ -2935,6 +3151,16 @@ impl BucketedPrefetchedLoader {
                     }
                     debug_assert!(bucket_filter || batch.n_positions == batch_size);
                     debug_assert!(!compute_bucket || buckets.len() == batch.n_positions);
+                    debug_assert!(
+                        composite.and_then(|mode| mode.router).is_none()
+                            || !compute_bucket
+                            || batch.router_indices.len() == batch.n_positions
+                    );
+                    debug_assert!(
+                        !composite.is_some_and(|mode| mode.shared_bucket)
+                            || !compute_bucket
+                            || batch.shared_bucket_idx.len() == batch.n_positions
+                    );
 
                     // batch-local histogram を共有 accumulator に flush して 0 に戻す
                     // (batch 単位の lock)。`active_hist` / `local_hist` は同時に

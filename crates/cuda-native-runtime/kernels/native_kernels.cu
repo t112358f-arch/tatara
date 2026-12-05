@@ -3664,6 +3664,58 @@ extern "C" __global__ void stack_shared_delta_reduce_grad(
     shared_gradient[i] = sum;
 }
 
+// WSB (WithSharedBucket) 用の in-place 版3個。`elementwise_add` は出力が
+// 入力と別 buffer である前提 (cuda-oxide 版の `DisjointSlice` も host 側で
+// 同時に別 borrow を要求するため、`a` を読みながら同じ `a` に書く in-place
+// 更新には使えない)。こちらは書き込み先 `a` 自身を読むだけなので in-place
+// 更新に使える。Rust 側 (`bins/nnue_train/src/kernels/layerstack.rs`) の
+// `#[kernel] fn average_inplace/add_inplace/scale_inplace` と同一シグネチャ・
+// 同一セマンティクス (native-cuda-host バックエンドはこちらを使う)。
+
+// `a[i] = 0.5 * (a[i] + b[i])`。WSB forward 末尾の
+// `net_output = 0.5 * (net_output_selected + net_output_shared)` に使う。
+extern "C" __global__ void average_inplace(
+    float* a,
+    unsigned long long,
+    const float* b,
+    unsigned long long,
+    unsigned int n
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        a[i] = 0.5F * (a[i] + b[i]);
+    }
+}
+
+// `a[i] += b[i]`。WSB backward で、選択bucket branch の `dcombined_from_l1`
+// に共有bucket branch の `dcombined_from_l1_shared` を畳み込むのに使う。
+extern "C" __global__ void add_inplace(
+    float* a,
+    unsigned long long,
+    const float* b,
+    unsigned long long,
+    unsigned int n
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        a[i] += b[i];
+    }
+}
+
+// `a[i] *= scale`。WSB backward で、loss kernel が書いた `dy_net_output` を
+// 選択bucket・共有bucket両branchの初期勾配として使う前に `0.5` 倍するのに使う。
+extern "C" __global__ void scale_inplace(
+    float* a,
+    unsigned long long,
+    float scale,
+    unsigned int n
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        a[i] *= scale;
+    }
+}
+
 extern "C" __global__ void slice_extract_2d(
     const float* source,
     unsigned long long,
@@ -5324,4 +5376,67 @@ extern "C" __global__ void dense_concat_qat_output(
     const unsigned skip = unsigned(l1[end - 2]) - unsigned(l1[end - 1]);
     const int raw = int(unsigned(l3[row]) + skip);
     output[row] = static_cast<float>(static_cast<double>(raw) / 8128.0);
+}
+
+// wsb (WithSharedBucket): 汎用 per-bucket weight backward。1 thread = 1 (bucket, oi, ii)
+// cell で、全 batch を scan して `bucket_idx[b] == bucket` の行だけ加算し、cell を
+// **上書き** する (Rust 版 `dense_mm_bwd_weight_bucket` と同じ)。wsb の共有バケット勾配を
+// compact な scratch (`num_buckets = outer_buckets`) に計算するのに使う。
+extern "C" __global__ void dense_mm_bwd_weight_bucket(
+    const float* x,
+    unsigned long long,
+    const float* dy,
+    unsigned long long,
+    const int* bucket_idx,
+    unsigned long long,
+    float* grad_w,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int in_dim,
+    unsigned int out_dim,
+    unsigned int num_buckets
+) {
+    const unsigned long long tid =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long per_bucket = static_cast<unsigned long long>(out_dim) * in_dim;
+    const unsigned long long total = static_cast<unsigned long long>(num_buckets) * per_bucket;
+    if (tid >= total) {
+        return;
+    }
+    const int target_bucket = static_cast<int>(tid / per_bucket);
+    const unsigned long long rem = tid % per_bucket;
+    const unsigned int oi = static_cast<unsigned int>(rem / in_dim);
+    const unsigned int ii = static_cast<unsigned int>(rem % in_dim);
+    float sum = 0.0F;
+    for (unsigned int b = 0; b < batch; ++b) {
+        if (bucket_idx[b] == target_bucket) {
+            sum += x[static_cast<unsigned long long>(b) * in_dim + ii] *
+                   dy[static_cast<unsigned long long>(b) * out_dim + oi];
+        }
+    }
+    grad_w[tid] = sum;
+}
+
+// wsb: compact な共有バケット勾配 scratch (`outer_buckets` 個の `block_size` 要素 slab) を、
+// 実際の重み配列 (`output`) の `o * (inner_buckets + 1) + inner_buckets` 番目の slab へ
+// 書き戻す。書き込み先は thread ごとに相異なるので plain write。他の slab には触れない。
+extern "C" __global__ void scatter_shared_bucket_slabs(
+    const float* scratch,
+    unsigned long long,
+    float* output,
+    unsigned long long,
+    unsigned int outer_buckets,
+    unsigned int inner_buckets,
+    unsigned int block_size
+) {
+    const unsigned long long tid =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long total = static_cast<unsigned long long>(outer_buckets) * block_size;
+    if (tid >= total) {
+        return;
+    }
+    const unsigned long long o = tid / block_size;
+    const unsigned long long k = tid % block_size;
+    const unsigned long long dst_slab = o * (static_cast<unsigned long long>(inner_buckets) + 1) + inner_buckets;
+    output[dst_slab * block_size + k] = scratch[tid];
 }

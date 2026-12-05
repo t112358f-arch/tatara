@@ -41,6 +41,7 @@ pub mod init;
 pub mod optimizer;
 pub mod raw_checkpoint;
 pub mod rescore;
+mod router_runtime;
 pub mod schedule;
 pub mod trainer;
 pub mod validation;

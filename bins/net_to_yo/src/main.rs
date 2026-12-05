@@ -5,10 +5,13 @@ use std::path::PathBuf;
 use clap::{ArgGroup, Parser};
 use nnue_format::layerstack_weights::{LEGACY_NNUE_VERSION_BUCKETS9, NNUE_VERSION};
 use nnue_format::{
-    LayerStackWeights, MAX_PROGRESS_KPABS_BUCKETS, YANEURAOU_LAYER_STACKS, YaneuraOuRouting,
-    save_yaneuraou_with_routing,
+    LayerStackWeights, YANEURAOU_LAYER_STACKS, YaneuraOuRouting, save_yaneuraou_combined,
+    save_yaneuraou_with_bucket_mode, save_yaneuraou_with_routing,
 };
 use shogi_features::FeatureSet;
+use shogi_features::bucket_mode::{BucketMode, RouterSubMode};
+use shogi_features::router_ftbyft::{FtByFtLayout, RouterFtByFtWeights};
+use shogi_features::router_kpabs::RouterKPAbsWeights;
 
 /// 変換対象の SFNN 次元上限。実在アーキは十分収まり、壊れた arch 文字列 (0 次元 /
 /// 巨大値) が overflow や過大 allocation を起こす前に弾くための健全性ガード。
@@ -30,7 +33,7 @@ struct DetectedArch {
 #[command(group(
     ArgGroup::new("routing")
         .required(true)
-        .args(["assume_kingrank9", "assume_progresskpabs"])
+        .args(["assume_kingrank9", "assume_progresskpabs", "bucket_mode"])
 ))]
 struct Args {
     /// tatara LayerStack quantised .bin
@@ -49,6 +52,26 @@ struct Args {
     /// A single-bucket net is written without the suffix and needs no `progress.bin`.
     #[arg(long)]
     assume_progresskpabs: bool,
+    /// Composite bucket token string the input was trained with
+    /// (`--bucket-mode` of `nnue-train`, e.g. `progress8`, `hand64z_k9k9_progress4`,
+    /// `routerkpabs16`, `routerft4ft4`). The number of LayerStacks is taken from the token and must
+    /// match the input. The output embeds the progress block of a `progress<N>` token itself and
+    /// names the network after the token. A router component additionally needs `--router` /
+    /// `--router-ft-by-ft`.
+    #[arg(long, value_name = "TOKENS")]
+    bucket_mode: Option<String>,
+    /// Router weights for a `routerkpabs<N>` bucket token. Accepts a
+    /// `RouterKPAbs::save_to_bin` weights-only file or a `{net_id}-{sb}.router.ckpt` sidecar
+    /// (trailing optimizer state is ignored). The quantised `.bin` never stores router weights, so
+    /// a run trained with a router must carry its sidecar through this tool explicitly.
+    #[arg(long, requires = "bucket_mode")]
+    router: Option<PathBuf>,
+    /// Router weights for a `routerft<R>ft<R>` bucket token. They are merged into the eval net's
+    /// own Feature Transformer at this point (training keeps them separate), so the output has a
+    /// physical FT width of `ft_out + R`. Accepts a `RouterFtByFtWeights::write_to` file or a
+    /// `{net_id}-{sb}.router-ftbyft.ckpt` sidecar (trailing optimizer state is ignored).
+    #[arg(long, requires = "bucket_mode")]
+    router_ft_by_ft: Option<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -56,10 +79,150 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.input == args.output {
         return Err("input and output must be different paths".into());
     }
-    let routing = routing_from_assertions(args.assume_kingrank9, args.assume_progresskpabs)?;
+    match args.bucket_mode.as_deref() {
+        Some(token) => convert_with_bucket_mode(&args, token),
+        None => {
+            let routing =
+                routing_from_assertions(args.assume_kingrank9, args.assume_progresskpabs)?;
+
+            let detect_input = File::open(&args.input)?;
+            let arch = detect_arch(&mut BufReader::new(detect_input), routing)?;
+
+            let input = File::open(&args.input)?;
+            let mut reader = BufReader::new(input);
+            let weights = LayerStackWeights::load_quantised(
+                &mut reader,
+                arch.feature_set.spec(),
+                arch.ft_out,
+                arch.l1_out,
+                arch.l2_out,
+                arch.num_buckets,
+            )?;
+            reject_trailing_data(&mut reader)?;
+
+            let output = File::create(&args.output)?;
+            let mut writer = BufWriter::new(output);
+            save_yaneuraou_with_routing(&mut writer, &weights, routing)?;
+            writer.flush()?;
+            Ok(())
+        }
+    }
+}
+
+/// 合成 bucket token (`--bucket-mode`) 指定の変換。router 成分は token の種類に対応する
+/// `--router` / `--router-ft-by-ft` の重みを要求し、無い成分への指定は reject する。
+fn convert_with_bucket_mode(args: &Args, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mode = BucketMode::parse(token)
+        .map_err(|error| format!("--bucket-mode {token:?} is invalid: {error}"))?;
+    let expected_buckets = mode.total_buckets() as usize;
+    let router_kind = mode.router;
+    match (
+        router_kind,
+        args.router.is_some(),
+        args.router_ft_by_ft.is_some(),
+    ) {
+        (None, false, false)
+        | (Some(RouterSubMode::Kpabs { .. }), true, false)
+        | (Some(RouterSubMode::FtByFt { .. }), false, true) => {}
+        (None, _, _) => {
+            return Err(
+                "--router / --router-ft-by-ft need a router component in --bucket-mode \
+                 (routerkpabs<N> or routerft<R>ft<R>)"
+                    .into(),
+            );
+        }
+        (Some(RouterSubMode::Kpabs { .. }), _, _) => {
+            return Err(
+                "--bucket-mode with routerkpabs<N> requires --router (and not \
+                        --router-ft-by-ft)"
+                    .into(),
+            );
+        }
+        (Some(RouterSubMode::FtByFt { .. }), _, _) => {
+            return Err(
+                "--bucket-mode with routerft<R>ft<R> requires --router-ft-by-ft (and \
+                        not --router)"
+                    .into(),
+            );
+        }
+    }
+    let router = args
+        .router
+        .as_ref()
+        .map(|path| -> io::Result<RouterKPAbsWeights> {
+            RouterKPAbsWeights::read_from(&mut File::open(path)?)
+        })
+        .transpose()
+        .map_err(|error| format!("failed to load --router: {error}"))?;
+    let router_ft_by_ft = args
+        .router_ft_by_ft
+        .as_ref()
+        .map(|path| -> io::Result<RouterFtByFtWeights> {
+            RouterFtByFtWeights::read_from(&mut File::open(path)?)
+        })
+        .transpose()
+        .map_err(|error| format!("failed to load --router-ft-by-ft: {error}"))?;
 
     let detect_input = File::open(&args.input)?;
-    let arch = detect_arch(&mut BufReader::new(detect_input), routing)?;
+    let arch = detect_arch_with(
+        &mut BufReader::new(detect_input),
+        |num_buckets| {
+            if num_buckets == expected_buckets {
+                Ok(())
+            } else {
+                invalid_input(format!(
+                    "--bucket-mode {token} has {expected_buckets} LayerStacks, but the input has \
+                     {num_buckets} buckets"
+                ))
+            }
+        },
+        // ft-by-ft は物理 FT 幅 `ft_out + R` の側を alignment 検査する (下記)。
+        router_ft_by_ft.is_none(),
+    )?;
+
+    let ft_by_ft_layout = router_ft_by_ft
+        .as_ref()
+        .map(
+            |weights| -> Result<FtByFtLayout, Box<dyn std::error::Error>> {
+                let layout = FtByFtLayout::new(arch.num_buckets, arch.ft_out).map_err(|error| {
+                    format!(
+                        "input .bin's (buckets={}, ft-out={}) is not a valid ft-by-ft \
+                     configuration: {error}",
+                        arch.num_buckets, arch.ft_out
+                    )
+                })?;
+                if layout.accum_out == 0
+                    || layout.accum_out > MAX_FT_OUT
+                    || !layout.accum_out.is_multiple_of(32)
+                {
+                    return Err(format!(
+                        "unsupported ft-by-ft physical FT width {} = ft_out ({}) + R ({}) \
+                     (expected a positive multiple of 32 up to {MAX_FT_OUT})",
+                        layout.accum_out, arch.ft_out, layout.r
+                    )
+                    .into());
+                }
+                if weights.r() != layout.r {
+                    return Err(format!(
+                        "--router-ft-by-ft weights have R={} but the input .bin implies R={}",
+                        weights.r(),
+                        layout.r
+                    )
+                    .into());
+                }
+                if weights.ft_in() != arch.feature_set.spec().ft_in() {
+                    return Err(format!(
+                        "--router-ft-by-ft weights have ft_in={} but the input .bin's feature set \
+                     has ft_in={}",
+                        weights.ft_in(),
+                        arch.feature_set.spec().ft_in()
+                    )
+                    .into());
+                }
+                Ok(layout)
+            },
+        )
+        .transpose()?;
 
     let input = File::open(&args.input)?;
     let mut reader = BufReader::new(input);
@@ -75,7 +238,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let output = File::create(&args.output)?;
     let mut writer = BufWriter::new(output);
-    save_yaneuraou_with_routing(&mut writer, &weights, routing)?;
+    match (router_ft_by_ft, ft_by_ft_layout) {
+        (Some(router_weights), Some(layout)) => {
+            let (router_w, router_b) = router_weights.to_f32();
+            save_yaneuraou_combined(&mut writer, &weights, mode, &layout, &router_w, &router_b)?;
+        }
+        _ => save_yaneuraou_with_bucket_mode(&mut writer, &weights, mode, router.as_ref())?,
+    }
     writer.flush()?;
     Ok(())
 }
@@ -97,6 +266,31 @@ fn routing_from_assertions(
 /// 可能な SFNN アーキかを判定する。PSQT / threat / effect bucket / routing と合わない
 /// bucket 数 / 未知 feature は YaneuraOu SFNN に受け皿が無いため明示的に reject する。
 fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result<DetectedArch> {
+    detect_arch_with(
+        reader,
+        |num_buckets| match routing {
+            YaneuraOuRouting::KingRank9 if num_buckets != YANEURAOU_LAYER_STACKS => {
+                invalid_input(format!(
+                    "YaneuraOu SFNN requires {YANEURAOU_LAYER_STACKS} LayerStacks (KingRank9), but the input has {num_buckets} buckets"
+                ))
+            }
+            YaneuraOuRouting::ProgressKpAbs if num_buckets == 0 => {
+                invalid_input("progress kp abs routing needs at least 1 LayerStack")
+            }
+            _ => Ok(()),
+        },
+        true,
+    )
+}
+
+/// [`detect_arch`] の本体。`check_buckets` が header の LayerStack 数を検証する。
+/// `check_ft_alignment` が `false` のときは FT 出力次元の 32 の倍数検査を caller に委ねる
+/// (ft-by-ft は物理 FT 幅 `ft_out + R` の側を検査する)。
+fn detect_arch_with<R: Read>(
+    reader: &mut R,
+    check_buckets: impl FnOnce(usize) -> io::Result<()>,
+    check_ft_alignment: bool,
+) -> io::Result<DetectedArch> {
     let version = read_u32(reader)?;
     if version != NNUE_VERSION && version != LEGACY_NNUE_VERSION_BUCKETS9 {
         return invalid_input(format!(
@@ -121,22 +315,18 @@ fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result
     } else {
         read_u32(reader)? as usize
     };
-    match routing {
-        YaneuraOuRouting::KingRank9 if num_buckets != YANEURAOU_LAYER_STACKS => {
-            return invalid_input(format!(
-                "YaneuraOu SFNN requires {YANEURAOU_LAYER_STACKS} LayerStacks (KingRank9), but the input has {num_buckets} buckets"
-            ));
-        }
-        YaneuraOuRouting::ProgressKpAbs
-            if num_buckets == 0 || num_buckets > MAX_PROGRESS_KPABS_BUCKETS =>
-        {
-            return invalid_input(format!(
-                "progress kp abs routing supports 1..={MAX_PROGRESS_KPABS_BUCKETS} LayerStacks, but the input has {num_buckets} buckets"
-            ));
-        }
-        _ => {}
+    if num_buckets == 0 {
+        return invalid_input("unsupported LayerStack count 0 (expected at least 1)");
     }
+    check_buckets(num_buckets)?;
 
+    // YaneuraOu は kTransformedFeatureDimensions % kMaxSimdWidth(32) == 0 を要求する。
+    if check_ft_alignment && !arch.ft_out.is_multiple_of(32) {
+        return invalid_input(format!(
+            "unsupported FT output dimension {} (expected a positive multiple of 32 up to {MAX_FT_OUT})",
+            arch.ft_out
+        ));
+    }
     arch.num_buckets = num_buckets;
     Ok(arch)
 }
@@ -173,8 +363,7 @@ fn parse_arch_str(arch_str: &str) -> io::Result<DetectedArch> {
     let ft_out = between(arch_str, "->", "x2")
         .ok_or_else(|| invalid_input_err("arch string has no `-><ft>x2` token".to_string()))
         .and_then(parse_usize)?;
-    // YaneuraOu は kTransformedFeatureDimensions % kMaxSimdWidth(32) == 0 を要求する。
-    if ft_out == 0 || ft_out > MAX_FT_OUT || ft_out % 32 != 0 {
+    if ft_out == 0 || ft_out > MAX_FT_OUT {
         return invalid_input(format!(
             "unsupported FT output dimension {ft_out} (expected a positive multiple of 32 up to {MAX_FT_OUT})"
         ));
@@ -443,7 +632,7 @@ mod tests {
             None,
             None,
         );
-        for buckets in [1_u32, 8, 9] {
+        for buckets in [1_u32, 8, 9, 10, 64, 20_000] {
             let bytes = header_bytes(NNUE_VERSION, &arch_str, Some(buckets));
             let arch = detect_arch(
                 &mut std::io::Cursor::new(bytes),
@@ -452,17 +641,14 @@ mod tests {
             .expect("progress bucket count in range");
             assert_eq!(arch.num_buckets, buckets as usize);
         }
-        for buckets in [0_u32, 10, 64] {
+        for buckets in [0_u32] {
             let bytes = header_bytes(NNUE_VERSION, &arch_str, Some(buckets));
             let error = detect_arch(
                 &mut std::io::Cursor::new(bytes),
                 YaneuraOuRouting::ProgressKpAbs,
             )
             .unwrap_err();
-            assert!(
-                error.to_string().contains("progress kp abs"),
-                "got: {error}"
-            );
+            assert!(error.to_string().contains("LayerStack"), "got: {error}");
         }
     }
 

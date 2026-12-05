@@ -2,6 +2,8 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "gpu")]
+use crate::cli::{RouterBalanceModeArg, RouterModeArg};
+#[cfg(feature = "gpu")]
 use gpu_runtime::CudaContext;
 #[cfg(any(feature = "gpu", test))]
 use nnue_format::LayerStackWeights;
@@ -28,13 +30,16 @@ use nnue_train::schedule::{LrSchedulerEnum, WdlSchedulerEnum};
 #[cfg(any(feature = "gpu", test))]
 use nnue_train::trainer::LossKind;
 #[cfg(feature = "gpu")]
+use nnue_train::trainer::RouterTrainingConfig;
+#[cfg(feature = "gpu")]
 use nnue_train::trainer::TrainingConfig;
+#[cfg(any(feature = "gpu", test))]
+use shogi_features::KINGRANK9_NUM_BUCKETS;
 #[cfg(feature = "gpu")]
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 #[cfg(feature = "gpu")]
 use shogi_features::{EffectBucketConfig, FtFactorizeMode, ThreatProfile};
-#[cfg(any(feature = "gpu", test))]
-use shogi_features::{FeatureSet, FeatureSetSpec, KINGRANK9_NUM_BUCKETS};
+use shogi_features::{FeatureSet, FeatureSetSpec};
 
 #[cfg(any(feature = "gpu", test))]
 use crate::cli::*;
@@ -42,8 +47,9 @@ use crate::cli::*;
 use crate::{trainer_common::PrecisionFlags, trainer_layerstack::*, trainer_simple::*};
 
 #[cfg(any(feature = "gpu", test))]
-// kernel の per-bucket backward 容量 (arch.rs) が正典。値の乖離を防ぐため再輸出する。
-const MAX_LAYERSTACK_BUCKETS: usize = crate::arch::MAX_SUPPORTED_NUM_BUCKETS;
+/// `progresskpabs` / `progresskpabsq16` の bucket 数の上限。bucket index を `u8` で運ぶため。
+/// これを超える bucket 数は複合 bucket mode (`progress<N>_...` 等、上限なし) を使う。
+const PROGRESS_KPABS_MAX_BUCKETS: usize = u8::MAX as usize + 1;
 
 #[cfg(any(feature = "gpu", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,9 +411,10 @@ pub(crate) fn validate_bucket_mode(
     args: &LayerstackArgs,
 ) -> Result<BucketMode, Box<dyn std::error::Error>> {
     if args.bucket_mode == "spec" {
-        if !(2..=MAX_LAYERSTACK_BUCKETS).contains(&args.num_buckets()) {
+        if !(2..=shogi_features::MAX_LAYERSTACK_BUCKETS).contains(&args.num_buckets()) {
             return Err(format!(
-                "--num-buckets must be in [2, {MAX_LAYERSTACK_BUCKETS}] for spec (got {})",
+                "--num-buckets must be in [2, {}] for spec (got {})",
+                shogi_features::MAX_LAYERSTACK_BUCKETS,
                 args.num_buckets()
             )
             .into());
@@ -432,9 +439,11 @@ pub(crate) fn validate_bucket_mode(
     }
     match mode {
         BucketMode::ProgressKpAbs | BucketMode::ProgressKpAbsQ16 => {
-            if !(1..=MAX_LAYERSTACK_BUCKETS).contains(&args.num_buckets()) {
+            // bucket index は u8 で運ぶため、この 2 mode は 256 bucket までが上限。
+            // それを超える bucket 数は複合 bucket (`--bucket-mode progress<N>_...` 等) を使う。
+            if !(1..=PROGRESS_KPABS_MAX_BUCKETS).contains(&args.num_buckets()) {
                 return Err(format!(
-                    "--num-buckets must be in [1, {MAX_LAYERSTACK_BUCKETS}] for {} (got {})",
+                    "--num-buckets must be in [1, {PROGRESS_KPABS_MAX_BUCKETS}] for {} (got {})",
                     mode.canonical_name(),
                     args.num_buckets()
                 )
@@ -443,6 +452,39 @@ pub(crate) fn validate_bucket_mode(
             Ok(mode)
         }
         BucketMode::Spec(_) => unreachable!("spec handled above"),
+        BucketMode::Composite(composite) => {
+            // 複合 bucket の総数は token 列が決める (上限なし)。
+            if args.num_buckets_explicit() {
+                return Err(format!(
+                    "--num-buckets must not be given with a composite --bucket-mode '{}' \
+                     (the bucket count, {}, comes from its tokens)",
+                    args.bucket_mode,
+                    composite.total_buckets()
+                )
+                .into());
+            }
+            if composite.progress.is_none() && args.progress_coeff.is_some() {
+                return Err(
+                    "--progress-coeff is only used when --bucket-mode includes a progress<N> \
+                     component (progress2/3/4/8/16/32); remove it, or add e.g. `_progress8` to \
+                     --bucket-mode"
+                        .into(),
+                );
+            }
+            if composite.shared_bucket && args.psqt {
+                // wsb (共有バケットの平均) と --psqt (per-bucket PSQT shortcut) の組合せは、
+                // PSQT 側にも共有バケット分の forward/backward が必要で未対応。黙って共有
+                // バケット側の PSQT 寄与を欠落させたまま学習しないよう reject する。
+                return Err(
+                    "--bucket-mode with a trailing `wsb` (WithSharedBucket) together with \
+                     --psqt is not supported: the shared-bucket averaging is only implemented \
+                     for the L1/L1-shared/L2/L3 LayerStack path, not the PSQT shortcut; drop \
+                     --psqt or drop `wsb`"
+                        .into(),
+                );
+            }
+            Ok(mode)
+        }
         BucketMode::KingRank9 => {
             if args.num_buckets() != KINGRANK9_NUM_BUCKETS {
                 return Err(format!(
@@ -461,14 +503,82 @@ pub(crate) fn validate_bucket_mode(
     }
 }
 
+/// `--bucket-mode` が `routerft<R>ft<R>` のとき [`crate::router_ftbyft::FtByFtLayout`] を検証・
+/// 構築して返す (`--ft-out` が奇数ならわかりやすいエラーで reject)。router 成分が無い、または
+/// `routerkpabs<N>` なら `Ok(None)` (既存パスは本 module に一切依存しない)。実装の選択は
+/// `--bucket-mode` の token (`routerkpabs<N>` か `routerft<R>ft<R>` か) 自体が決める。
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn validate_router_arch(
+    bucket_mode: BucketMode,
+    ft_out: usize,
+) -> Result<Option<crate::router_ftbyft::FtByFtLayout>, Box<dyn std::error::Error>> {
+    let router = bucket_mode.composite().and_then(|mode| mode.router);
+    match router {
+        None | Some(shogi_features::bucket_mode::RouterSubMode::Kpabs { .. }) => Ok(None),
+        Some(shogi_features::bucket_mode::RouterSubMode::FtByFt { r }) => {
+            // `FtByFtLayout::new` は num_buckets(=R*R) から R を復元する既存の contract。
+            let layout = crate::router_ftbyft::FtByFtLayout::new((r * r) as usize, ft_out)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            Ok(Some(layout))
+        }
+    }
+}
+
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn validate_output_format(
     output_format: OutputFormatArg,
     bucket_mode: BucketMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if output_format == OutputFormatArg::Yaneuraou && !matches!(bucket_mode, BucketMode::KingRank9)
+    if output_format == OutputFormatArg::Yaneuraou
+        && let BucketMode::Composite(composite) = bucket_mode
+        && composite == shogi_features::bucket_mode::BucketMode::NONE
     {
-        return Err("--output-format yaneuraou requires LayerStack --bucket-mode kingrank9".into());
+        return Err(
+            "--output-format yaneuraou requires a non-empty LayerStack --bucket-mode (e.g. \
+             k3k3, progress8, routerkpabs9, or a composite like hand64z_k9k9_progress4); \
+             --bucket-mode \"none\" (single-bucket, no LayerStack selection) is not representable \
+             as a multi-bucket YaneuraOu SFNN net"
+                .into(),
+        );
+    }
+    if output_format == OutputFormatArg::Yaneuraou
+        && !matches!(
+            bucket_mode,
+            BucketMode::KingRank9 | BucketMode::Composite(_)
+        )
+    {
+        return Err(
+            "--output-format yaneuraou requires LayerStack --bucket-mode kingrank9 \
+                    or a composite bucket token string (e.g. progress8, hand64z_k9k9)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// `--top-k` / `--top-k-min` の範囲検証 (`--router-mode hard-em` / `backprop`
+/// 共通)。`router_n` は router自身のバケット数 (kpabsならN、ft-by-ftならR*R —
+/// `bucket_mode`がhand/king/progressと複合されている場合、合成後の総バケット
+/// 数 (`--bucket-mode`全体の`total_buckets()`) とは異なる点に注意)、`top_k`
+/// は `--top-k`、`top_k_min` は `--top-k-min`。
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn validate_router_top_k(
+    router_n: usize,
+    top_k: usize,
+    top_k_min: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !(1..=router_n).contains(&top_k) {
+        return Err(format!(
+            "--top-k must be in [1, router_n] (router's own bucket count, = {router_n}, got \
+             --top-k={top_k})"
+        )
+        .into());
+    }
+    if !(1..=top_k).contains(&top_k_min) {
+        return Err(format!(
+            "--top-k-min must be in [1, --top-k] (top-k={top_k}, got --top-k-min={top_k_min})"
+        )
+        .into());
     }
     Ok(())
 }
@@ -654,7 +764,16 @@ pub(crate) fn run_training(
     // --data は通常学習と --eval-only --test-tail-positions では必須だが、
     // --threat-norm-dump と --eval-only --test-data は学習データを読まないので任意。
     // 必須経路では参照点で明示 error にする (None のまま誤って学習に進ませない)。
-    let data = (!cli.data.is_empty()).then_some(cli.data.as_slice());
+    // 各 `--data` 値の wildcard (`*` / `?`) をここで展開し、以降は常に file 一覧として扱う。
+    let expanded_data: Vec<PathBuf> = cli
+        .data
+        .iter()
+        .map(|pattern| crate::cli::expand_data_glob(pattern))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let data = (!expanded_data.is_empty()).then_some(expanded_data.as_slice());
 
     if (cli.threat_ablate.is_some() || cli.threat_norm_dump) && cli.init_from.is_none() {
         return Err(
@@ -693,10 +812,12 @@ pub(crate) fn run_training(
     };
     let effect_bucket_config = parse_effect_bucket_config(&layerstack.effect_bucket_config)?;
     if cli.output_format == OutputFormatArg::Yaneuraou
-        && (layerstack.psqt || threat_profile.is_some() || effect_bucket_config.is_some())
+        && (layerstack.psqt || effect_bucket_config.is_some())
     {
+        // threat-profile は表現できる (FT 直後に i8 の Threat block を置く。
+        // 形式は nnue-format の `save_yaneuraou` と YaneuraOu の `threat.h` を参照)。
         return Err(
-            "--output-format yaneuraou supports plain LayerStack only; PSQT, threat-profile, and effect-bucket models are not representable in YaneuraOu SFNN"
+            "--output-format yaneuraou supports LayerStack (optionally with --threat-profile) only; PSQT and effect-bucket models are not representable in YaneuraOu SFNN"
                 .into(),
         );
     }
@@ -783,6 +904,17 @@ pub(crate) fn run_training(
     };
 
     let bucket_mode = validate_bucket_mode(layerstack)?;
+    if head == nnue_format::LayerStackHead::DenseConcat
+        && bucket_mode
+            .composite()
+            .is_some_and(|mode| mode.shared_bucket)
+    {
+        return Err(
+            "--bucket-mode with a trailing `wsb` (WithSharedBucket) is only implemented for \
+             --layerstack-head split-skip, not dense-concat"
+                .into(),
+        );
+    }
     validate_output_format(cli.output_format, bucket_mode)?;
     let midpoint_bucket = layerstack.num_buckets() / 2;
     // 学習は progress 係数未指定を中央 bucket に縮退させるが、リスコアで同じ縮退を
@@ -797,6 +929,34 @@ pub(crate) fn run_training(
             bucket_mode.canonical_name()
         )
         .into());
+    }
+    let ft_by_ft_layout = validate_router_arch(bucket_mode, layerstack.ft_out)?;
+    if cli.output_format == OutputFormatArg::Yaneuraou
+        && threat_profile.is_some()
+        && ft_by_ft_layout.is_some()
+    {
+        return Err(
+            "--output-format yaneuraou cannot combine --threat-profile with routerft<R>ft<R> (FT column layout for Threat is not defined)"
+                .into(),
+        );
+    }
+    if let Some(layout) = ft_by_ft_layout {
+        println!(
+            "[train] router-arch=ft-by-ft: R={}, per-perspective accumulator {} -> {} \
+             (ft-out={} unchanged for the eval net; +{} router outputs, split {}+{} around the \
+             pairwise-multiply midpoint). The router is trained as a SEPARATE (ft_in, R) weight \
+             matrix over the SAME sparse input as the eval net's own FT (see \
+             `shogi_features::router_ftbyft`); it is combined into a single physical FT only at \
+             save time (spec.md 16 節: \"1つのftにまとめる...のはyaneuraouでの推論高速化のための \
+             仕様なので、tataraでは...保存する段階で結合する仕様にしてもよい\").",
+            layout.r,
+            layout.ft_out,
+            layout.accum_out,
+            layout.ft_out,
+            layout.r,
+            layout.half_router,
+            layout.half_router,
+        );
     }
     // per-group override flags は wd / lr_mult とも (指定時) finite かつ >= 0。lr_mult=0
     // はその group の radam 更新を無効化する opt-in (clamp と norm loss apply は lr_mult
@@ -829,12 +989,36 @@ pub(crate) fn run_training(
     let fv_scale = layerstack_export_fv_scale(layerstack.fv_scale, loss, cli.scale);
     // FT 出力次元は backward の gather kernel が grid を `ft_out / 128` で launch する
     // ため 128 の倍数でなければ末尾行の勾配が計算されない。
-    if layerstack.ft_out == 0 || !layerstack.ft_out.is_multiple_of(128) {
-        return Err(format!(
-            "--ft-out must be a positive multiple of 128 (got {})",
-            layerstack.ft_out
-        )
-        .into());
+    //
+    // `--router-arch ft-by-ft` では、この 128 の倍数チェックは `--ft-out`
+    // 単体ではなく `--ft-out + R` (`R = sqrt(--num-buckets)`、
+    // `FtByFtLayout::accum_out`) に対して行う (spec.md 11節と同じ考え方 —
+    // 「FT 全体の activation 前 output 数 = ft_out + R」が本来アラインメン
+    // トを気にすべき幅であり、`--ft-out` 単体はその一部でしかない)。学習中
+    // 自体は評価net本体の FT (幅 `--ft-out` のまま) と router (別の
+    // `(ft_in, R)` 行列) を分離して扱う (`docs/decisions/router-ft-by-ft.md`
+    // 3節) が、この検証は「保存時に結合してできる最終的なアーキテクチャ」
+    // が壊れていないかを学習開始前に (fail fast で) 確認するためのもの。
+    let ft_out_alignment_target = ft_by_ft_layout
+        .map(|l| l.accum_out)
+        .unwrap_or(layerstack.ft_out);
+    if ft_out_alignment_target == 0 || !ft_out_alignment_target.is_multiple_of(128) {
+        return match ft_by_ft_layout {
+            Some(layout) => Err(format!(
+                "--ft-out + R must be a positive multiple of 128 for --router-arch ft-by-ft \
+                 (--ft-out={}, R=sqrt(--num-buckets={})={}, --ft-out + R = {}, which is not a \
+                 multiple of 128); pick a --ft-out/--num-buckets combination whose sum is \
+                 128-aligned (e.g. --ft-out=2304 with the same --num-buckets, or --ft-out=2296 \
+                 with --num-buckets=64 (R=8, 2296+8=2304))",
+                layerstack.ft_out, layout.num_buckets, layout.r, layout.accum_out,
+            )
+            .into()),
+            None => Err(format!(
+                "--ft-out must be a positive multiple of 128 (got {})",
+                layerstack.ft_out
+            )
+            .into()),
+        };
     }
     // L1 出力次元は skip 1 dim を除いた残りが L2 入力になるので、`l1_effective >= 1`
     // (= `l1_out >= 2`) を要求する。上限 256 は bias backward kernel の shared-mem
@@ -909,6 +1093,182 @@ pub(crate) fn run_training(
             ),
         }
     }
+
+    // router: process-global の router を用意する。bucket_mode の router
+    // トークン (`routerkpabs<N>` か `routerft<R>ft<R>` か) が実装を決める。
+    // `routerkpabs<N>` では従来通り progress8kpabs 形状の線形 N-way router
+    // (`RouterKPAbs`)。`routerft<R>ft<R>` では、評価net本体の FT と
+    // 同じ sparse 入力上の別の `(ft_in, R)` 重み行列 (`RouterFtByFt`) —
+    // 学習中は両者が完全に独立 (spec.md 16節)、保存時にのみ結合する
+    // (`combine_ft_by_ft_columns`、`net_to_yo` / `save_yaneuraou_combined`)。
+    // `--router-resume` 指定時はそのファイル (重み + Adam state) から復元、
+    // 未指定ならランダム初期化する。`--resume` (main net の raw checkpoint)
+    // とは独立: router state は本 crate の process-global で、main net の
+    // raw checkpoint format には同居しない。
+    let router_training_cfg = if let Some(router_sub) =
+        bucket_mode.composite().and_then(|mode| mode.router)
+    {
+        match router_sub {
+            shogi_features::bucket_mode::RouterSubMode::FtByFt { r } => {
+                let router_n_value = (r * r) as usize;
+                let layout = ft_by_ft_layout
+                    .expect("validate_router_arch already computed the layout for ft-by-ft");
+                let ft_in = feature_set.ft_in();
+                match &layerstack.router_resume {
+                    Some(p) => {
+                        println!(
+                            "[train] resuming ft-by-ft router weights + Adam state: {}",
+                            p.display()
+                        );
+                        return Err(format!(
+                            "--router-resume is not yet implemented for --bucket-mode \
+                             routerft<R>ft<R> (path given: {}); omit --router-resume to start \
+                             from a random init",
+                            p.display()
+                        )
+                        .into());
+                    }
+                    None => {
+                        println!(
+                            "[train] router (ft-by-ft): random init, (ft_in={ft_in}, R={}) weight \
+                             matrix over the SAME sparse input as the eval net's FT",
+                            layout.r
+                        );
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0x1234_5678_9abc_def0);
+                        shogi_features::router_ftbyft::RouterFtByFt::init_random(
+                            ft_in, layout.r, seed,
+                        )
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    }
+                }
+                if layerstack.router_mode == RouterModeArg::Backprop {
+                    return Err(
+                        "--router-mode backprop is not yet implemented for --bucket-mode \
+                         routerft<R>ft<R> (only hard-em's oracle-target M step is wired up); use \
+                         --router-mode hard-em (the default) or --bucket-mode routerkpabs<N>"
+                            .into(),
+                    );
+                }
+                if layerstack.router_balance_mode == RouterBalanceModeArg::BiasFree {
+                    return Err(
+                        "--router-balance-mode bias-free is only implemented for --bucket-mode \
+                         routerkpabs<N>; use --router-balance-mode aux-loss (the default) with \
+                         routerft<R>ft<R>"
+                            .into(),
+                    );
+                }
+                validate_router_top_k(router_n_value, layerstack.top_k, layerstack.top_k_min)?;
+                Some(RouterTrainingConfig {
+                    arch: shogi_features::router_ftbyft::RouterArch::FtByFt,
+                    lr: layerstack.router_lr as f64,
+                    weight_decay: layerstack.router_weight_decay as f64,
+                    balance_weight: layerstack.router_balance_weight as f64,
+                    balance_mode: layerstack.router_balance_mode.into(),
+                    bias_update_rate: layerstack.router_bias_update_rate as f64,
+                    mode: layerstack.router_mode.into(),
+                    refresh_interval: layerstack.router_refresh_interval.max(1),
+                    lr_gamma: layerstack.router_lr_gamma as f64,
+                    balance_weight_gamma: layerstack.router_balance_weight_gamma as f64,
+                    balance_weight_min: layerstack.router_balance_weight_min as f64,
+                    top_k: layerstack.top_k,
+                    top_k_reduction_interval: layerstack.top_k_reduction_interval,
+                    top_k_min: layerstack.top_k_min,
+                    router_n: router_n_value,
+                })
+            }
+            shogi_features::bucket_mode::RouterSubMode::Kpabs { n } => {
+                let router_n_value = n as usize;
+                match &layerstack.router_resume {
+                    Some(p) => {
+                        println!(
+                            "[train] resuming router weights + Adam state: {}",
+                            p.display()
+                        );
+                        shogi_features::router_kpabs::RouterKPAbs::load_full(p).map_err(
+                            |e| -> Box<dyn std::error::Error> {
+                                format!("failed to load --router-resume {}: {e}", p.display())
+                                    .into()
+                            },
+                        )?;
+                        let loaded_buckets =
+                            shogi_features::router_kpabs::RouterKPAbs::num_buckets()
+                                .expect("router weights were just loaded via load_full");
+                        if loaded_buckets != router_n_value {
+                            return Err(format!(
+                                "--router-resume {} has {loaded_buckets} buckets but \
+                                 --bucket-mode ...routerkpabs{router_n_value} was given",
+                                p.display()
+                            )
+                            .into());
+                        }
+                    }
+                    None => {
+                        println!(
+                            "[train] router: random init (progress8kpabs-shaped linear model x{})",
+                            router_n_value
+                        );
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0x1234_5678_9abc_def0);
+                        shogi_features::router_kpabs::RouterKPAbs::init_random(
+                            router_n_value,
+                            seed,
+                        )
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    }
+                }
+                // `--top-k` / `--top-k-reduction-interval` / `--top-k-min` now apply
+                // to both `--router-mode` values (see the `top_k` doc on
+                // `LayerstackArgs` for how the meaning differs by mode).
+                validate_router_top_k(router_n_value, layerstack.top_k, layerstack.top_k_min)?;
+                if layerstack.router_mode == RouterModeArg::Backprop
+                    && layerstack.top_k_reduction_interval > 0
+                    && layerstack.top_k_min < 2
+                {
+                    eprintln!(
+                        "[train] warning: --router-mode backprop with --top-k-reduction-interval \
+                         annealing down to --top-k-min={} — once top_k reaches 1 the router's \
+                         softmax gradient is identically zero and training stalls; consider \
+                         --top-k-min=2 or higher",
+                        layerstack.top_k_min
+                    );
+                }
+                if layerstack.router_balance_mode == RouterBalanceModeArg::BiasFree
+                    && !(layerstack.router_bias_update_rate.is_finite()
+                        && layerstack.router_bias_update_rate >= 0.0)
+                {
+                    return Err(format!(
+                        "--router-bias-update-rate must be finite and >= 0 (got {})",
+                        layerstack.router_bias_update_rate
+                    )
+                    .into());
+                }
+                Some(RouterTrainingConfig {
+                    arch: shogi_features::router_ftbyft::RouterArch::Kpabs,
+                    lr: layerstack.router_lr as f64,
+                    weight_decay: layerstack.router_weight_decay as f64,
+                    balance_weight: layerstack.router_balance_weight as f64,
+                    balance_mode: layerstack.router_balance_mode.into(),
+                    bias_update_rate: layerstack.router_bias_update_rate as f64,
+                    mode: layerstack.router_mode.into(),
+                    refresh_interval: layerstack.router_refresh_interval.max(1),
+                    lr_gamma: layerstack.router_lr_gamma as f64,
+                    balance_weight_gamma: layerstack.router_balance_weight_gamma as f64,
+                    balance_weight_min: layerstack.router_balance_weight_min as f64,
+                    top_k: layerstack.top_k,
+                    top_k_reduction_interval: layerstack.top_k_reduction_interval,
+                    top_k_min: layerstack.top_k_min,
+                    router_n: router_n_value,
+                })
+            }
+        }
+    } else {
+        None
+    };
 
     // norm-dump は load した threat FT 重みの host 側 L2 分解だけで GPU を要さない。
     // CUDA context / GpuTrainer の構築前に load → dump → return し、GPU 非搭載の
@@ -1322,6 +1682,7 @@ pub(crate) fn run_training(
         num_buckets: layerstack.num_buckets(),
         monitor_fp16_clamps: cli.monitor_fp16_clamps,
         monitor_active_features: cli.monitor_active_features,
+        router: router_training_cfg,
     };
 
     // forward 用 FT weight (`--ft-fp16` の mirror / factorizer の comb) を学習
@@ -1419,7 +1780,7 @@ pub(crate) fn run_training(
                     return Err("--test-tail-positions must be >= 1".into());
                 }
                 let data = data.ok_or(
-                    "--eval-only --test-tail-positions requires --data (the file whose tail is the held-out set)",
+                    "--eval-only --test-tail-positions requires --data (the file(s) whose tail is the held-out set)",
                 )?;
                 let file_size = nnue_train::dataloader::teacher_data_bytes(data)?;
                 let record_bytes = nnue_train::dataloader::teacher_format(data)?.record_bytes();
@@ -2607,8 +2968,20 @@ pub(crate) fn run_simple_training(
     // reject しないと clean error が panic に化ける。監査内容は関数 doc を参照。
     reject_simple_unsupported_flags(cli)?;
     require_simple_win_rate_model(cli)?;
-    let data = cli.data.as_slice();
-    assert!(!data.is_empty(), "run_simple_training called with --data");
+    assert!(
+        !cli.data.is_empty(),
+        "run_simple_training called with --data"
+    );
+    // 各 `--data` 値の wildcard (`*` / `?`) を展開して file 一覧にする。
+    let data: Vec<PathBuf> = cli
+        .data
+        .iter()
+        .map(|pattern| crate::cli::expand_data_glob(pattern))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let data = data.as_slice();
 
     let shared = validate_shared_cli(cli, simple_args.ft_fp16_out, simple_args.tf32)?;
     let feature_set = shared.feature_set;
@@ -2693,10 +3066,9 @@ pub(crate) fn run_simple_training(
         .then(|| lock_sgd_transfer_destination(&cli.output, &cli.net_id))
         .transpose()?;
 
-    // Simple は bucket-aware progress を持たない: dataloader に渡す
-    // `ShogiProgressKPAbs` は zero-weight default (全 position が bucket 4)、
-    // TrainerBackend::train_step 内で bucket index は無視される。
-    let progress = ShogiProgressKPAbs;
+    // Simple は bucket-less アーキ: `nnue_train::trainer::run` に渡す
+    // bucket_mode は `BucketMode::NONE` (常に compute_bucket=false と組で使う
+    // ので、この値自体は一切参照されない placeholder)。
 
     let ctx = CudaContext::new(0)?;
     println!("[train] CUDA context ready, building SimpleGpuTrainer...");
@@ -2883,8 +3255,10 @@ pub(crate) fn run_simple_training(
         num_buckets: 1,
         monitor_fp16_clamps: cli.monitor_fp16_clamps,
         monitor_active_features: cli.monitor_active_features,
+        router: None,
     };
 
+    let progress = ShogiProgressKPAbs;
     let keep_bucket = cfg.sampling.prepare_keep_bucket()?;
     let sampling_params = SamplingParams::with_prepared_keep_bucket(
         cfg.tree_sample_eval_only,

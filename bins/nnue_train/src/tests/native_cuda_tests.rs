@@ -563,6 +563,19 @@ fn cuda_launch_stays_within_known_production_roots() {
     );
 }
 
+/// native kernel は per-bucket accumulator を固定長 register array で持たない
+/// (`num_buckets` に上限が無い)。同じ「固定長 accumulator」パターンが再導入されていないかの
+/// 回帰ガードとして、容量定数が存在しないことだけを確認する。
+#[test]
+fn native_kernels_do_not_reintroduce_a_fixed_bucket_capacity() {
+    let native = include_str!("../../../../crates/cuda-native-runtime/kernels/native_kernels.cu");
+    assert!(
+        !native.contains("kMaxSupportedNumBuckets"),
+        "native_kernels.cu should not define a fixed per-bucket accumulator capacity: \
+         per-bucket weight gradients must stay correct for any num_buckets"
+    );
+}
+
 #[derive(Clone, Copy)]
 struct LayerStackTestOptions {
     feature_set: shogi_features::FeatureSetSpec,
@@ -3717,7 +3730,7 @@ fn skewed_bucket_weight_gradients_match_cpu() -> Result<(), Box<dyn std::error::
 #[cfg(feature = "native")]
 #[test]
 fn native_bucket_capacity_matches_host() -> Result<(), Box<dyn std::error::Error>> {
-    assert_skewed_bucket_weight_gradients_match_cpu(&[32, crate::arch::MAX_SUPPORTED_NUM_BUCKETS])
+    assert_skewed_bucket_weight_gradients_match_cpu(&[32, 200])
 }
 
 #[cfg(feature = "native")]

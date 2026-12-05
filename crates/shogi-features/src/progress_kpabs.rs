@@ -188,6 +188,16 @@ impl ShogiProgressKPAbs {
     pub fn bucket_q16_board(&self, board: &ShogiBoard, num_buckets: usize) -> u8 {
         q16_sum_to_bucket(self.progress_q16_sum_board(board), num_buckets)
     }
+
+    /// 現在ロードされている重み (`SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS` 個、
+    /// `[sq][piece]` の行優先フラット化、`sq_bk`/`sq_wk` どちらの視点でも
+    /// 同じテーブルを引く) をそのまま返す。yaneuraou 形式への export
+    /// (`nnue_format::save_yaneuraou`) が `Progress::Parameters` の
+    /// `weights_q16_[SQ_NB][fe_end]` へQ16.16量子化する際に使う。
+    /// 未ロードなら全 0 (`progress_board` が常に 0.5 を返すのと同じ既定)。
+    pub fn snapshot_weights() -> &'static [f32] {
+        Self::weights()
+    }
 }
 
 /// A progress model with its own coefficients, independent of the routing model.

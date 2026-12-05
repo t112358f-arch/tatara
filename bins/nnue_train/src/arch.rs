@@ -5,7 +5,8 @@
 // FT input dim (`ft_in`) and active-feature count (`max_active`) depend on the
 // input feature set chosen at startup (see `FeatureSetSpec`). The FT output dim
 // is chosen from `--ft-out`, the L1 output dim from `--l1`, the L2 output dim
-// from `--l2`, and the per-bucket dimension from `--num-buckets`. Those
+// from `--l2`, and the per-bucket dimension from `--bucket-mode`'s composed
+// total (`BucketMode::total_buckets()`). Those
 // runtime dims, plus `ft_in` / `max_active`, are carried as fields on
 // `GpuWorkspace`. The constants below are the defaults for the configurable
 // dims.
@@ -38,12 +39,9 @@ pub(crate) const DEFAULT_L2_OUT: usize = 32;
 /// when `--num-buckets` is not given. progress-kpabs assigns each position to
 /// `min(N-1, floor(p * N))`. 8 is one of the bucket counts YaneuraOu's
 /// progress-bucket LayerStack accepts without patching. `kingrank9` ignores this
-/// default and uses its fixed 9 buckets. The trainer accepts
-/// `[1, MAX_SUPPORTED_NUM_BUCKETS]`.
+/// default and uses its fixed 9 buckets. The trainer places no upper bound on
+/// the bucket count.
 pub(crate) const DEFAULT_NUM_BUCKETS: usize = 8;
-
-#[cfg(any(feature = "gpu", test))]
-pub(crate) use shogi_features::MAX_LAYERSTACK_BUCKETS as MAX_SUPPORTED_NUM_BUCKETS;
 
 #[cfg(feature = "gpu")]
 mod gpu {

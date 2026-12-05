@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
@@ -347,6 +348,175 @@ impl TeacherShuffleBufferMib {
 }
 
 // ===========================================================================
+// `--data` wildcard 展開
+//
+// `--data` は複数 PSV file を 1 本の training stream として扱うため、
+// `*` / `?` を含む path を shell 風 glob として展開する (shell が展開済の
+// 場合はここに来ず単一 path のまま通る; クオートして渡した場合や、shell の
+// argv 上限を避けたい場合に有効)。追加の依存 crate は増やさず本 file 内で
+// 完結させる。
+// ===========================================================================
+
+/// 単一 path segment (path 区切り文字を含まない) に対する shell 風 glob
+/// pattern match。`*` は 0 文字以上の任意文字列、`?` は任意の 1 文字に
+/// マッチする。古典的な動的計画法による wildcard match で、`pattern` /
+/// `name` の長さの積に比例した時間で判定する (指数爆発しない)。
+fn glob_match_segment(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    let mut dp = vec![vec![false; s.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=s.len() {
+            dp[i][j] = match p[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => c == s[j - 1] && dp[i - 1][j - 1],
+            };
+        }
+    }
+    dp[p.len()][s.len()]
+}
+
+/// `pattern` の1 path component (`Component::Normal`) が `*` / `?` を含むか。
+fn component_has_wildcard(comp: &Component<'_>) -> bool {
+    matches!(comp, Component::Normal(seg) if seg.to_string_lossy().contains(['*', '?']))
+}
+
+/// `--data` の値を wildcard 展開する。`pattern` が `*` / `?` を含まないときは
+/// 展開せず `[pattern]` をそのまま返す (存在確認は行わない: 従来どおり後続の
+/// file open で error にする)。
+///
+/// `*` / `?` を含む場合は shell 風 glob として展開し、一致した path を
+/// (安定した学習順序のため) 昇順ソートして返す。中間 path component の
+/// wildcard (`data/*/train.psv` 等) にも対応するが、再帰的ディレクトリ探索
+/// (`**`) は対応しない。1 件も一致しなければ error にする (誤って空データで
+/// 学習が始まるのを防ぐ)。dotfile は shell 慣例と同様、pattern 側の
+/// component が `.` から始まらない限りマッチしない。
+pub(crate) fn expand_data_glob(pattern: &Path) -> io::Result<Vec<PathBuf>> {
+    let components: Vec<Component<'_>> = pattern.components().collect();
+    if !components.iter().any(component_has_wildcard) {
+        return Ok(vec![pattern.to_path_buf()]);
+    }
+
+    let mut current: Vec<PathBuf> = vec![PathBuf::new()];
+    for comp in &components {
+        if component_has_wildcard(comp) {
+            let Component::Normal(seg) = comp else {
+                unreachable!("component_has_wildcard only matches Component::Normal");
+            };
+            let seg_str = seg.to_string_lossy();
+            let mut next = Vec::new();
+            for base in &current {
+                let dir = if base.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    base.clone()
+                };
+                let entries = std::fs::read_dir(&dir).map_err(|e| {
+                    io::Error::other(format!(
+                        "--data '{}': cannot list directory {} while expanding wildcard: {e}",
+                        pattern.display(),
+                        dir.display(),
+                    ))
+                })?;
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with('.') && !seg_str.starts_with('.') {
+                        continue; // shell 慣例: 明示しない限り dotfile は除外
+                    }
+                    if glob_match_segment(&seg_str, &name_str) {
+                        let mut matched = base.clone();
+                        matched.push(&name);
+                        next.push(matched);
+                    }
+                }
+            }
+            current = next;
+        } else {
+            for base in current.iter_mut() {
+                base.push(comp.as_os_str());
+            }
+        }
+    }
+
+    current.sort();
+    if current.is_empty() {
+        return Err(io::Error::other(format!(
+            "--data '{}' matched no files",
+            pattern.display()
+        )));
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+mod data_glob_tests {
+    use super::*;
+
+    #[test]
+    fn glob_match_segment_star_and_question_mark() {
+        assert!(glob_match_segment("*.psv", "train.psv"));
+        assert!(glob_match_segment("*.psv", ".psv"));
+        assert!(!glob_match_segment("*.psv", "train.hcpe"));
+        assert!(glob_match_segment("shard-???.psv", "shard-001.psv"));
+        assert!(!glob_match_segment("shard-???.psv", "shard-1.psv"));
+        assert!(glob_match_segment("*", "anything.psv"));
+    }
+
+    #[test]
+    fn expand_data_glob_passthrough_without_wildcard() {
+        let path = PathBuf::from("some/exact/file.psv");
+        let expanded = expand_data_glob(&path).unwrap();
+        assert_eq!(expanded, vec![path]);
+    }
+
+    #[test]
+    fn expand_data_glob_matches_and_sorts_files() {
+        let dir =
+            std::env::temp_dir().join(format!("nnue-train-cli-glob-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        for name in [
+            "shard-002.psv",
+            "shard-000.psv",
+            "shard-001.psv",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(name), b"").expect("write fixture file");
+        }
+
+        let pattern = dir.join("shard-*.psv");
+        let expanded = expand_data_glob(&pattern).expect("glob should match files");
+        let expected = vec![
+            dir.join("shard-000.psv"),
+            dir.join("shard-001.psv"),
+            dir.join("shard-002.psv"),
+        ];
+        assert_eq!(expanded, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_data_glob_errors_when_no_match() {
+        let dir =
+            std::env::temp_dir().join(format!("nnue-train-cli-glob-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pattern = dir.join("*.psv");
+        let err = expand_data_glob(&pattern).expect_err("empty match should error");
+        assert!(err.to_string().contains("matched no files"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ===========================================================================
 // CLI (clap)
 // ===========================================================================
 
@@ -362,7 +532,9 @@ pub(crate) struct Cli {
     /// Training data file: PSV (`PackedSfenValue`, 40 bytes per position), or HCPE
     /// (`HuffmanCodedPosAndEval`, 38 bytes per position) when the extension is `.hcpe`.
     /// Repeat the flag to train on several files of one format, read in the given
-    /// order as one data set. When omitted, runs a GPU smoke test.
+    /// order as one data set. Each value also accepts a `*` / `?` wildcard
+    /// (e.g. `shards/*.psv`), expanded in sorted filename order; quote the pattern so the
+    /// shell doesn't expand it first if you rely on this. When omitted, runs a GPU smoke test.
     #[arg(long, global = true)]
     pub(crate) data: Vec<PathBuf>,
 
@@ -436,9 +608,10 @@ pub(crate) struct Cli {
     #[arg(long, default_value = "checkpoints", global = true)]
     pub(crate) output: PathBuf,
 
-    /// Inference checkpoint format. `yaneuraou` is available only for a
-    /// LayerStack trained with `--bucket-mode kingrank9` and writes an SFNN
-    /// evaluation file directly.
+    /// Inference checkpoint format. `yaneuraou` is available for any
+    /// LayerStack trained with a non-empty `--bucket-mode` (e.g. `k3k3`,
+    /// `progress8`, `routerkpabs9`, or a composite like
+    /// `hand64z_k9k9_progress4`) and writes an SFNN evaluation file directly.
     #[arg(long, value_enum, default_value_t = OutputFormatArg::Tatara, global = true)]
     pub(crate) output_format: OutputFormatArg,
 
@@ -1518,6 +1691,49 @@ impl From<OutputFormatArg> for nnue_train::trainer::OutputFormat {
     }
 }
 
+/// `--router-mode` の選択肢。`--bucket-mode`にrouter成分がなければ無視される。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub(crate) enum RouterModeArg {
+    /// oracle ターゲット分布 (`--top-k` で hard-EM / soft-EM / Top-K Hard
+    /// Routing を切替) との cross entropy を最小化する従来の EM 手続き。
+    #[default]
+    #[value(name = "hard-em")]
+    HardEm,
+    /// oracle ターゲット分布を経由しない、通常の誤差逆伝播。
+    Backprop,
+}
+
+impl From<RouterModeArg> for shogi_features::router_kpabs::RouterMode {
+    fn from(value: RouterModeArg) -> Self {
+        match value {
+            RouterModeArg::HardEm => Self::HardEm,
+            RouterModeArg::Backprop => Self::Backprop,
+        }
+    }
+}
+
+/// `--router-balance-mode` の選択肢。`--bucket-mode`にrouter成分がなければ無視される。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub(crate) enum RouterBalanceModeArg {
+    /// Switch Transformer 式の負荷分散補助損失 (`--router-balance-weight`)。
+    #[default]
+    #[value(name = "aux-loss")]
+    AuxLoss,
+    /// Auxiliary-Loss-Free Load Balancing: 補助損失を使わず、bucket ごとの
+    /// dispatch 用 bias を使用率に応じて更新する (`--router-bias-update-rate`)。
+    #[value(name = "bias-free")]
+    BiasFree,
+}
+
+impl From<RouterBalanceModeArg> for shogi_features::router_kpabs::RouterBalanceMode {
+    fn from(value: RouterBalanceModeArg) -> Self {
+        match value {
+            RouterBalanceModeArg::AuxLoss => Self::AuxLoss,
+            RouterBalanceModeArg::BiasFree => Self::BiasFree,
+        }
+    }
+}
+
 /// `--ft-fp16-out` が `--ft-fp16` を要求する制約を **実効値** (`--all-optim` の含意込み)
 /// で検証する。`true` を返したら制約違反 = error (FT activation FP16 が ON だが
 /// FT weight FP16 が OFF)。
@@ -1749,25 +1965,74 @@ pub(crate) struct LayerstackArgs {
     pub(crate) fv_scale: Option<i32>,
 
     /// Progress coefficient file (`progress.bin`; f64 LE x 125388 = 81
-    /// king squares x 1548 KP-abs piece inputs) for progresskpabs and
-    /// progresskpabsq16. When omitted in those modes, every position falls in
-    /// the middle bucket `floor(N / 2)` (zero weights → `sigmoid(0) = 0.5`;
-    /// bucket 4 for the default 8 buckets). Do not specify this option
-    /// in kingrank9 mode.
+    /// king squares x 1548 KP-abs piece inputs) for progresskpabs,
+    /// progresskpabsq16 and composite modes with a `progress<N>` token. When
+    /// omitted, every position falls in the middle progress bucket (zero
+    /// weights → `sigmoid(0) = 0.5`; bucket 4 for the default 8 buckets). Do not
+    /// specify this option in modes without a progress component.
     #[arg(long)]
     pub(crate) progress_coeff: Option<PathBuf>,
 
-    /// Bucket assignment: `progresskpabs` uses the KP-absolute progress model
-    /// with an f32 sum; `progresskpabsq16` uses the same model with the
-    /// coefficients quantised to `round(w * 65536)` and integer bucket
-    /// thresholds, the routing that rshogi's `progresskpabsq16` uses at
-    /// inference. The two modes pick different buckets only for positions very
-    /// close to a bucket boundary, where the per-coefficient rounding to 1/65536
-    /// decides the side.
-    /// `spec` uses --bucket-spec without --progress-coeff; the bucket count is inferred.
-    /// `kingrank9` uses YaneuraOu KingRank9 and requires exactly 9 buckets. The
-    /// deprecated spelling `progress8kpabs` is accepted as an alias of
-    /// `progresskpabs` (the digit is not the bucket count; see `--num-buckets`).
+    /// Bucket assignment. One of the named modes below, or a composite token
+    /// string (see the end of this text).
+    ///
+    /// - `progresskpabs`: KP-absolute progress model with an f32 sum, split
+    ///   into `--num-buckets` buckets (default 8).
+    /// - `progresskpabsq16`: the same model with the coefficients quantised to
+    ///   `round(w * 65536)` and integer bucket thresholds, the routing that
+    ///   rshogi's `progresskpabsq16` uses at inference. The two modes pick
+    ///   different buckets only for positions very close to a bucket boundary.
+    /// - `spec`: `--bucket-spec` without `--progress-coeff`; the bucket count
+    ///   is inferred.
+    /// - `kingrank9`: YaneuraOu KingRank9, exactly 9 buckets.
+    /// - the deprecated spelling `progress8kpabs` is an alias of
+    ///   `progresskpabs` (the digit is not the bucket count).
+    ///
+    /// Anything else is parsed as a composite token string. The bucket count
+    /// comes from the tokens, so `--num-buckets` must not be given.
+    ///
+    /// Composite bucket tokens: a composable, YaneuraOu-compatible DSL
+    /// (mirrors `architectures/nnue_arch_gen.py`'s SFNN layer-stack token
+    /// grammar exactly). `_`-separated tokens, at most one per category, in
+    /// any order (the actual bucket-index digit order is always
+    /// hand -> king -> progress -> router, router last):
+    ///
+    /// - hand: `hand4`/`hand16`/`hand64`/`hand64z`/`hand256`/`hand1024`
+    /// - king: `k3k3`/`k9k9`/`k9k9z`/`k13k13z`/`k21k21`/`k29k29` (`k3k3` is
+    ///   the old `kingrank9`: both kings' rank normalized to the side to
+    ///   move, 3x3 = 9 buckets)
+    /// - progress: `progress2`/`progress3`/`progress4`/`progress8`/
+    ///   `progress16`/`progress32` (the old `progress8kpabs` is `progress8`
+    ///   used alone; needs `--progress-coeff`)
+    /// - router (at most one of the two, mutually exclusive): `routerkpabs<N>`
+    ///   trains a `progress8kpabs`-shaped linear KP-absolute model (random
+    ///   init, no hidden layer) with N outputs jointly with the eval net,
+    ///   treating the outputs as a softmax multi-class bucket-selection
+    ///   network (MoE-style router). `routerft<R>ft<R>` instead folds the
+    ///   router into the eval net's own Feature Transformer: the FT gains
+    ///   `R` extra per-perspective outputs, and the bucket is
+    ///   `stm_argmax * R + nstm_argmax` over the two independent `R`-way
+    ///   softmaxes (see the `nnue_feature_transformer.h`
+    ///   `TANUKI_ROUTER_ARCH_FTBYFT` doc comment on the engine side for the
+    ///   exact column layout). Which of the two implementations is used is
+    ///   determined entirely by which token appears here -- there is no
+    ///   separate `--router-arch` flag.
+    ///
+    /// Composing categories multiplies their bucket counts (e.g.
+    /// `hand64z_k9k9_progress4` = 64*81*4 = 20736 buckets); there is no upper
+    /// bound on the total (the per-bucket weight backward kernels accumulate
+    /// via `atomicAdd`, not a fixed-size register file, so they support any
+    /// bucket count). Empty string (or `none`) means a single bucket (no
+    /// LayerStack selection at all).
+    ///
+    /// A trailing `wsb` (WithSharedBucket, must be the last token) adds one
+    /// extra bucket that is always selected in addition to the position's
+    /// own bucket; at inference the two buckets' outputs are averaged (see
+    /// YaneuraOu's `NNUE_SFNN_USE_SHARED_BUCKET`,
+    /// `docs/decisions/2026-09-16-wsb-shared-bucket.md`). The GPU
+    /// forward/backward runs the selected bucket and the shared bucket
+    /// (index `total_buckets - 1`) through the L1/L2/L3 stack, averages the
+    /// two outputs, and splits the loss gradient 0.5/0.5 between them.
     #[arg(long, default_value = "progresskpabs")]
     pub(crate) bucket_mode: String,
 
@@ -1777,6 +2042,158 @@ pub(crate) struct LayerstackArgs {
     /// handmajor3 merges neither/both sides holding a rook or bishop; handmajor4 separates them.
     #[arg(long, required_if_eq("bucket_mode", "spec"))]
     pub(crate) bucket_spec: Option<shogi_features::BucketSpec>,
+
+    /// `router` only: how the router's own weights are trained. `hard-em`
+    /// (default) fits the router to an oracle target distribution built from
+    /// per-bucket errors. `backprop` skips the oracle target and instead
+    /// backpropagates the expected loss under the router's own softmax
+    /// distribution directly into its weights, the way a gating network in a
+    /// standard (LLM-style) Mixture-of-Experts is trained. `--top-k`,
+    /// `--top-k-reduction-interval`, and `--top-k-min` apply to both modes
+    /// (see `--top-k` for how the meaning differs by mode). Ignored for
+    /// other bucket modes.
+    #[arg(long, value_enum, default_value_t = RouterModeArg::HardEm)]
+    pub(crate) router_mode: RouterModeArg,
+
+    /// `router` only: Adam learning rate for the router's own training step
+    /// (independent of the main `--lr` schedule). On `--resume` /
+    /// `--router-resume`, the effective starting value has
+    /// `--router-lr-gamma` decay fast-forwarded by the number of superbatches
+    /// already completed (`start_superbatch - 1`), so the curve is the same
+    /// as an uninterrupted run at any given superbatch. Ignored for other
+    /// bucket modes.
+    #[arg(long, default_value_t = 0.01)]
+    pub(crate) router_lr: f32,
+
+    /// `router` only: multiplicative decay applied to `--router-lr`
+    /// once per superbatch (`lr *= router_lr_gamma`). `1.0` disables decay
+    /// (constant lr, matching the earlier behavior). Ignored for other
+    /// bucket modes.
+    #[arg(long, default_value_t = 1.0)]
+    pub(crate) router_lr_gamma: f32,
+
+    /// `router` only: L2 weight decay applied to the router's weight
+    /// table (`RouterKPAbsWeights::w`) during its Adam step. The dispatch bias
+    /// used by `--router-balance-mode bias-free` is not decayed. Ignored for
+    /// other bucket modes.
+    #[arg(long, default_value_t = 1.0e-5)]
+    pub(crate) router_weight_decay: f32,
+
+    /// `router` only: how the router is kept from collapsing onto a small
+    /// subset of its own buckets. `aux-loss` (default) adds the
+    /// Switch-Transformer-style auxiliary loss controlled by
+    /// `--router-balance-weight`. `bias-free` is Auxiliary-Loss-Free Load
+    /// Balancing: no auxiliary loss is used, and a per-bucket bias that only
+    /// affects which bucket is dispatched (not the softmax / gradients) is
+    /// nudged after every router step by `--router-bias-update-rate` toward
+    /// equal usage. At export time the bias is divided by the fixed number of
+    /// weights the engine sums per position (76) and added to every router
+    /// weight before quantisation, so the engine-side reader is unchanged.
+    /// With `bias-free`, `--router-balance-weight`,
+    /// `--router-balance-weight-gamma` and `--router-balance-weight-min` are
+    /// ignored. Only supported for `--bucket-mode ...routerkpabs<N>`. Ignored
+    /// for other bucket modes.
+    #[arg(long, value_enum, default_value_t = RouterBalanceModeArg::AuxLoss)]
+    pub(crate) router_balance_mode: RouterBalanceModeArg,
+
+    /// `router` only, used with `--router-balance-mode bias-free`: step size
+    /// `u` (in router-logit units) of the per-bucket dispatch bias update
+    /// `bias[k] += u * sign(1/N - usage_k)`, applied once per router step.
+    /// Larger values balance faster but make dispatch noisier. Ignored for
+    /// `--router-balance-mode aux-loss` and for other bucket modes.
+    #[arg(long, default_value_t = 0.001)]
+    pub(crate) router_bias_update_rate: f32,
+
+    /// `router` only: coefficient `λ` for the Switch-Transformer-style
+    /// load-balancing auxiliary loss (`L_balance = N * Σ_i f_i * P_i`, added to
+    /// the router's cross-entropy loss) that discourages the router from
+    /// collapsing onto a small subset of the router's own buckets (`--bucket-mode ...routerkpabs<N>`/`routerft<R>ft<R>`). `0.0`
+    /// disables it (cross-entropy only, matching the earlier behavior). On
+    /// `--resume` / `--router-resume`, the effective starting value has
+    /// `--router-balance-weight-gamma` decay (and the
+    /// `--router-balance-weight-min` clamp) fast-forwarded by the number of
+    /// superbatches already completed, matching an uninterrupted run.
+    /// Only used with `--router-balance-mode aux-loss`. Ignored for other
+    /// bucket modes.
+    #[arg(long, default_value_t = 0.01)]
+    pub(crate) router_balance_weight: f32,
+
+    /// `router` only: multiplicative decay applied to
+    /// `--router-balance-weight` once per superbatch
+    /// (`balance_weight = (balance_weight * gamma).max(router_balance_weight_min)`).
+    /// `1.0` disables decay. Typical use: start strong to avoid early expert
+    /// collapse, then taper off so cross-entropy (oracle accuracy) dominates
+    /// once the router has stabilized. Ignored for other bucket modes.
+    #[arg(long, default_value_t = 1.0)]
+    pub(crate) router_balance_weight_gamma: f32,
+
+    /// `router` only: floor for `--router-balance-weight` after
+    /// `--router-balance-weight-gamma` decay; the balance term never drops
+    /// below this value. Ignored for other bucket modes.
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) router_balance_weight_min: f32,
+
+    /// Only used when `--bucket-mode` has a router component: run the hard-EM oracle sweep (extra
+    /// forward passes per refreshed batch, one per candidate bucket) and
+    /// update the router every N batches. `1` refreshes every batch (closest
+    /// to training "jointly" with the eval net, but slowest); larger N trades
+    /// router freshness for throughput. Ignored for other bucket modes.
+    #[arg(long, default_value_t = 1)]
+    pub(crate) router_refresh_interval: usize,
+
+    /// Only used when `--bucket-mode` has a router component: of the router's own E-step candidate buckets (ranked
+    /// by error, smallest first), only the `top_k` best are used by the M
+    /// step; the meaning of "used" depends on `--router-mode`:
+    /// - `hard-em` (default `top_k=1`): the selected buckets are weighted by
+    ///   `softmax(-error)` to form the router's soft training target (`1`
+    ///   reduces to the previous one-hot hard-EM oracle; the router's own bucket count
+    ///   gives the classic Jacobs & Jordan 1991 soft-EM responsibility over
+    ///   every bucket).
+    /// - `backprop`: softmax is restricted to the selected buckets (mirroring
+    ///   real top-k MoE routing, e.g. Switch Transformer's top-1 or Mixtral's
+    ///   top-2); only those buckets' logits receive gradient this step.
+    ///   `top_k=1` collapses the softmax to a single point and the gradient
+    ///   is identically zero, so training stalls — use `top_k >= 2` (see
+    ///   `--top-k-min` if annealing `--top-k` down over the run).
+    ///
+    /// Inference in YaneuraOu always picks a single bucket via argmax
+    /// regardless of this setting — Top-K/soft routing only slows down
+    /// search with no benefit there, so it stays a training-only technique.
+    /// Must be in `[1, router_n]` (the router's own bucket count). On `--resume` / `--router-resume`,
+    /// the effective starting value has `--top-k-reduction-interval`
+    /// annealing fast-forwarded by the number of superbatches already
+    /// completed, matching an uninterrupted run. Ignored for other bucket
+    /// modes.
+    #[arg(long, default_value_t = 1)]
+    pub(crate) top_k: usize,
+
+    /// `router` only: superbatch interval at which `--top-k` is annealed
+    /// down by 1 (`1 superbatch ごとに top_k -= 1` when `1`, `every N
+    /// superbatches` when `N`). Applied at the end of each superbatch,
+    /// alongside `--router-lr-gamma` / `--router-balance-weight-gamma`
+    /// decay; never lowers `top_k` below `--top-k-min`. `0` (default)
+    /// disables the anneal, keeping `--top-k` constant for the whole run
+    /// (previous behavior). Ignored for other bucket modes.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) top_k_reduction_interval: usize,
+
+    /// `router` only: floor for `--top-k` when annealed by
+    /// `--top-k-reduction-interval`. `1` (default) matches the previous
+    /// behavior (anneal all the way down to hard-EM one-hot / a single
+    /// selected bucket). `--router-mode backprop` needs `top_k >= 2` to get
+    /// a nonzero gradient (see `--top-k`), so set this to `2` or higher when
+    /// annealing in that mode. Must be in `[1, --top-k]`. Ignored for other
+    /// bucket modes.
+    #[arg(long, default_value_t = 1)]
+    pub(crate) top_k_min: usize,
+
+    /// `router` only: resume the router's weights + Adam optimizer state
+    /// from a `{net_id}-{sb}.router.ckpt` sidecar file written by a previous
+    /// `router` run (independent of `--resume`, which only restores the
+    /// main eval net). Omit to start the router from a fresh random
+    /// initialization even when `--resume` is also given.
+    #[arg(long)]
+    pub(crate) router_resume: Option<PathBuf>,
 
     /// Output dimension of the FT (feature transformer) per perspective. Must be
     /// a positive multiple of 128. The default value keeps the network
@@ -1935,6 +2352,12 @@ impl LayerstackArgs {
     /// has a fixed bucket layout, the progress modes use [`DEFAULT_NUM_BUCKETS`].
     /// An unknown `--bucket-mode` falls back to the progress default; it is
     /// rejected separately by bucket-mode validation.
+    /// `--num-buckets` が明示されたか。複合 bucket mode は bucket 数を token 列から決めるため、
+    /// 併用は受け付けない。
+    pub(crate) fn num_buckets_explicit(&self) -> bool {
+        self.num_buckets_arg.is_some()
+    }
+
     pub(crate) fn num_buckets(&self) -> usize {
         self.num_buckets_arg.unwrap_or_else(|| {
             if self.bucket_mode == "spec"
@@ -1945,6 +2368,10 @@ impl LayerstackArgs {
             match nnue_train::dataloader::BucketMode::parse(&self.bucket_mode) {
                 Some((nnue_train::dataloader::BucketMode::KingRank9, _)) => {
                     shogi_features::KINGRANK9_NUM_BUCKETS
+                }
+                // 複合 bucket は token 列が総 bucket 数 (wsb の共有バケット込み) を決める。
+                Some((nnue_train::dataloader::BucketMode::Composite(mode), _)) => {
+                    mode.total_buckets() as usize
                 }
                 _ => DEFAULT_NUM_BUCKETS,
             }

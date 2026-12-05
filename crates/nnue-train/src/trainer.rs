@@ -31,6 +31,11 @@
 //! index 駆動 (`StepLR` は `(sb-1)/step` を使う) なので `start_superbatch` を
 //! 渡せば lr が自動で正しい値に戻る。weight + optimizer state の復元自体は
 //! backend 側で別途行う必要がある (`bins/nnue_train --resume` 経路)。
+//! `bucket_mode = router` の `--router-lr` / `--router-balance-weight` /
+//! `--top-k` は反対に **iterative** な (状態を持ち越す) decay/anneal な
+//! ため、この対称性を保つには [`router_state_at_start`] で
+//! `start_superbatch - 1` 回分を fast-forward してから初期値にする必要が
+//! ある (`run()` が内部で行う)。
 //!
 //! ## per-position output bucket
 //!
@@ -60,9 +65,12 @@ use serde::{Deserialize, Serialize};
 use shogi_features::FeatureSetSpec;
 #[cfg(test)]
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
+use shogi_features::router_ftbyft::RouterArch;
+use shogi_features::router_kpabs::{RouterAdamState, RouterBalance, RouterBalanceMode, RouterMode};
 
 use crate::dataloader::{Batch, BucketMode, BucketedPrefetchedLoader, DualLabelMode, ScoreSource};
 use crate::experiment::{ExperimentLogger, format_utc_iso, now_epoch_secs};
+use crate::router_runtime::RouterRuntime;
 use crate::schedule::{LrScheduler, WdlScheduler};
 use crate::wdl_jitter::WdlJitter;
 use gpu_kernels::pointwise::wdl_jitter::WdlBlend;
@@ -294,6 +302,16 @@ impl<'a> CheckpointProducer<'a> {
 pub trait TrainerBackend {
     /// Number of optimizer steps already applied, including steps restored by resume.
     fn completed_steps(&self) -> u64;
+    /// 次の `train_step`/`validate_step` 呼出で使う、各行の共有バケット (`wsb`)
+    /// の実際の重み配列index (`batch.n_positions` 個、`0..num_buckets-1`) を
+    /// セットする。`--bucket-mode` に `wsb` が無いbackendや、`wsb` はあっても
+    /// このbackendがまだ対応していない場合は default 実装 (no-op) のままでよい。
+    ///
+    /// caller (本 crate の [`run`] / `validation.rs`) は `bucket_mode.shared_bucket`
+    /// が `true` のときだけ、`train_step`/`validate_step` の直前に毎回呼ぶ契約
+    /// (dataloader が返す `shared_buckets`、`dataloader::shared_bucket_board` 由来、
+    /// をそのまま渡す)。
+    fn set_shared_bucket_idx(&mut self, _shared_bucket_idx: &[i32]) {}
 
     /// 1 batch 分 (forward → loss kernel → backward → optimizer step) を実行し、
     /// batch 全体で累積した二乗誤差 (`Σ err²`、まだ position 数で割っていない値)
@@ -346,6 +364,32 @@ pub trait TrainerBackend {
         loss: LossKind,
     ) -> io::Result<ValidationStepOutput>;
 
+    /// [`Self::validate_step`] の亜種。router bucket mode の E-step
+    /// (`--num-buckets` 通り同じ `batch` を bucket だけ変えて forward する
+    /// sweep) で、**直前の呼び出しが同じ `batch` に対する [`Self::validate_step`]
+    /// (または本メソッド) だった場合にのみ**使ってよい。
+    ///
+    /// FT forward (sparse な特徴量埋め込みの読み出し、bucket sweep の中で
+    /// 最も計算・転送コストが大きい段) は元々 bucket に依存しない値なので、
+    /// 対応する backend はこれを再計算せず前回の結果を使い回せる (`GpuTrainer`
+    /// が [`crate::trainer::TrainerBackend`] を実装する具体的な GPU backend
+    /// でこの最適化を行う)。デフォルト実装は [`Self::validate_step`] へそのまま
+    /// 委譲するので、対応しない backend でも常に正しい結果が返る (性能上の
+    /// 最適化が効かないだけ)。
+    ///
+    /// 呼び出し側 ([`run`] の router E-step) の契約:
+    /// `batch`/`wdl_lambda`/`loss` は直前の [`Self::validate_step`] 呼出しと
+    /// 同一でなければならない (`bucket_idx` だけが変わってよい)。
+    fn validate_step_reuse_ft(
+        &mut self,
+        batch: &Batch,
+        bucket_idx: &[i32],
+        wdl_lambda: f32,
+        loss: LossKind,
+    ) -> io::Result<ValidationStepOutput> {
+        self.validate_step(batch, bucket_idx, wdl_lambda, loss)
+    }
+
     /// 現在の weight を量子化 NNUE binary として `path` に書き出す (推論用
     /// artifact、`nnue-format` の `save_quantised` 相当を backend 内で実行する)。
     fn save_checkpoint(
@@ -394,6 +438,61 @@ pub trait TrainerBackend {
     fn read_fp16_clamp_count(&mut self) -> io::Result<(u64, u64)> {
         Ok((0, 0))
     }
+
+    /// `--bucket-mode router` の GPU-resident 学習 (M step、`--router-mode
+    /// hard-EM`)。対応 backend ([`--gpu` build かつ `cuda-oxide` backend])
+    /// は router の forward/backward/Adam を GPU 上で行い `Some(stats)` を
+    /// 返す。CPU-only backend や GPU-resident router state 未初期化の
+    /// backend は既定で `None` を返し、caller ([`run`]) はそれを見て
+    /// `shogi_features::router_kpabs::RouterKPAbs::train_oracle_batch`
+    /// (CPU) に fall back する。
+    ///
+    /// `adam` は初回呼出時の GPU-resident state 初期化にのみ読む
+    /// (resume 済の Adam moment を引き継ぐため)。以後は device 側で
+    /// 状態を持ち回すので毎呼出では変更されない —
+    /// [`Self::router_sync_to_host`] を呼んだときだけ最新値に更新される。
+    /// 引数のそれ以外の意味は `RouterKPAbs::train_oracle_batch` と同じ。
+    fn router_train_oracle_batch(
+        &mut self,
+        _indices_batch: &[Vec<u32>],
+        _oracle_targets: &[Vec<f64>],
+        _adam: &RouterAdamState,
+        _lr: f64,
+        _weight_decay: f64,
+        _balance: RouterBalance,
+    ) -> io::Result<Option<shogi_features::router_kpabs::RouterTrainStats>> {
+        Ok(None)
+    }
+
+    /// [`Self::router_train_oracle_batch`] の `--router-mode backprop` 版
+    /// (`RouterKPAbs::train_backprop_batch` の GPU-resident 版)。
+    fn router_train_backprop_batch(
+        &mut self,
+        _indices_batch: &[Vec<u32>],
+        _errs_batch: &[Vec<f64>],
+        _adam: &RouterAdamState,
+        _lr: f64,
+        _weight_decay: f64,
+        _balance: RouterBalance,
+        _top_k: usize,
+    ) -> io::Result<Option<shogi_features::router_kpabs::RouterTrainStats>> {
+        Ok(None)
+    }
+
+    /// GPU-resident router state (重み / Adam moment / step 数) を
+    /// process-global `RouterKPAbs` (dataloader の bucket 割当が読む) と、
+    /// 呼び出し側が保持する `adam` (checkpoint 保存に使う) へ同期する。
+    /// [`Self::router_train_oracle_batch`] / [`Self::router_train_backprop_batch`]
+    /// が一度でも `Some` を返した backend は、caller が checkpoint 保存直前に
+    /// 必ず呼ぶ (`run()` が sb 末で自動的に行う)。既定は no-op (CPU-only
+    /// backend、`RouterKPAbs::train_oracle_batch`/`train_backprop_batch` が
+    /// process-global と `adam` を直接更新するので同期不要)。
+    fn router_sync_to_host(
+        &mut self,
+        _adam: &mut shogi_features::router_kpabs::RouterAdamState,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 // =============================================================================
@@ -412,6 +511,165 @@ pub enum OutputFormat {
 
 /// 1 回の [`run`] に渡す training hyper-parameter 一式。
 ///
+/// `bucket_mode` にrouter成分 (`routerkpabs<N>`/`routerft<R>ft<R>`) がある
+/// ときの hard-EM router 学習パラメータ (`bins/nnue_train --router-*` CLI 由来)。
+///
+/// `run()` は `bucket_mode.router` が `Some` のときだけこれを参照する。
+/// `router_kpabs::RouterKPAbs` は呼び出し前に `init_random` / `init_with_weights`
+/// 済であること (`run()` はランダム初期化しない — resume との対称性のため
+/// 初期化は呼び出し側の責務)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouterTrainingConfig {
+    /// `--router-arch`。`Kpabs` (default) では本 struct の意味・挙動は
+    /// `--router-arch` 追加前と完全に同じ。`FtByFt` では M step が
+    /// [`shogi_features::router_ftbyft::RouterFtByFt`] (評価net本体の FT と
+    /// 同じ sparse 入力上の別の重み行列) を使う。`balance_weight` /
+    /// [`RouterMode::Backprop`] は現状 `FtByFt` では未サポート (`run()` が
+    /// 検証、`docs/decisions/router-ft-by-ft.md` 参照) — `HardEm` のみ対応。
+    pub arch: RouterArch,
+    /// router Adam の learning rate (`--router-lr`)。`RouterKPAbsWeights` は
+    /// `progress.bin` と同じ f64 精度で持つため、この学習率も f64。
+    pub lr: f64,
+    /// router weight (`RouterKPAbsWeights::w`、bias は無い) への L2 weight
+    /// decay (`--router-weight-decay`)。
+    pub weight_decay: f64,
+    /// 負荷分散補助損失の係数 `λ` (`--router-balance-weight`)。Switch
+    /// Transformer (Fedus et al. 2021) と同じ形の補助損失
+    /// (`L_balance = N · Σ_i f_i · P_i`) を cross entropy に足して router を
+    /// 学習する。`0.0` で無効化 (cross entropy のみ、expert collapse の
+    /// リスクあり)。詳細は [`shogi_features::router_kpabs::RouterKPAbsWeights::train_oracle_batch`]
+    /// のドキュメントを参照。
+    pub balance_weight: f64,
+    /// 負荷分散の方式 (`--router-balance-mode`)。[`RouterBalanceMode::AuxLoss`]
+    /// (既定) は `balance_weight` の補助損失、[`RouterBalanceMode::BiasFree`] は
+    /// 補助損失を使わず bucket ごとの dispatch 用 bias を更新する
+    /// (Auxiliary-Loss-Free Load Balancing)。`BiasFree` では `balance_weight` /
+    /// `balance_weight_gamma` / `balance_weight_min` は無視される。bias は
+    /// export 時に推論側の重みへ畳み込まれる
+    /// ([`shogi_features::router_kpabs::RouterKPAbsWeights::weights_with_folded_bias`])。
+    pub balance_mode: RouterBalanceMode,
+    /// [`RouterBalanceMode::BiasFree`] の bias 更新幅 `u` (`--router-bias-update-rate`)。
+    /// 1 step ごとに `bias[k] += u * sign(1/N - f_k)` を適用する。
+    /// `AuxLoss` では未使用。
+    pub bias_update_rate: f64,
+    /// router の M step の切替 (`--router-mode`)。[`RouterMode::HardEm`]
+    /// (既定) は oracle ターゲット EM 手続き、[`RouterMode::Backprop`] は
+    /// oracle ターゲットを経由しない通常の誤差逆伝播。`top_k` /
+    /// `top_k_reduction_interval` / `top_k_min` はどちらのモードでも使う
+    /// (詳細は [`shogi_features::router_kpabs`] モジュール doc、および
+    /// `top_k` フィールドの doc を参照)。
+    pub mode: RouterMode,
+    /// hard-EM oracle refresh を何 batch ごとに行うか (`--router-refresh-interval`)。
+    /// `1` で毎 batch (評価関数と "一緒に" 学習する度合いが最大、その分 forward
+    /// を batch あたり 9 回余計に (bucket 数分) 実行するので低速)。`N > 1` で
+    /// `batch_idx % N == 0` の batch でのみ oracle sweep + router 更新を行い、
+    /// それ以外の batch は直前の router 出力をそのまま bucket 割当に使う
+    /// (dataloader は毎 batch 独立に `RouterKPAbs::bucket_board` を呼ぶため、
+    /// router 更新頻度を落としても bucket 割当自体は常に最新の重みを使う)。
+    pub refresh_interval: usize,
+    /// `lr` の superbatch ごとの減衰率 (`--router-lr-gamma`)。1 superbatch
+    /// 終える度に `lr *= lr_gamma` する (`1.0` で減衰無し、従来動作)。
+    pub lr_gamma: f64,
+    /// `balance_weight` の superbatch ごとの減衰率 (`--router-balance-weight-gamma`)。
+    /// 1 superbatch 終える度に `balance_weight *= balance_weight_gamma` する
+    /// (`1.0` で減衰無し)。学習序盤は expert collapse を防ぐために強めに、
+    /// 終盤は cross entropy (oracle 予測精度) を優先させたい場合に `< 1.0` を
+    /// 指定する。
+    pub balance_weight_gamma: f64,
+    /// `balance_weight` の下限 (`--router-balance-weight-min`)。減衰させても
+    /// これを下回らない (`balance_weight_gamma < 1.0` で完全に 0 まで落として
+    /// しまうのを防ぐ安全弁)。
+    pub balance_weight_min: f64,
+    /// `--router-mode` 共通 (`hard-EM` / `backprop` どちらでも使う): E step で
+    /// 求めた N 個 (N = `TrainingConfig::num_buckets`) の bucket 誤差のうち、
+    /// 誤差が小さい方から `top_k` 個だけを M step の対象にする Top-K 選択。
+    /// - [`RouterMode::HardEm`]: 選ばれた `top_k` 個を `softmax(-err)` で重み
+    ///   付けした分布を router の教師信号にする
+    ///   (`shogi_features::router_kpabs::oracle_targets_from_errors`)。`1`
+    ///   (既定) で従来の hard-EM (one-hot)、`num_buckets` で古典的な soft-EM
+    ///   (Jacobs & Jordan 1991 の responsibility)、その中間で Top-K Hard
+    ///   Routing。
+    /// - [`RouterMode::Backprop`]: 選ばれた `top_k` 個に softmax を制限した
+    ///   router 自身の分布 `Q` の下での期待損失を router の重みについて直接
+    ///   backprop する (`shogi_features::router_kpabs::RouterKPAbsWeights::train_backprop_batch`、
+    ///   実際の LLM MoE で使われる Top-K routing と同じ考え方)。`top_k = 1`
+    ///   は softmax の支持集合が 1 点に固定され勾配が恒等的に 0 になる
+    ///   (学習が完全に止まる) ため、`backprop` では `top_k >= 2` が必要
+    ///   ── `top_k_reduction_interval` で anneal する場合は `top_k_min` を
+    ///   `2` 以上にしておくこと。
+    ///
+    /// `[1, num_buckets]` の範囲でなければならない (`run()` が検証する)。
+    pub top_k: usize,
+    /// `top_k` の superbatch ごとの減衰間隔 (`--top-k-reduction-interval`、
+    /// `hard-EM` / `backprop` 共通)。`N` superbatch 終える度に `top_k -= 1`
+    /// する (`1` の場合は毎 superbatch、`lr_gamma` / `balance_weight_gamma` と
+    /// 同じタイミングで適用する)。`top_k` は `top_k_min` を下回らない。`0`
+    /// (既定) で無効化 (`--top-k` を最後まで一定に保つ、従来動作)。
+    pub top_k_reduction_interval: usize,
+    /// `top_k` を anneal (`top_k_reduction_interval`) させるときの下限
+    /// (`--top-k-min`)。既定は `1` (`--top-k-reduction-interval` を使わない
+    /// 従来動作と同じ)。[`RouterMode::Backprop`] で `top_k_reduction_interval`
+    /// を使う場合、`top_k` が `1` まで落ちると勾配が恒等的に 0 になり学習が
+    /// 止まってしまう (`top_k` の doc 参照) ため、`2` 以上を指定すること。
+    /// `[1, top_k]` の範囲でなければならない (`run()` が検証する)。
+    pub top_k_min: usize,
+    /// router自身のバケット数 (kpabsならN、ft-by-ftならR*R)。`bucket_mode`が
+    /// hand/king/progressと複合されている場合、`TrainingConfig::num_buckets`
+    /// (合成後の総バケット数) とは異なる — この値は router の重み行列
+    /// (`RouterKPAbsWeights`/`RouterFtByFtWeights`) 自体の列数、および
+    /// oracle sweep で router の候補を振る幅 (= 「router を最後に合成する」
+    /// の「最後」の桁の基数) を表す。`bucket_mode`にrouter成分が無いときは
+    /// このconfig自体が`None`なので参照されない。
+    pub router_n: usize,
+}
+
+impl RouterTrainingConfig {
+    /// 現在の `balance_weight` の実効値 (decay 済) から、kpabs router の
+    /// 学習関数へ渡す [`RouterBalance`] を作る。
+    pub(crate) fn kpabs_balance(&self, current_balance_weight: f64) -> RouterBalance {
+        match self.balance_mode {
+            RouterBalanceMode::AuxLoss => RouterBalance::AuxLoss {
+                weight: current_balance_weight,
+            },
+            RouterBalanceMode::BiasFree => RouterBalance::BiasFree {
+                update_rate: self.bias_update_rate,
+            },
+        }
+    }
+}
+
+/// `rc` (CLI で指定された router の base 値) から、`start_superbatch` の直前
+/// までに **既に完了しているはずの** `start_superbatch - 1` superbatch 分の
+/// decay/anneal を fast-forward した実効値 `(lr, balance_weight, top_k)` を返す。
+///
+/// `run()` 内の per-superbatch decay ループ (`current_router_lr *= rc.lr_gamma`
+/// 等) と同じ更新式を `start_superbatch - 1` 回繰り返して求める (継続 run と
+/// resume run とで同じ superbatch 番号なら同じ値になるようにするため)。
+/// `start_superbatch <= 1` (resume なし、または `--start-superbatch 1`) の
+/// ときは fast-forward 0 回、つまり `rc` の base 値をそのまま返す (従来動作)。
+pub(crate) fn router_state_at_start(
+    rc: &RouterTrainingConfig,
+    start_superbatch: usize,
+) -> (f64, f64, usize) {
+    let elapsed = start_superbatch.saturating_sub(1);
+
+    let lr = rc.lr * rc.lr_gamma.powi(elapsed as i32);
+
+    let mut balance_weight = rc.balance_weight;
+    for _ in 0..elapsed {
+        balance_weight = (balance_weight * rc.balance_weight_gamma).max(rc.balance_weight_min);
+    }
+
+    let top_k = if rc.top_k_reduction_interval > 0 {
+        let reductions = elapsed / rc.top_k_reduction_interval;
+        rc.top_k.saturating_sub(reductions).max(rc.top_k_min)
+    } else {
+        rc.top_k
+    };
+
+    (lr, balance_weight, top_k)
+}
+
 /// LayerStack (bucket-aware) / Simple (bucket-less) どちらの backend で学習する
 /// にも要る subset。bucket 数 N は [`TrainingConfig::num_buckets`] で持つ (既定 8、
 /// LayerStack `--num-buckets` 由来)。learning rate / WDL schedule は別に
@@ -522,6 +780,10 @@ pub struct TrainingConfig {
     /// histogram に対して計算する。`false` では histogram を確保せず worker の
     /// ホットパスに計装コードを通さない (feature-set 非依存、threat off でも動く)。
     pub monitor_active_features: bool,
+    /// `bucket_mode == Router` のときの hard-EM router 学習設定。`Some`
+    /// でなければならない (`run()` が bucket_mode を見て検証する)。他の
+    /// bucket mode では無視される (`None` を渡すのが自然)。
+    pub router: Option<RouterTrainingConfig>,
 }
 
 impl TrainingConfig {
@@ -819,6 +1081,22 @@ where
     M: Copy + Into<BucketMode>,
 {
     cfg.validate()?;
+    let resolved_bucket_mode: BucketMode = (*bucket_mode).into();
+    let mut router = RouterRuntime::new(
+        resolved_bucket_mode.composite(),
+        cfg.router,
+        cfg.start_superbatch,
+    )?;
+    if resolved_bucket_mode.composite().is_some()
+        && (prepared.is_some()
+            || cfg.sampling.keep_bucket.is_some()
+            || cfg.sampling.bucket_keep_rates.is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bucket-based sampling is not supported with a composite --bucket-mode",
+        ));
+    }
     if let Some(bucket) = &prepared
         && Some(&bucket.definition) != cfg.sampling.keep_bucket.as_ref()
     {
@@ -1251,6 +1529,23 @@ where
             for (total, count) in teacher_counts.iter_mut().zip(&batch.teacher_counts) {
                 *total += count;
             }
+            // wsb: 共有バケット index は、この batch に対する最初の forward (router の
+            // E-step の `validate_step*` を含む) より前にセットする。
+            if !batch.shared_bucket_idx.is_empty() {
+                backend.set_shared_bucket_idx(&batch.shared_bucket_idx);
+            }
+            // router: bucket 割当は dataloader が毎 batch 最新の重みで引く。ここでは router
+            // 自身をこの batch の現在の評価 net に対する誤差で更新する。
+            if let Some(router) = router.as_mut() {
+                router.train_batch(
+                    backend,
+                    &batch,
+                    &buckets,
+                    wdl.lambda as f32,
+                    cfg.loss,
+                    batch_idx,
+                )?;
+            }
 
             let loss = backend.train_step(&batch, &buckets, lr, wdl, cfg.loss)?;
             // 直前 batch を recycle: その H2D は今 `train_step` 呼出内の event sync で
@@ -1433,6 +1728,10 @@ where
             );
         }
 
+        if let Some(router) = router.as_ref() {
+            router.log_superbatch(sb);
+        }
+
         if cfg.monitor_fp16_clamps {
             // dft FP16 書き込みで `±65504` cap が当たった要素数 (累積) と処理要素数
             // (累積) を device から読み、当 sb の delta + ratio を出す。`--ft-fp16-out`
@@ -1535,6 +1834,11 @@ where
             if let Some(keep) = cfg.keep_raw_checkpoints {
                 prune_old_raw_checkpoints(&cfg.output_dir, &cfg.net_id, keep);
             }
+
+            // router の重み + Adam state は main net の raw checkpoint とは別の sidecar に保存する。
+            if let Some(router) = router.as_mut() {
+                router.save_checkpoint(backend, &cfg.output_dir, &cfg.net_id, sb)?;
+            }
         }
 
         // superbatch の処理 (checkpoint 保存を含む) をすべて終えてから
@@ -1549,11 +1853,19 @@ where
                 validation.map(|r| r.mean_loss),
                 validation.map(|r| r.accuracy),
             );
+            if let Some(router) = router.as_ref() {
+                router.record_history(log, sb);
+            }
             if saved {
                 log.note_checkpoint(format!("{}-{}.bin", cfg.net_id, sb));
                 log.note_checkpoint(format!("{}-{}.ckpt", cfg.net_id, sb));
             }
             write_experiment_log(log);
+        }
+
+        // router: 1 superbatch 終える度に lr / balance_weight を減衰し、top_k を anneal する。
+        if let Some(router) = router.as_mut() {
+            router.end_superbatch(sb - cfg.start_superbatch + 1);
         }
 
         if sb == effective_target {
@@ -1753,6 +2065,30 @@ fn prune_old_raw_checkpoints(output_dir: &Path, net_id: &str, keep: usize) {
 }
 
 /// 秒数を `1h23m45s` / `12m05s` / `42s` 形式に整形する (`??` if not finite)。
+/// `router` hard-EM oracle sweep 用のスケール抽出。loss kernel が実際に
+/// 使う変換 (`Sigmoid` の `scale`、`Wrm` の `in_scaling`/`target_scaling`) を
+/// 流用して `net_output` / `score` を `[0, 1]` の勝率らしき値に写像し、9 通りの
+/// bucket 間で誤差を比較可能にする。学習本体の loss とビット一致させる必要は
+/// なく、**bucket の相対順位が概ね合っていれば十分**な router 教師信号として
+/// 使うだけ (`Wrm` の完全な in_offset/target_offset シフトは簡略化のため省略)。
+pub(crate) fn oracle_pred_scale(loss: LossKind) -> f32 {
+    match loss {
+        LossKind::Sigmoid { scale } => scale,
+        LossKind::Wrm { in_scaling, .. } => 1.0 / in_scaling.max(1e-6),
+    }
+}
+
+pub(crate) fn oracle_target_scale(loss: LossKind) -> f32 {
+    match loss {
+        LossKind::Sigmoid { scale } => scale,
+        LossKind::Wrm { target_scaling, .. } => 1.0 / target_scaling.max(1e-6),
+    }
+}
+
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
 fn format_hms(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "??".to_string();
@@ -2023,6 +2359,7 @@ mod tests {
             num_buckets: 9,
             monitor_fp16_clamps: false,
             monitor_active_features: false,
+            router: None,
         }
     }
 
@@ -3807,6 +4144,73 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    fn sample_router_cfg() -> RouterTrainingConfig {
+        RouterTrainingConfig {
+            arch: RouterArch::Kpabs,
+            lr: 1.0,
+            weight_decay: 0.0,
+            balance_weight: 1.0,
+            balance_mode: RouterBalanceMode::AuxLoss,
+            bias_update_rate: 0.001,
+            mode: RouterMode::HardEm,
+            refresh_interval: 1,
+            lr_gamma: 0.5,
+            balance_weight_gamma: 0.5,
+            balance_weight_min: 0.1,
+            top_k: 5,
+            top_k_reduction_interval: 2,
+            top_k_min: 2,
+            router_n: 9,
+        }
+    }
+
+    #[test]
+    fn router_state_at_start_is_noop_for_a_fresh_run() {
+        let rc = sample_router_cfg();
+        // start_superbatch == 1 (no resume): base 値がそのまま返る (従来動作)。
+        assert_eq!(
+            router_state_at_start(&rc, 1),
+            (rc.lr, rc.balance_weight, rc.top_k)
+        );
+    }
+
+    #[test]
+    fn router_state_at_start_fast_forwards_lr_and_balance_weight_decay() {
+        let rc = sample_router_cfg();
+        // start_superbatch = 4 => 3 superbatch 分の decay が既に起きている前提。
+        let (lr, balance_weight, _top_k) = router_state_at_start(&rc, 4);
+        assert!((lr - rc.lr * rc.lr_gamma.powi(3)).abs() < 1e-12);
+        // balance_weight: 1.0 -> 0.5 -> 0.25 -> max(0.125, 0.1) = 0.125.
+        assert!((balance_weight - 0.125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn router_state_at_start_clamps_balance_weight_to_the_configured_min() {
+        let rc = sample_router_cfg();
+        // 十分大きい start_superbatch なら balance_weight は min に張り付く。
+        let (_lr, balance_weight, _top_k) = router_state_at_start(&rc, 100);
+        assert!((balance_weight - rc.balance_weight_min).abs() < 1e-12);
+    }
+
+    #[test]
+    fn router_state_at_start_fast_forwards_top_k_annealing() {
+        let rc = sample_router_cfg();
+        // top_k_reduction_interval=2, top_k=5, top_k_min=2:
+        // elapsed=0 (start=1) -> 5, elapsed=2 (start=3) -> 4, elapsed=4 (start=5) -> 3,
+        // elapsed=100 (start=101) -> clamped to top_k_min=2.
+        assert_eq!(router_state_at_start(&rc, 1).2, 5);
+        assert_eq!(router_state_at_start(&rc, 3).2, 4);
+        assert_eq!(router_state_at_start(&rc, 5).2, 3);
+        assert_eq!(router_state_at_start(&rc, 101).2, 2);
+    }
+
+    #[test]
+    fn router_state_at_start_leaves_top_k_untouched_when_annealing_disabled() {
+        let mut rc = sample_router_cfg();
+        rc.top_k_reduction_interval = 0;
+        assert_eq!(router_state_at_start(&rc, 50).2, rc.top_k);
     }
 
     #[test]

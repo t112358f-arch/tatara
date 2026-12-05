@@ -390,6 +390,59 @@ impl Drop for SimpleGpuTrainer {
 }
 
 impl SimpleGpuTrainer {
+    /// `trainer_backend_impl!` マクロの `save_checkpoint` から呼ばれる。
+    /// Simple アーキに LayerStack bucket の概念は無いので既定値を返す (export は無視する)。
+    fn save_bucket_mode(&self) -> nnue_train::dataloader::BucketMode {
+        nnue_train::dataloader::BucketMode::default()
+    }
+
+    /// `--bucket-mode` の `wsb` (WithSharedBucket) は LayerStack アーキ
+    /// (`GpuTrainer`) 専用 (`--arch simple` には bucket 指定が無いので
+    /// `wsb` を指定しようがない)。そのため `SimpleGpuTrainer` は
+    /// `trainer_backend_impl!` マクロが要求するこの hook をトレイト既定と
+    /// 同じ no-op stub で満たすだけでよい。
+    fn set_shared_bucket_idx(&mut self, _shared_bucket_idx: &[i32]) {}
+
+    /// `--bucket-mode` の router 成分 (`routerkpabs<N>`/`routerft<R>ft<R>`) は
+    /// LayerStack アーキ (`GpuTrainer`) 専用 (`--arch simple` では CLI 側で
+    /// 拒否される)。そのため `SimpleGpuTrainer` は
+    /// `trainer_backend_impl!` マクロが要求する router GPU hook 3 種を
+    /// トレイト既定 (`None`/no-op) と同じ stub で満たすだけでよい。
+    fn router_train_oracle_batch_gpu(
+        &mut self,
+        _indices_batch: &[Vec<u32>],
+        _oracle_targets: &[Vec<f64>],
+        _adam: &shogi_features::router_kpabs::RouterAdamState,
+        _lr: f64,
+        _weight_decay: f64,
+        _balance: shogi_features::router_kpabs::RouterBalance,
+    ) -> Result<Option<shogi_features::router_kpabs::RouterTrainStats>, Box<dyn std::error::Error>>
+    {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn router_train_backprop_batch_gpu(
+        &mut self,
+        _indices_batch: &[Vec<u32>],
+        _errs_batch: &[Vec<f64>],
+        _adam: &shogi_features::router_kpabs::RouterAdamState,
+        _lr: f64,
+        _weight_decay: f64,
+        _balance: shogi_features::router_kpabs::RouterBalance,
+        _top_k: usize,
+    ) -> Result<Option<shogi_features::router_kpabs::RouterTrainStats>, Box<dyn std::error::Error>>
+    {
+        Ok(None)
+    }
+
+    fn router_sync_to_host_gpu(
+        &mut self,
+        _adam: &mut shogi_features::router_kpabs::RouterAdamState,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(())
+    }
+
     /// 数値精度と optimizer state の形式は [`PrecisionFlags`] で指定する。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(

@@ -70,6 +70,10 @@ fn validate_mode_args(
             }
             Ok(None)
         }
+        BucketMode::Composite(_) => Err(
+            "eval_sfen does not support composite --bucket-mode tokens (hand/king/progress/router/wsb)"
+                .into(),
+        ),
         BucketMode::KingRank9 => {
             if stored_num_buckets != KINGRANK9_NUM_BUCKETS {
                 return Err(format!(

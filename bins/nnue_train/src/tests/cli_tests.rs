@@ -135,7 +135,7 @@ use nnue_format::{ArchKind, SimpleActivation};
 use crate::cli::*;
 use crate::training::{
     per_group_optim_flags, reject_simple_unsupported_flags, require_simple_win_rate_model,
-    simple_fv_scale_warning, validate_bucket_mode, validate_output_format,
+    simple_fv_scale_warning, validate_bucket_mode, validate_output_format, validate_router_top_k,
 };
 
 use clap::CommandFactory;
@@ -1388,6 +1388,123 @@ fn progresskpabsq16_bucket_mode_shares_progress_bucket_range() {
 }
 
 #[test]
+fn wsb_bucket_mode_is_accepted() {
+    // `wsb` (WithSharedBucket) はGPU forward/backwardで「選択バケット + 共有
+    // バケットの平均」を計算する (docs/decisions/2026-09-16-wsb-shared-bucket.md)。
+    let args = layerstack_args(&["--bucket-mode", "k3k3_wsb"]);
+    let mode = validate_bucket_mode(&args)
+        .expect("wsb should be accepted")
+        .composite()
+        .expect("k3k3_wsb is a composite bucket mode");
+    assert!(mode.shared_bucket);
+    assert_eq!(mode.total_buckets(), 9 + 1);
+}
+
+#[test]
+fn router_mode_defaults_to_hard_em_and_parses_backprop() {
+    let default_args = layerstack_args(&["--bucket-mode", "router"]);
+    assert_eq!(default_args.router_mode, RouterModeArg::HardEm);
+    // `--top-k` / `--top-k-min` は既定でどちらも `1` (従来動作)。
+    assert_eq!(default_args.top_k, 1);
+    assert_eq!(default_args.top_k_min, 1);
+
+    let backprop_args = layerstack_args(&[
+        "--bucket-mode",
+        "router",
+        "--router-mode",
+        "backprop",
+        "--top-k",
+        "3",
+        "--top-k-reduction-interval",
+        "5",
+        "--top-k-min",
+        "2",
+    ]);
+    assert_eq!(backprop_args.router_mode, RouterModeArg::Backprop);
+    assert_eq!(backprop_args.top_k, 3);
+    assert_eq!(backprop_args.top_k_reduction_interval, 5);
+    assert_eq!(backprop_args.top_k_min, 2);
+
+    let hard_em_args = layerstack_args(&["--bucket-mode", "router", "--router-mode", "hard-em"]);
+    assert_eq!(hard_em_args.router_mode, RouterModeArg::HardEm);
+}
+
+#[test]
+fn router_mode_converts_to_shogi_features_router_mode() {
+    assert_eq!(
+        shogi_features::router_kpabs::RouterMode::from(RouterModeArg::HardEm),
+        shogi_features::router_kpabs::RouterMode::HardEm,
+    );
+    assert_eq!(
+        shogi_features::router_kpabs::RouterMode::from(RouterModeArg::Backprop),
+        shogi_features::router_kpabs::RouterMode::Backprop,
+    );
+}
+
+#[test]
+fn router_balance_mode_defaults_to_aux_loss_and_parses_bias_free() {
+    let default_args = layerstack_args(&["--bucket-mode", "router"]);
+    assert_eq!(
+        default_args.router_balance_mode,
+        RouterBalanceModeArg::AuxLoss
+    );
+    assert!((default_args.router_bias_update_rate - 0.001).abs() < 1e-9);
+
+    let bias_free_args = layerstack_args(&[
+        "--bucket-mode",
+        "router",
+        "--router-balance-mode",
+        "bias-free",
+        "--router-bias-update-rate",
+        "0.005",
+    ]);
+    assert_eq!(
+        bias_free_args.router_balance_mode,
+        RouterBalanceModeArg::BiasFree
+    );
+    assert!((bias_free_args.router_bias_update_rate - 0.005).abs() < 1e-9);
+}
+
+#[test]
+fn router_balance_mode_converts_to_shogi_features_router_balance_mode() {
+    assert_eq!(
+        shogi_features::router_kpabs::RouterBalanceMode::from(RouterBalanceModeArg::AuxLoss),
+        shogi_features::router_kpabs::RouterBalanceMode::AuxLoss,
+    );
+    assert_eq!(
+        shogi_features::router_kpabs::RouterBalanceMode::from(RouterBalanceModeArg::BiasFree),
+        shogi_features::router_kpabs::RouterBalanceMode::BiasFree,
+    );
+}
+
+#[test]
+fn validate_router_top_k_accepts_defaults_and_widened_range() {
+    assert!(validate_router_top_k(9, 1, 1).is_ok());
+    assert!(validate_router_top_k(9, 9, 1).is_ok());
+    assert!(validate_router_top_k(9, 4, 2).is_ok());
+    assert!(validate_router_top_k(9, 4, 4).is_ok());
+}
+
+#[test]
+fn validate_router_top_k_rejects_out_of_range_top_k() {
+    let err = validate_router_top_k(9, 0, 1).unwrap_err().to_string();
+    assert!(err.contains("--top-k must be in [1, router_n]"));
+
+    let err = validate_router_top_k(9, 10, 1).unwrap_err().to_string();
+    assert!(err.contains("--top-k must be in [1, router_n]"));
+}
+
+#[test]
+fn validate_router_top_k_rejects_top_k_min_out_of_range() {
+    let err = validate_router_top_k(9, 3, 0).unwrap_err().to_string();
+    assert!(err.contains("--top-k-min must be in [1, --top-k]"));
+
+    // top_k_min > top_k is rejected even though both are individually valid.
+    let err = validate_router_top_k(9, 3, 4).unwrap_err().to_string();
+    assert!(err.contains("--top-k-min must be in [1, --top-k]"));
+}
+
+#[test]
 fn simple_subcommand_parses() {
     let cli = Cli::try_parse_from(["nnue-train", "simple"]).expect("simple subcommand");
     assert_eq!(cli.arch.kind(), ArchKind::Simple);
@@ -2476,12 +2593,15 @@ fn bucket_spec_cli_validation() {
         too_many.contains("bucket spec needs 80 buckets; maximum is 64"),
         "{too_many}"
     );
+    // progress 系 mode の bucket 数は u8 の bucket index に収まる範囲 (256) まで。
     for mode in ["progresskpabs", "progresskpabsq16"] {
-        let args = layerstack_args(&["--bucket-mode", mode, "--num-buckets", "64"]);
-        assert!(validate_bucket_mode(&args).is_ok());
+        for buckets in ["64", "65", "256"] {
+            let args = layerstack_args(&["--bucket-mode", mode, "--num-buckets", buckets]);
+            assert!(validate_bucket_mode(&args).is_ok());
+        }
     }
-    for (options, range) in [
-        (vec!["--num-buckets", "65"], "[1, 64]"),
+    for (options, range, got) in [
+        (vec!["--num-buckets", "257"], "[1, 256]", "got 257"),
         (
             vec![
                 "--bucket-mode",
@@ -2492,13 +2612,14 @@ fn bucket_spec_cli_validation() {
                 "65",
             ],
             "[2, 64]",
+            "got 65",
         ),
     ] {
         let err = validate_bucket_mode(&layerstack_args(&options))
             .unwrap_err()
             .to_string();
         assert!(err.contains(&format!("must be in {range}")), "{err}");
-        assert!(err.contains("got 65"), "{err}");
+        assert!(err.contains(got), "{err}");
     }
     assert!(Cli::try_parse_from(["nnue-train", "--init-ft-only", "layerstack"]).is_err());
 }
@@ -2825,4 +2946,35 @@ fn independent_keep_bucket_cli_rejects_split_conflicting_definitions() {
             "--keep-bucket-spec conflicts with --keep-progress-coeff"
         );
     }
+}
+
+#[test]
+fn composite_bucket_mode_takes_its_bucket_count_from_the_tokens() {
+    use nnue_train::dataloader::BucketMode;
+
+    let args = layerstack_args(&["--bucket-mode", "hand64z_k9k9_progress4"]);
+    let mode = validate_bucket_mode(&args).expect("composite token is accepted");
+    assert!(matches!(mode, BucketMode::Composite(_)));
+    assert_eq!(args.num_buckets(), 64 * 81 * 4);
+
+    let args = layerstack_args(&["--bucket-mode", "progress8", "--num-buckets", "8"]);
+    let err = validate_bucket_mode(&args).unwrap_err().to_string();
+    assert!(err.contains("--num-buckets must not be given"), "{err}");
+
+    // 上流の named mode は従来どおり `--num-buckets` を受け付ける。
+    let args = layerstack_args(&["--bucket-mode", "progresskpabs", "--num-buckets", "12"]);
+    assert!(matches!(
+        validate_bucket_mode(&args).unwrap(),
+        BucketMode::ProgressKpAbs
+    ));
+}
+
+#[test]
+fn unknown_bucket_mode_lists_named_and_composite_forms() {
+    let args = layerstack_args(&["--bucket-mode", "bogus"]);
+    let err = validate_bucket_mode(&args).unwrap_err().to_string();
+    assert!(
+        err.contains("progresskpabs") && err.contains("composite"),
+        "{err}"
+    );
 }

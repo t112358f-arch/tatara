@@ -30,6 +30,6 @@ pub use header::{DEFAULT_FV_SCALE, DEFAULT_QA, DEFAULT_QB, HEADER_BYTES, NET_ID_
 pub use layerstack_weights::{LayerStackHead, LayerStackWeights};
 pub use simple_weights::{SimpleActivation, SimpleId, SimpleWeights};
 pub use yaneuraou::{
-    MAX_PROGRESS_KPABS_BUCKETS, YANEURAOU_LAYER_STACKS, YaneuraOuRouting, save_yaneuraou,
-    save_yaneuraou_with_routing,
+    YANEURAOU_LAYER_STACKS, YaneuraOuRouting, save_yaneuraou, save_yaneuraou_combined,
+    save_yaneuraou_with_bucket_mode, save_yaneuraou_with_routing,
 };

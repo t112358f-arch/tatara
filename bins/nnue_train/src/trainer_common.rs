@@ -10,6 +10,7 @@ pub(crate) trait SaveQuantisedExport {
         writer: &mut W,
         fv_scale: Option<i32>,
         output_format: nnue_train::trainer::OutputFormat,
+        bucket_mode: nnue_train::dataloader::BucketMode,
     ) -> std::io::Result<()>;
 }
 
@@ -19,11 +20,71 @@ impl SaveQuantisedExport for nnue_format::LayerStackWeights {
         writer: &mut W,
         fv_scale: Option<i32>,
         output_format: nnue_train::trainer::OutputFormat,
+        bucket_mode: nnue_train::dataloader::BucketMode,
     ) -> std::io::Result<()> {
         match output_format {
             nnue_train::trainer::OutputFormat::Tatara => self.save_quantised(writer, fv_scale),
             nnue_train::trainer::OutputFormat::Yaneuraou => {
-                nnue_format::save_yaneuraou(writer, self)
+                use nnue_train::dataloader::BucketMode;
+                let bucket_mode = match bucket_mode {
+                    BucketMode::Composite(mode) => mode,
+                    BucketMode::KingRank9 => return nnue_format::save_yaneuraou(writer, self),
+                    other => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "--output-format yaneuraou is not supported with --bucket-mode {}",
+                                other.canonical_name()
+                            ),
+                        ));
+                    }
+                };
+                // router で学習中なら process-global に重みが乗っている。
+                // どちらの実装 (kpabs / ft-by-ft) を使うかは `bucket_mode` の
+                // routerトークン (`routerkpabs<N>` か `routerft<R>ft<R>` か)
+                // 自体が決める — training.rs が学習開始時にそのどちらか一方
+                // だけを排他的に初期化する契約 (`docs/decisions/router-ft-by-ft.md`)。
+                // hand/king/progressのみなど router無しの bucket mode では
+                // どちらも一度も初期化されないため常に `None` になる。
+                if let Some(ftbyft) = shogi_features::router_ftbyft::RouterFtByFt::try_snapshot() {
+                    // ft-by-ft: 評価net本体の FT (`self`, nominal `ft_out`
+                    // のまま) と router 重みを、保存するこの瞬間にだけ列方向
+                    // に結合する (spec.md 16節、`docs/decisions/router-ft-by-ft.md`)。
+                    let ft_out = self.ft_b.len();
+                    let layout =
+                        shogi_features::router_ftbyft::FtByFtLayout::new(self.num_buckets, ft_out)
+                            .map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                            })?;
+                    let (router_w, router_b) = ftbyft.to_f32();
+                    return nnue_format::save_yaneuraou_combined(
+                        writer,
+                        self,
+                        bucket_mode,
+                        &layout,
+                        &router_w,
+                        &router_b,
+                    );
+                }
+                let router = shogi_features::router_kpabs::RouterKPAbs::try_snapshot();
+                if router.is_none() {
+                    // ここに来るのは通常 router 無し (hand/king/progressのみ) の
+                    // export (想定内、静かに続行)。ただし呼び出し順序の事故
+                    // (router のはずが global 未初期化) を早期発見できるよう、
+                    // stderr にだけ note を出しておく。
+                    eprintln!(
+                        "[train] note: exporting yaneuraou without an embedded router \
+                         block (RouterKPAbs/RouterFtByFt global not initialized in this \
+                         process — expected when --bucket-mode has no router component, \
+                         but if you intended a router this net will be missing it)"
+                    );
+                }
+                nnue_format::save_yaneuraou_with_bucket_mode(
+                    writer,
+                    self,
+                    bucket_mode,
+                    router.as_ref(),
+                )
             }
         }
     }
@@ -35,6 +96,7 @@ impl SaveQuantisedExport for nnue_format::SimpleWeights {
         writer: &mut W,
         _fv_scale: Option<i32>,
         output_format: nnue_train::trainer::OutputFormat,
+        _bucket_mode: nnue_train::dataloader::BucketMode,
     ) -> std::io::Result<()> {
         match output_format {
             nnue_train::trainer::OutputFormat::Tatara => self.save_quantised(writer),
@@ -210,6 +272,11 @@ pub(crate) struct StepOutput {
 /// Smoke / trainer 用の 1 batch 入力データ。
 /// owned 版 (smoke path) と borrowed 版 (train_step path) を統一するため scalar の
 /// `per_pos_norm` を持ち (= 1/n_pos)、ref 化された slice を直接 H2D 投入する。
+/// 全 field が `&'a [T]` / `usize` / `f32` (すべて `Copy`) なので `Clone, Copy` を
+/// derive できる — router E-step の FT-reuse sweep (`GpuTrainer::validate_reuse_ft`)
+/// が `BatchData { bucket_idx: &k_buckets, ..batch }` の構造体更新記法で
+/// `bucket_idx` だけ差し替えた copy を作るのに使う。
+#[derive(Clone, Copy)]
 pub(crate) struct BatchData<'a> {
     pub(crate) n_pos: usize,
     pub(crate) stm_indices: &'a [i32], // (n_pos × max_active)、-1 padding 可
@@ -361,6 +428,13 @@ macro_rules! trainer_backend_impl {
                 self.step_count
             }
 
+            fn set_shared_bucket_idx(&mut self, shared_bucket_idx: &[i32]) {
+                // 各 `$trainer` は同名 inherent method を持つ必要がある
+                // (`router_train_oracle_batch` 等、他の hook と同じ慣習)。`wsb`
+                // 非対応の backend (`SimpleGpuTrainer` 等) は no-op stub でよい。
+                self.set_shared_bucket_idx(shared_bucket_idx)
+            }
+
             fn train_step(
                 &mut self,
                 batch: &nnue_train::dataloader::Batch,
@@ -437,7 +511,12 @@ macro_rules! trainer_backend_impl {
                     .$weights()
                     .map_err(|e| std::io::Error::other(format!($weights_error, e)))?;
                 nnue_train::artifact::write_atomic_keeping_read_only(path, |writer| {
-                    weights.save_quantised_export(writer, fv_scale, output_format)
+                    weights.save_quantised_export(
+                        writer,
+                        fv_scale,
+                        output_format,
+                        self.save_bucket_mode(),
+                    )
                 })
             }
 
@@ -466,6 +545,61 @@ macro_rules! trainer_backend_impl {
                         std::io::Error::other(format!("clamp counter D2H failed: {e}"))
                     })?;
                 Ok((host[0], self.fp16_clamp_elems_written))
+            }
+
+            // `--bucket-mode router` の GPU-resident 学習 hook。各 `$trainer` は
+            // 同名 inherent method を持つ必要がある — `GpuTrainer` (layerstack)
+            // は実際に `bins/nnue_train::router_gpu::RouterGpuState` へ委譲し、
+            // `SimpleGpuTrainer` (router 非対応アーキ) はトレイト既定と同じ
+            // no-op stub を持つ (`trainer_simple.rs` 参照)。
+            fn router_train_oracle_batch(
+                &mut self,
+                indices_batch: &[Vec<u32>],
+                oracle_targets: &[Vec<f64>],
+                adam: &shogi_features::router_kpabs::RouterAdamState,
+                lr: f64,
+                weight_decay: f64,
+                balance: shogi_features::router_kpabs::RouterBalance,
+            ) -> std::io::Result<Option<shogi_features::router_kpabs::RouterTrainStats>> {
+                self.router_train_oracle_batch_gpu(
+                    indices_batch,
+                    oracle_targets,
+                    adam,
+                    lr,
+                    weight_decay,
+                    balance,
+                )
+                .map_err(|e| std::io::Error::other(format!("router GPU train_oracle_batch failed: {e}")))
+            }
+
+            fn router_train_backprop_batch(
+                &mut self,
+                indices_batch: &[Vec<u32>],
+                errs_batch: &[Vec<f64>],
+                adam: &shogi_features::router_kpabs::RouterAdamState,
+                lr: f64,
+                weight_decay: f64,
+                balance: shogi_features::router_kpabs::RouterBalance,
+                top_k: usize,
+            ) -> std::io::Result<Option<shogi_features::router_kpabs::RouterTrainStats>> {
+                self.router_train_backprop_batch_gpu(
+                    indices_batch,
+                    errs_batch,
+                    adam,
+                    lr,
+                    weight_decay,
+                    balance,
+                    top_k,
+                )
+                .map_err(|e| std::io::Error::other(format!("router GPU train_backprop_batch failed: {e}")))
+            }
+
+            fn router_sync_to_host(
+                &mut self,
+                adam: &mut shogi_features::router_kpabs::RouterAdamState,
+            ) -> std::io::Result<()> {
+                self.router_sync_to_host_gpu(adam)
+                    .map_err(|e| std::io::Error::other(format!("router GPU sync_to_host failed: {e}")))
             }
         }
     };

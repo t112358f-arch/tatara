@@ -236,7 +236,17 @@ impl HeldoutSet {
             }
             let pushed = cur.push_decoded(&board)?;
             debug_assert!(pushed, "Batch::push_decoded refused below batch_size");
-            cur_buckets.push(i32::from(bucket_mode.bucket_board(&board, num_buckets)));
+            // ft-by-ft router は held-out validation では未対応 (`ftbyft_ctx=None`) なので、
+            // router (ft-by-ft) を含む複合 bucket の検証は router 部分を bucket 0 扱いする近似になる。
+            cur_buckets.push(bucket_mode.bucket_board_wide(&board, num_buckets, None) as i32);
+            // wsb: この position の共有バケットの重み配列 index (`Batch::shared_bucket_idx`)。
+            if let Some(mode) = bucket_mode.composite()
+                && mode.shared_bucket
+            {
+                let shared = crate::dataloader::shared_bucket_board(mode, &board, None)
+                    .expect("shared_bucket_board() is Some when bucket_mode.shared_bucket");
+                cur.shared_bucket_idx.push(shared as i32);
+            }
             if cur.n_positions == batch_size {
                 let full =
                     std::mem::replace(&mut cur, Batch::with_capacity(batch_size, feature_set));
@@ -283,6 +293,9 @@ impl HeldoutSet {
         let mut n_correct = 0_u64;
         let mut n_counted = 0_u64;
         for (batch, buckets) in &self.batches {
+            if !batch.shared_bucket_idx.is_empty() {
+                backend.set_shared_bucket_idx(&batch.shared_bucket_idx);
+            }
             let out = backend.validate_step(batch, buckets, wdl_lambda, loss)?;
             sum_sq_err += out.sum_sq_err;
             let (correct, counted) = sign_agreement(&out.net_output, batch);

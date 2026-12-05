@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
 use nnue_format::layerstack_weights::{QA, QB, pad32, read_leb128_tensor_i16};
-use nnue_format::{LayerStackWeights, MAX_PROGRESS_KPABS_BUCKETS, YaneuraOuRouting};
+use nnue_format::{LayerStackWeights, YaneuraOuRouting};
 use shogi_features::{FeatureSet, FeatureSetSpec};
 
 /// YaneuraOu SFNNwoPSQT ビルドが評価ファイルに埋め込む 4 つのハッシュ。SFNNwoPSQT
@@ -165,15 +165,7 @@ fn check_routing(layout: LayerStackLayout, routing: YaneuraOuRouting) -> io::Res
             "--assume-kingrank9 requires a K3K3 network with {KINGRANK9_BUCKETS} LayerStacks, but the file has {} LayerStack(s) without a K3K3 token",
             layout.stack_count()
         )),
-        (YaneuraOuRouting::ProgressKpAbs, _) => {
-            let buckets = layout.stack_count();
-            if buckets > MAX_PROGRESS_KPABS_BUCKETS {
-                return invalid_data(format!(
-                    "progress kp abs routing supports up to {MAX_PROGRESS_KPABS_BUCKETS} LayerStacks, but the file has {buckets}"
-                ));
-            }
-            Ok(())
-        }
+        (YaneuraOuRouting::ProgressKpAbs, _) => Ok(()),
     }
 }
 
@@ -1024,7 +1016,7 @@ mod tests {
 
     #[test]
     fn shared_writer_output_reads_back_for_each_progress_bucket_count() {
-        for buckets in [1_usize, 8, MAX_PROGRESS_KPABS_BUCKETS] {
+        for buckets in [1_usize, 8, 9, 40] {
             let w = distinct_weights(FeatureSet::HalfKaHmMerged, 32, 4, 8, buckets);
             let mut bytes = Vec::new();
             nnue_format::save_yaneuraou_with_routing(
@@ -1065,15 +1057,9 @@ mod tests {
             );
         }
         // 9 枠の K3K3 は progress routing の net の書き出しにも使われる。
-        for layout in [King3x3, Progress(1), Progress(8), Single] {
+        for layout in [King3x3, Progress(1), Progress(8), Progress(16), Single] {
             check_routing(layout, ProgressKpAbs).unwrap();
         }
-        assert!(
-            check_routing(Progress(16), ProgressKpAbs)
-                .unwrap_err()
-                .to_string()
-                .contains("up to")
-        );
     }
 
     #[test]

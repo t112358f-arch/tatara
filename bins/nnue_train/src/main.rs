@@ -43,6 +43,9 @@ mod precision_diagnostics;
 mod qat;
 #[cfg(feature = "gpu")]
 mod rescore_driver;
+mod router_ftbyft;
+#[cfg(feature = "oxide")]
+mod router_gpu;
 #[cfg(feature = "gpu")]
 mod smoke;
 #[cfg(feature = "gpu")]
