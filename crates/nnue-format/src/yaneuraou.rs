@@ -371,8 +371,10 @@ fn write_network_file<W: Write>(
 ///   がそのまま使われる) と違い、ft-by-ft はネットワーク構造自体が変わる
 ///   ため専用の edition が必要 (spec.md 8節)。
 ///
-/// `weights.psqt_w` が `Some` の場合や `weights.num_buckets != layout.r *
-/// layout.r` の場合はエラーを返す。
+/// `weights.psqt_w` が `Some` の場合や `weights.num_buckets` が
+/// `bucket_mode.total_buckets()` (hand / king / progress / wsb の成分を含む LayerStack
+/// 総数) と合わない場合はエラーを返す。`layout` は router 成分の `R * R` 通りだけを表す
+/// ので、LayerStack 総数が `layout.num_buckets` と一致する必要はない。
 pub fn save_yaneuraou_combined<W: Write>(
     writer: &mut W,
     weights: &LayerStackWeights,
@@ -414,12 +416,10 @@ pub fn save_yaneuraou_combined<W: Write>(
             "Threat features are not supported together with routerft<R>ft<R> in YaneuraOu export",
         );
     }
-    if weights.num_buckets != layout.num_buckets {
-        return invalid_input(format!(
-            "weights.num_buckets ({}) does not match layout.num_buckets ({})",
-            weights.num_buckets, layout.num_buckets
-        ));
-    }
+    // router の候補数 (`R * R`) は bucket_mode の router 成分に一致している (上の
+    // `layout.r` 検査)。LayerStack の総数は hand / king / progress / wsb の成分を含むため
+    // `layout.num_buckets` より多くてよく、`bucket_mode.total_buckets()` との一致は
+    // 上で検査済み。
     let ft_out_nominal = weights.ft_b.len();
     if ft_out_nominal != layout.ft_out {
         return invalid_input(format!(
@@ -1241,6 +1241,40 @@ mod bucket_mode_tests {
         let arch_string = std::str::from_utf8(&out[12..12 + arch_len]).unwrap();
         assert!(arch_string.contains("ROUTERFT2FT2"), "{arch_string}");
         assert!(arch_string.contains("[73305->62x2]"), "{arch_string}");
+    }
+
+    #[test]
+    fn save_yaneuraou_combined_accepts_composite_modes_with_extra_stacks() {
+        // progress4 × (router 4 + 共有 1) = 20 LayerStack。router 成分の `R * R` は 4。
+        let ft_out = 62;
+        let layout = FtByFtLayout::new(4, ft_out).unwrap();
+        let feature_set = FeatureSet::HalfKaHmMerged;
+        let bucket_mode = mode("progress4_routerft2ft2_wsb");
+        assert_eq!(bucket_mode.total_buckets(), 20);
+        let weights = LayerStackWeights::zeroed(feature_set.spec(), ft_out, 16, 32, 20);
+        let ft_in = feature_set.spec().ft_in();
+        let router_w = vec![0.0f32; ft_in * layout.r];
+        let router_b = vec![0.0f32; layout.r];
+
+        let mut out = Vec::new();
+        save_yaneuraou_combined(
+            &mut out,
+            &weights,
+            bucket_mode,
+            &layout,
+            &router_w,
+            &router_b,
+        )
+        .unwrap();
+        let arch_len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
+        let arch_string = std::str::from_utf8(&out[12..12 + arch_len]).unwrap();
+        assert!(arch_string.ends_with("{LayerStack=20}"), "{arch_string}");
+        assert!(
+            arch_string.contains("PROGRESS4_ROUTERFT2FT2_WSB"),
+            "{arch_string}"
+        );
+        let hash = YO_NETWORK_HASH.to_le_bytes();
+        assert_eq!(out.windows(4).filter(|w| *w == hash).count(), 20);
     }
 
     #[test]

@@ -246,6 +246,50 @@ pub fn combine_ft_by_ft_columns(
     (combined_w, combined_b)
 }
 
+/// [`combine_ft_by_ft_columns`] の逆。結合 FT (`combined_w: (ft_in, ft_out+R)` row-major、
+/// `combined_b: (ft_out+R)`) を、評価 net 本体の FT (`normal_w: (ft_in, ft_out)`、
+/// `normal_b: (ft_out)`) と router (`router_w: (ft_in, R)`、`router_b: (R)`) の
+/// `(normal_w, normal_b, router_w, router_b)` へ列方向に分ける。
+pub fn split_ft_by_ft_columns(
+    combined_w: &[f32],
+    combined_b: &[f32],
+    ft_in: usize,
+    layout: &FtByFtLayout,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let ft_out = layout.ft_out;
+    let r = layout.r;
+    let h = layout.half_normal;
+    let r_half = layout.half_router;
+    let accum_out = layout.accum_out;
+    assert_eq!(
+        combined_w.len(),
+        ft_in * accum_out,
+        "combined_w shape mismatch"
+    );
+    assert_eq!(combined_b.len(), accum_out, "combined_b shape mismatch");
+
+    let mut normal_w = vec![0.0f32; ft_in * ft_out];
+    let mut router_w = vec![0.0f32; ft_in * r];
+    for feat in 0..ft_in {
+        let src = &combined_w[feat * accum_out..feat * accum_out + accum_out];
+        let n_row = &mut normal_w[feat * ft_out..feat * ft_out + ft_out];
+        n_row[0..h].copy_from_slice(&src[0..h]);
+        n_row[h..ft_out].copy_from_slice(&src[h + r_half..2 * h + r_half]);
+        let r_row = &mut router_w[feat * r..feat * r + r];
+        r_row[0..r_half].copy_from_slice(&src[h..h + r_half]);
+        r_row[r_half..r].copy_from_slice(&src[2 * h + r_half..2 * h + 2 * r_half]);
+    }
+
+    let mut normal_b = vec![0.0f32; ft_out];
+    normal_b[0..h].copy_from_slice(&combined_b[0..h]);
+    normal_b[h..ft_out].copy_from_slice(&combined_b[h + r_half..2 * h + r_half]);
+    let mut router_b = vec![0.0f32; r];
+    router_b[0..r_half].copy_from_slice(&combined_b[h..h + r_half]);
+    router_b[r_half..r].copy_from_slice(&combined_b[2 * h + r_half..2 * h + 2 * r_half]);
+
+    (normal_w, normal_b, router_w, router_b)
+}
+
 // ===========================================================================
 // 2. Loss / 勾配 (reference)
 // ===========================================================================
@@ -407,6 +451,25 @@ impl RouterFtByFtWeights {
             w,
             b: vec![0.0; r],
         }
+    }
+
+    /// 既存の重み配列 (`w`: `(ft_in, r)` row-major、`b`: `(r)`) から作る。長さが
+    /// 合わなければ `Err`。
+    pub fn from_parts(ft_in: usize, r: usize, w: Vec<f64>, b: Vec<f64>) -> Result<Self, String> {
+        if w.len() != ft_in * r {
+            return Err(format!(
+                "ft-by-ft router weight has {} entries but ft_in * R is {}",
+                w.len(),
+                ft_in * r
+            ));
+        }
+        if b.len() != r {
+            return Err(format!(
+                "ft-by-ft router bias has {} entries but R is {r}",
+                b.len()
+            ));
+        }
+        Ok(Self { ft_in, r, w, b })
     }
 
     pub fn ft_in(&self) -> usize {
@@ -1033,6 +1096,28 @@ mod tests {
                 100.0, 101.0, 102.0, 103.0, 2000.0, 104.0, 105.0, 106.0, 107.0, 2001.0
             ]
         );
+    }
+
+    #[test]
+    fn split_columns_inverts_combine_columns() {
+        for (num_buckets, ft_out, ft_in) in [(4_usize, 8_usize, 3_usize), (16, 12, 5), (64, 30, 2)]
+        {
+            let layout = FtByFtLayout::new(num_buckets, ft_out).unwrap();
+            let normal_w: Vec<f32> = (0..ft_in * layout.ft_out).map(|i| i as f32).collect();
+            let normal_b: Vec<f32> = (0..layout.ft_out).map(|i| 100.0 + i as f32).collect();
+            let router_w: Vec<f32> = (0..ft_in * layout.r).map(|i| 1000.0 + i as f32).collect();
+            let router_b: Vec<f32> = (0..layout.r).map(|i| 2000.0 + i as f32).collect();
+
+            let (combined_w, combined_b) = combine_ft_by_ft_columns(
+                &normal_w, &normal_b, &router_w, &router_b, ft_in, &layout,
+            );
+            let (n_w, n_b, r_w, r_b) =
+                split_ft_by_ft_columns(&combined_w, &combined_b, ft_in, &layout);
+            assert_eq!(n_w, normal_w);
+            assert_eq!(n_b, normal_b);
+            assert_eq!(r_w, router_w);
+            assert_eq!(r_b, router_b);
+        }
     }
 
     #[test]

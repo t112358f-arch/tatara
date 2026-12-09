@@ -1,15 +1,19 @@
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
 use nnue_format::layerstack_weights::{LEGACY_NNUE_VERSION_BUCKETS9, NNUE_VERSION};
+use nnue_format::sidecar::{
+    progress_sidecar_path, router_ft_by_ft_sidecar_path, router_sidecar_path,
+};
 use nnue_format::{
     LayerStackWeights, YANEURAOU_LAYER_STACKS, YaneuraOuRouting, save_yaneuraou_combined,
     save_yaneuraou_with_bucket_mode, save_yaneuraou_with_routing,
 };
 use shogi_features::FeatureSet;
 use shogi_features::bucket_mode::{BucketMode, RouterSubMode};
+use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 use shogi_features::router_ftbyft::{FtByFtLayout, RouterFtByFtWeights};
 use shogi_features::router_kpabs::RouterKPAbsWeights;
 
@@ -62,16 +66,25 @@ struct Args {
     bucket_mode: Option<String>,
     /// Router weights for a `routerkpabs<N>` bucket token. Accepts a
     /// `RouterKPAbs::save_to_bin` weights-only file or a `{net_id}-{sb}.router.ckpt` sidecar
-    /// (trailing optimizer state is ignored). The quantised `.bin` never stores router weights, so
-    /// a run trained with a router must carry its sidecar through this tool explicitly.
+    /// (trailing optimizer state is ignored). The quantised `.bin` never stores router weights.
+    /// When omitted, the sidecar next to `--input` with the same stem (`<input>.router.ckpt`)
+    /// is used if it exists.
     #[arg(long, requires = "bucket_mode")]
     router: Option<PathBuf>,
     /// Router weights for a `routerft<R>ft<R>` bucket token. They are merged into the eval net's
     /// own Feature Transformer at this point (training keeps them separate), so the output has a
     /// physical FT width of `ft_out + R`. Accepts a `RouterFtByFtWeights::write_to` file or a
-    /// `{net_id}-{sb}.router-ftbyft.ckpt` sidecar (trailing optimizer state is ignored).
+    /// `{net_id}-{sb}.router-ftbyft.ckpt` sidecar (trailing optimizer state is ignored). When
+    /// omitted, the sidecar next to `--input` with the same stem
+    /// (`<input>.router-ftbyft.ckpt`) is used if it exists.
     #[arg(long, requires = "bucket_mode")]
     router_ft_by_ft: Option<PathBuf>,
+    /// Progress coefficients (`progress.bin`) for a `progress<N>` bucket token. The output embeds
+    /// them, so they must be the coefficients the net was trained with. When omitted, the
+    /// sidecar next to `--input` with the same stem (`<input>.progress.bin`) is used if it
+    /// exists.
+    #[arg(long, requires = "bucket_mode")]
+    progress: Option<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -111,61 +124,146 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// 合成 bucket token (`--bucket-mode`) 指定の変換。router 成分は token の種類に対応する
 /// `--router` / `--router-ft-by-ft` の重みを要求し、無い成分への指定は reject する。
+/// progress 成分は `--progress` の係数を出力へ埋め込む。いずれも省略時は `--input` と
+/// 同じ stem の sidecar を使う。
 fn convert_with_bucket_mode(args: &Args, token: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mode = BucketMode::parse(token)
         .map_err(|error| format!("--bucket-mode {token:?} is invalid: {error}"))?;
-    let expected_buckets = mode.total_buckets() as usize;
-    let router_kind = mode.router;
-    match (
-        router_kind,
-        args.router.is_some(),
-        args.router_ft_by_ft.is_some(),
-    ) {
-        (None, false, false)
-        | (Some(RouterSubMode::Kpabs { .. }), true, false)
-        | (Some(RouterSubMode::FtByFt { .. }), false, true) => {}
-        (None, _, _) => {
-            return Err(
-                "--router / --router-ft-by-ft need a router component in --bucket-mode \
-                 (routerkpabs<N> or routerft<R>ft<R>)"
-                    .into(),
-            );
-        }
-        (Some(RouterSubMode::Kpabs { .. }), _, _) => {
-            return Err(
-                "--bucket-mode with routerkpabs<N> requires --router (and not \
-                        --router-ft-by-ft)"
-                    .into(),
-            );
-        }
-        (Some(RouterSubMode::FtByFt { .. }), _, _) => {
-            return Err(
-                "--bucket-mode with routerft<R>ft<R> requires --router-ft-by-ft (and \
-                        not --router)"
-                    .into(),
-            );
-        }
+    let sources = resolve_sources(args, mode)?;
+
+    if let Some(path) = &sources.progress {
+        ShogiProgressKPAbs::load_from_bin(path)
+            .map_err(|error| format!("failed to load progress coefficients: {error}"))?;
     }
-    let router = args
+    let router = sources
         .router
         .as_ref()
         .map(|path| -> io::Result<RouterKPAbsWeights> {
             RouterKPAbsWeights::read_from(&mut File::open(path)?)
         })
         .transpose()
-        .map_err(|error| format!("failed to load --router: {error}"))?;
-    let router_ft_by_ft = args
+        .map_err(|error| format!("failed to load router weights: {error}"))?;
+    let router_ft_by_ft = sources
         .router_ft_by_ft
         .as_ref()
         .map(|path| -> io::Result<RouterFtByFtWeights> {
             RouterFtByFtWeights::read_from(&mut File::open(path)?)
         })
         .transpose()
-        .map_err(|error| format!("failed to load --router-ft-by-ft: {error}"))?;
+        .map_err(|error| format!("failed to load ft-by-ft router weights: {error}"))?;
 
-    let detect_input = File::open(&args.input)?;
+    let mut input = BufReader::new(File::open(&args.input)?);
+    let mut writer = BufWriter::new(File::create(&args.output)?);
+    convert_composite(
+        &mut input,
+        &mut writer,
+        token,
+        mode,
+        router.as_ref(),
+        router_ft_by_ft.as_ref(),
+    )?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// `--bucket-mode` の成分ごとに、変換が読む補助ファイルの path。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Sources {
+    router: Option<PathBuf>,
+    router_ft_by_ft: Option<PathBuf>,
+    progress: Option<PathBuf>,
+}
+
+/// 補助ファイルの path を決める。明示指定が優先で、token が要求するのに指定が無い成分は
+/// `--input` 隣の sidecar を探す。token に無い成分への指定は reject する。
+fn resolve_sources(args: &Args, mode: BucketMode) -> Result<Sources, Box<dyn std::error::Error>> {
+    let router_flags = (args.router.is_some(), args.router_ft_by_ft.is_some());
+    let mut sources = Sources::default();
+    match (mode.router, router_flags) {
+        (None, (false, false)) => {}
+        (None, _) => {
+            return Err(
+                "--router / --router-ft-by-ft need a router component in --bucket-mode \
+                 (routerkpabs<N> or routerft<R>ft<R>)"
+                    .into(),
+            );
+        }
+        (Some(RouterSubMode::Kpabs { .. }), (_, true)) => {
+            return Err(
+                "--bucket-mode with routerkpabs<N> requires --router (and not \
+                        --router-ft-by-ft)"
+                    .into(),
+            );
+        }
+        (Some(RouterSubMode::FtByFt { .. }), (true, _)) => {
+            return Err(
+                "--bucket-mode with routerft<R>ft<R> requires --router-ft-by-ft (and \
+                        not --router)"
+                    .into(),
+            );
+        }
+        (Some(RouterSubMode::Kpabs { .. }), (true, false)) => {
+            sources.router = args.router.clone();
+        }
+        (Some(RouterSubMode::FtByFt { .. }), (false, true)) => {
+            sources.router_ft_by_ft = args.router_ft_by_ft.clone();
+        }
+        (Some(RouterSubMode::Kpabs { .. }), (false, false)) => {
+            sources.router = Some(existing_sidecar(
+                router_sidecar_path(&args.input),
+                "--router",
+            )?);
+        }
+        (Some(RouterSubMode::FtByFt { .. }), (false, false)) => {
+            sources.router_ft_by_ft = Some(existing_sidecar(
+                router_ft_by_ft_sidecar_path(&args.input),
+                "--router-ft-by-ft",
+            )?);
+        }
+    }
+    match (mode.progress.is_some(), &args.progress) {
+        (false, None) => {}
+        (false, Some(_)) => {
+            return Err("--progress needs a progress<N> component in --bucket-mode".into());
+        }
+        (true, Some(path)) => sources.progress = Some(path.clone()),
+        (true, None) => {
+            sources.progress = Some(existing_sidecar(
+                progress_sidecar_path(&args.input),
+                "--progress",
+            )?);
+        }
+    }
+    Ok(sources)
+}
+
+/// `flag` が省略されたときの既定 path。存在しなければ、どの flag で指定するかを示して失敗する。
+fn existing_sidecar(path: PathBuf, flag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if path.is_file() {
+        println!("using {}", path.display());
+        Ok(path)
+    } else {
+        Err(format!(
+            "--bucket-mode needs {flag} (no sidecar file found at {})",
+            path.display()
+        )
+        .into())
+    }
+}
+
+/// 量子化 `.bin` (`input`) を合成 bucket の YaneuraOu 評価ファイルとして `writer` へ書く。
+/// router 重みは token の router 成分に対応する側だけを渡す。
+fn convert_composite<I: Read + Seek, W: Write>(
+    input: &mut I,
+    writer: &mut W,
+    token: &str,
+    mode: BucketMode,
+    router: Option<&RouterKPAbsWeights>,
+    router_ft_by_ft: Option<&RouterFtByFtWeights>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected_buckets = mode.total_buckets() as usize;
     let arch = detect_arch_with(
-        &mut BufReader::new(detect_input),
+        input,
         |num_buckets| {
             if num_buckets == expected_buckets {
                 Ok(())
@@ -180,72 +278,68 @@ fn convert_with_bucket_mode(args: &Args, token: &str) -> Result<(), Box<dyn std:
         router_ft_by_ft.is_none(),
     )?;
 
-    let ft_by_ft_layout = router_ft_by_ft
-        .as_ref()
-        .map(
-            |weights| -> Result<FtByFtLayout, Box<dyn std::error::Error>> {
-                let layout = FtByFtLayout::new(arch.num_buckets, arch.ft_out).map_err(|error| {
-                    format!(
-                        "input .bin's (buckets={}, ft-out={}) is not a valid ft-by-ft \
-                     configuration: {error}",
-                        arch.num_buckets, arch.ft_out
-                    )
-                })?;
-                if layout.accum_out == 0
-                    || layout.accum_out > MAX_FT_OUT
-                    || !layout.accum_out.is_multiple_of(32)
-                {
-                    return Err(format!(
-                        "unsupported ft-by-ft physical FT width {} = ft_out ({}) + R ({}) \
+    // router の候補数は token の `R * R`。LayerStack 総数は hand / king / progress / wsb の
+    // 成分も含むため、そこからは導かない。
+    let ft_by_ft_layout = match (mode.router, router_ft_by_ft) {
+        (Some(RouterSubMode::FtByFt { r }), Some(weights)) => {
+            let layout = FtByFtLayout::new((r * r) as usize, arch.ft_out).map_err(|error| {
+                format!(
+                    "input .bin's ft-out={} is not a valid ft-by-ft configuration for \
+                     --bucket-mode {token}: {error}",
+                    arch.ft_out
+                )
+            })?;
+            if layout.accum_out == 0
+                || layout.accum_out > MAX_FT_OUT
+                || !layout.accum_out.is_multiple_of(32)
+            {
+                return Err(format!(
+                    "unsupported ft-by-ft physical FT width {} = ft_out ({}) + R ({}) \
                      (expected a positive multiple of 32 up to {MAX_FT_OUT})",
-                        layout.accum_out, arch.ft_out, layout.r
-                    )
-                    .into());
-                }
-                if weights.r() != layout.r {
-                    return Err(format!(
-                        "--router-ft-by-ft weights have R={} but the input .bin implies R={}",
-                        weights.r(),
-                        layout.r
-                    )
-                    .into());
-                }
-                if weights.ft_in() != arch.feature_set.spec().ft_in() {
-                    return Err(format!(
-                        "--router-ft-by-ft weights have ft_in={} but the input .bin's feature set \
+                    layout.accum_out, arch.ft_out, layout.r
+                )
+                .into());
+            }
+            if weights.r() != layout.r {
+                return Err(format!(
+                    "ft-by-ft router weights have R={} but --bucket-mode {token} implies R={}",
+                    weights.r(),
+                    layout.r
+                )
+                .into());
+            }
+            if weights.ft_in() != arch.feature_set.spec().ft_in() {
+                return Err(format!(
+                    "ft-by-ft router weights have ft_in={} but the input .bin's feature set \
                      has ft_in={}",
-                        weights.ft_in(),
-                        arch.feature_set.spec().ft_in()
-                    )
-                    .into());
-                }
-                Ok(layout)
-            },
-        )
-        .transpose()?;
+                    weights.ft_in(),
+                    arch.feature_set.spec().ft_in()
+                )
+                .into());
+            }
+            Some(layout)
+        }
+        _ => None,
+    };
 
-    let input = File::open(&args.input)?;
-    let mut reader = BufReader::new(input);
+    input.seek(SeekFrom::Start(0))?;
     let weights = LayerStackWeights::load_quantised(
-        &mut reader,
+        input,
         arch.feature_set.spec(),
         arch.ft_out,
         arch.l1_out,
         arch.l2_out,
         arch.num_buckets,
     )?;
-    reject_trailing_data(&mut reader)?;
+    reject_trailing_data(input)?;
 
-    let output = File::create(&args.output)?;
-    let mut writer = BufWriter::new(output);
     match (router_ft_by_ft, ft_by_ft_layout) {
         (Some(router_weights), Some(layout)) => {
             let (router_w, router_b) = router_weights.to_f32();
-            save_yaneuraou_combined(&mut writer, &weights, mode, &layout, &router_w, &router_b)?;
+            save_yaneuraou_combined(writer, &weights, mode, &layout, &router_w, &router_b)?;
         }
-        _ => save_yaneuraou_with_bucket_mode(&mut writer, &weights, mode, router.as_ref())?,
+        _ => save_yaneuraou_with_bucket_mode(writer, &weights, mode, router)?,
     }
-    writer.flush()?;
     Ok(())
 }
 
@@ -802,5 +896,163 @@ mod tests {
                 0x5f13_4ab8
             );
         }
+    }
+
+    fn args_for(input: &str, token: &str) -> Args {
+        Args {
+            input: PathBuf::from(input),
+            output: PathBuf::from("/nonexistent/out.bin"),
+            assume_kingrank9: false,
+            assume_progresskpabs: false,
+            bucket_mode: Some(token.to_string()),
+            router: None,
+            router_ft_by_ft: None,
+            progress: None,
+        }
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("net_to_yo-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn explicit_router_paths_must_match_the_router_component() {
+        let mode = BucketMode::parse("routerkpabs4").unwrap();
+        let mut args = args_for("/x/net.bin", "routerkpabs4");
+        args.router_ft_by_ft = Some(PathBuf::from("/x/r.ckpt"));
+        assert!(resolve_sources(&args, mode).is_err());
+
+        let mode = BucketMode::parse("routerft2ft2").unwrap();
+        let mut args = args_for("/x/net.bin", "routerft2ft2");
+        args.router = Some(PathBuf::from("/x/r.ckpt"));
+        assert!(resolve_sources(&args, mode).is_err());
+
+        let mode = BucketMode::parse("k3k3").unwrap();
+        let mut args = args_for("/x/net.bin", "k3k3");
+        args.router = Some(PathBuf::from("/x/r.ckpt"));
+        assert!(resolve_sources(&args, mode).is_err());
+        let mut args = args_for("/x/net.bin", "k3k3");
+        args.progress = Some(PathBuf::from("/x/progress.bin"));
+        let error = resolve_sources(&args, mode).unwrap_err().to_string();
+        assert!(error.contains("progress<N>"), "got: {error}");
+    }
+
+    #[test]
+    fn missing_sidecars_are_reported_with_the_flag_that_supplies_them() {
+        let dir = scratch_dir("missing");
+        let input = dir.join("net.bin");
+        for (token, flag) in [
+            ("routerkpabs4", "--router"),
+            ("routerft2ft2", "--router-ft-by-ft"),
+            ("progress4", "--progress"),
+        ] {
+            let args = args_for(input.to_str().unwrap(), token);
+            let error = resolve_sources(&args, BucketMode::parse(token).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(flag), "{token}: {error}");
+        }
+    }
+
+    #[test]
+    fn sidecars_next_to_the_input_are_used_when_flags_are_omitted() {
+        let dir = scratch_dir("sidecar");
+        let input = dir.join("net-7.bin");
+        let router = dir.join("net-7.router.ckpt");
+        let progress = dir.join("net-7.progress.bin");
+        std::fs::write(&router, b"").unwrap();
+        std::fs::write(&progress, b"").unwrap();
+
+        let token = "progress4_routerkpabs4";
+        let args = args_for(input.to_str().unwrap(), token);
+        let sources = resolve_sources(&args, BucketMode::parse(token).unwrap()).unwrap();
+        assert_eq!(sources.router, Some(router));
+        assert_eq!(sources.progress, Some(progress));
+        assert_eq!(sources.router_ft_by_ft, None);
+
+        // 明示指定は sidecar より優先する。
+        let mut args = args_for(input.to_str().unwrap(), token);
+        args.router = Some(PathBuf::from("/explicit/router.bin"));
+        let sources = resolve_sources(&args, BucketMode::parse(token).unwrap()).unwrap();
+        assert_eq!(sources.router, Some(PathBuf::from("/explicit/router.bin")));
+    }
+
+    fn composite_bin(token: &str, ft_out: usize) -> (BucketMode, Vec<u8>) {
+        let mode = BucketMode::parse(token).unwrap();
+        let bytes = synthetic_bin(
+            FeatureSet::HalfKaHmMerged,
+            ft_out,
+            16,
+            32,
+            mode.total_buckets() as usize,
+        );
+        (mode, bytes)
+    }
+
+    #[test]
+    fn ft_by_ft_conversion_accepts_progress_and_shared_bucket_components() {
+        // progress4 × (router 4 + 共有 1) = 20 LayerStack。物理 FT 幅 62 + 2 = 64。
+        let token = "progress4_routerft2ft2_wsb";
+        let (mode, bytes) = composite_bin(token, 62);
+        let ft_in = FeatureSet::HalfKaHmMerged.spec().ft_in();
+        let router = RouterFtByFtWeights::zeroed(ft_in, 2);
+
+        let mut out = Vec::new();
+        convert_composite(
+            &mut std::io::Cursor::new(bytes),
+            &mut out,
+            token,
+            mode,
+            None,
+            Some(&router),
+        )
+        .expect("convert");
+        let arch_len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
+        let arch = std::str::from_utf8(&out[12..12 + arch_len]).unwrap();
+        assert!(arch.ends_with("{LayerStack=20}"), "{arch}");
+        assert!(arch.contains("PROGRESS4_ROUTERFT2FT2_WSB"), "{arch}");
+    }
+
+    #[test]
+    fn ft_by_ft_conversion_rejects_router_of_a_different_size() {
+        let token = "routerft2ft2";
+        let (mode, bytes) = composite_bin(token, 62);
+        let ft_in = FeatureSet::HalfKaHmMerged.spec().ft_in();
+        let wrong = RouterFtByFtWeights::zeroed(ft_in, 4);
+        let error = convert_composite(
+            &mut std::io::Cursor::new(bytes),
+            &mut Vec::new(),
+            token,
+            mode,
+            None,
+            Some(&wrong),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("R=4"), "got: {error}");
+    }
+
+    #[test]
+    fn kpabs_conversion_keeps_shared_bucket_stacks() {
+        // router 16 + 共有 1 = 17 LayerStack (wsb は router の直後なので router ごとに 1 個)。
+        let token = "routerkpabs16_wsb";
+        let (mode, bytes) = composite_bin(token, 32);
+        assert_eq!(mode.total_buckets(), 17);
+        let router = RouterKPAbsWeights::zeroed(16);
+        let mut out = Vec::new();
+        convert_composite(
+            &mut std::io::Cursor::new(bytes),
+            &mut out,
+            token,
+            mode,
+            Some(&router),
+            None,
+        )
+        .expect("convert");
+        let arch_len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
+        let arch = std::str::from_utf8(&out[12..12 + arch_len]).unwrap();
+        assert!(arch.ends_with("{LayerStack=17}"), "{arch}");
     }
 }

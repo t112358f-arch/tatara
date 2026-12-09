@@ -11,6 +11,39 @@ cargo run --release -p net-from-yo -- \
   --assume-kingrank9   # progress kp abs の net は --assume-progresskpabs
 ```
 
+## 合成 bucket (`--bucket-mode`)
+
+`--assume-*` の代わりに `--bucket-mode <token>` を渡すと、hand / king / progress / router /
+`wsb` を組み合わせた評価ファイルを読める。token は Network 名の末尾 token と一致しなければ
+ならない。ファイルには token が示す block が全て必要で、読み取るのは次のとおり。
+
+- `progress<N>`: 埋め込まれた進行度係数 (`progress.bin` と同じ並びに戻す)。bias が 0 以外の
+  ファイルは tatara の進行度 model で表せないためエラー。
+- `routerkpabs<N>`: router の重み (Q16.16)。dispatch 用 bias は推論側に無いので 0。
+- `routerft<R>ft<R>`: 物理 FT (`ft_out + R` 列) から router の列を切り出し、評価 net の FT
+  を `ft_out` 列に戻す。router の重みは FT と同じ 1/127 刻みの値になる。
+- `wsb`: 共有 bucket も通常の LayerStack として 1 枠ぶん読む。
+
+量子化 `.bin` は router 重みと進行度係数を持てないため、`--output` と同じ stem の sidecar
+に書き出す (`--router-output` / `--router-ft-by-ft-output` / `--progress-output` で変更可)。
+
+| 成分 | 書き出し先 |
+|---|---|
+| `progress<N>` | `<output>.progress.bin` |
+| `routerkpabs<N>` | `<output>.router.ckpt` |
+| `routerft<R>ft<R>` | `<output>.router-ftbyft.ckpt` |
+
+この `.bin` を `nnue-train --init-from` に渡すと、同じ stem の router sidecar から router
+も開始する。`net_to_yo --bucket-mode` も同じ sidecar を自動で使うので、変換の往復で router
+が失われない。
+
+```bash
+cargo run --release -p net-from-yo -- \
+  --input /path/to/eval/nn.bin \
+  --output /path/to/net.bin \
+  --bucket-mode progress8_routerkpabs16_wsb
+```
+
 ## 対応する feature set と次元
 
 `net_to_yo` と対称に、YaneuraOu SFNN の 5 feature set をいずれも tatara feature set

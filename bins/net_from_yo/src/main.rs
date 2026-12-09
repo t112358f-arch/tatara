@@ -1,11 +1,19 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{ArgGroup, Parser};
 use nnue_format::layerstack_weights::{QA, QB, pad32, read_leb128_tensor_i16};
+use nnue_format::sidecar::{
+    progress_sidecar_path, router_ft_by_ft_sidecar_path, router_sidecar_path,
+};
+use nnue_format::yaneuraou::{YO_PROGRESS_HASH, YO_ROUTER_KPABS_HASH};
 use nnue_format::{LayerStackWeights, YaneuraOuRouting};
-use shogi_features::{FeatureSet, FeatureSetSpec};
+use shogi_features::FeatureSet;
+use shogi_features::bucket_mode::{BucketMode, RouterSubMode};
+use shogi_features::progress_kpabs::SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS;
+use shogi_features::router_ftbyft::{FtByFtLayout, RouterFtByFtWeights, split_ft_by_ft_columns};
+use shogi_features::router_kpabs::RouterKPAbsWeights;
 
 /// YaneuraOu SFNNwoPSQT ビルドが評価ファイルに埋め込む 4 つのハッシュ。SFNNwoPSQT
 /// では feature set / 次元に依らず固定定数。version 以外は YaneuraOu 側で warning
@@ -22,6 +30,8 @@ const MAX_FT_OUT: usize = 8192;
 const MAX_HIDDEN_DIM: usize = 4096;
 /// YaneuraOu SFNN KingRank9 の bucket 数。3x3 で常に 9。
 const KINGRANK9_BUCKETS: usize = 9;
+/// router / progress ブロックの重みは Q16.16 固定小数点 (`net_to_yo` の書き出しと対称)。
+const Q16_SCALE: f64 = 65536.0;
 
 /// tatara feature set と YaneuraOu SFNN feature の対応 (net_to_yo と対称)。
 ///
@@ -71,6 +81,8 @@ enum LayerStackLayout {
     Progress(usize),
     /// token なし。1 stack。
     Single,
+    /// `--bucket-mode` で指定した合成 bucket。stack 数は token の `total_buckets()`。
+    Composite(BucketMode),
 }
 
 impl LayerStackLayout {
@@ -79,6 +91,7 @@ impl LayerStackLayout {
             Self::King3x3 => KINGRANK9_BUCKETS,
             Self::Progress(buckets) => buckets,
             Self::Single => 1,
+            Self::Composite(mode) => mode.total_buckets() as usize,
         }
     }
 }
@@ -99,7 +112,7 @@ struct DetectedArch {
 #[command(group(
     ArgGroup::new("routing")
         .required(true)
-        .args(["assume_kingrank9", "assume_progresskpabs"])
+        .args(["assume_kingrank9", "assume_progresskpabs", "bucket_mode"])
 ))]
 struct Args {
     /// YaneuraOu nn.bin
@@ -119,6 +132,29 @@ struct Args {
     /// must be set separately when evaluating.
     #[arg(long)]
     assume_progresskpabs: bool,
+    /// Composite bucket token string the input was built with (the `--bucket-mode` of
+    /// `nnue-train`, e.g. `progress8`, `hand64z_k9k9_progress4`, `routerkpabs16_wsb`,
+    /// `routerft4ft4`). It must equal the token in the file's Network name. The file must carry
+    /// the blocks the token implies: the progress coefficients of a `progress<N>` token, the
+    /// router weights of `routerkpabs<N>`, and the router columns merged into the Feature
+    /// Transformer for `routerft<R>ft<R>`. The router weights and progress coefficients are
+    /// written next to `--output` (see `--router-output`, `--router-ft-by-ft-output`,
+    /// `--progress-output`) because a quantised `.bin` cannot hold them.
+    #[arg(long, value_name = "TOKENS")]
+    bucket_mode: Option<String>,
+    /// Where to write the `routerkpabs<N>` router weights. Defaults to the sidecar next to
+    /// `--output` with the same stem (`<output>.router.ckpt`), which `nnue-train --init-from` and
+    /// `net_to_yo` pick up automatically.
+    #[arg(long, requires = "bucket_mode")]
+    router_output: Option<PathBuf>,
+    /// Where to write the `routerft<R>ft<R>` router weights. Defaults to
+    /// `<output>.router-ftbyft.ckpt`.
+    #[arg(long, requires = "bucket_mode")]
+    router_ft_by_ft_output: Option<PathBuf>,
+    /// Where to write the `progress<N>` progress coefficients (`progress.bin` layout). Defaults
+    /// to `<output>.progress.bin`.
+    #[arg(long, requires = "bucket_mode")]
+    progress_output: Option<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,18 +162,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.input == args.output {
         return Err("input and output must be different paths".into());
     }
-    let routing = routing_from_assertions(args.assume_kingrank9, args.assume_progresskpabs)?;
+    let source = match args.bucket_mode.as_deref() {
+        Some(token) => {
+            let mode = BucketMode::parse(token)
+                .map_err(|error| format!("--bucket-mode {token:?} is invalid: {error}"))?;
+            Source::Composite(mode)
+        }
+        None => Source::Assumed(routing_from_assertions(
+            args.assume_kingrank9,
+            args.assume_progresskpabs,
+        )?),
+    };
 
     let input = File::open(&args.input)?;
     let mut reader = BufReader::new(input);
-    let weights = read_yo(&mut reader, routing)?;
+    let net = read_yo_net(&mut reader, source)?;
     reject_trailing_data(&mut reader)?;
 
     let output = File::create(&args.output)?;
     let mut writer = BufWriter::new(output);
-    weights.save_quantised(&mut writer, Some(nnue_format::layerstack_weights::FV_SCALE))?;
+    net.weights
+        .save_quantised(&mut writer, Some(nnue_format::layerstack_weights::FV_SCALE))?;
     writer.flush()?;
+
+    if let Some(router) = &net.router {
+        let path = args
+            .router_output
+            .clone()
+            .unwrap_or_else(|| router_sidecar_path(&args.output));
+        write_file(&path, |writer| router.write_to(writer))?;
+        println!("router weights written to {}", path.display());
+    }
+    if let Some(router) = &net.router_ft_by_ft {
+        let path = args
+            .router_ft_by_ft_output
+            .clone()
+            .unwrap_or_else(|| router_ft_by_ft_sidecar_path(&args.output));
+        write_file(&path, |writer| router.write_to(writer))?;
+        println!("ft-by-ft router weights written to {}", path.display());
+    }
+    if let Some(progress) = &net.progress {
+        let path = args
+            .progress_output
+            .clone()
+            .unwrap_or_else(|| progress_sidecar_path(&args.output));
+        write_file(&path, |writer| {
+            progress
+                .iter()
+                .try_for_each(|w| writer.write_all(&w.to_le_bytes()))
+        })?;
+        println!("progress coefficients written to {}", path.display());
+    }
     Ok(())
+}
+
+fn write_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut writer = BufWriter::new(File::create(path)?);
+    write(&mut writer)?;
+    writer.flush()
 }
 
 fn routing_from_assertions(
@@ -155,6 +240,28 @@ fn routing_from_assertions(
     }
 }
 
+/// 読み込みの前提。利用者が主張した bucket routing の規則。
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// `--assume-kingrank9` / `--assume-progresskpabs`。構造名の token を legacy の 3 種として
+    /// 読み、評価ファイルに progress / router の block は無いものとする。
+    Assumed(YaneuraOuRouting),
+    /// `--bucket-mode`。構造名の token が一致し、token が示す block を全て持つファイルを読む。
+    Composite(BucketMode),
+}
+
+/// 読み込んだ評価ファイルの中身。router 重みと progress 係数は量子化 `.bin` に入らないので、
+/// LayerStack の重みとは別に返す。
+struct YoNet {
+    weights: LayerStackWeights,
+    /// `routerkpabs<N>` の router 重み (dispatch 用 bias は推論側に無く、0)。
+    router: Option<RouterKPAbsWeights>,
+    /// `routerft<R>ft<R>` の router 重み (Feature Transformer の結合列から切り出したもの)。
+    router_ft_by_ft: Option<RouterFtByFtWeights>,
+    /// `progress<N>` の進行度係数 (`progress.bin` と同じ配列)。
+    progress: Option<Vec<f64>>,
+}
+
 /// 構造名の layer stack token と利用者が主張した routing の整合を確認する。
 /// 9 stack の `_K3K3` は、progress routing の net を 9 枠のまま書き出した評価ファイルにも
 /// 使われる (先頭 N 枠を進行度で選ぶ YaneuraOu 派生 build がある) ため、progress の主張でも受理する。
@@ -169,7 +276,12 @@ fn check_routing(layout: LayerStackLayout, routing: YaneuraOuRouting) -> io::Res
     }
 }
 
+#[cfg(test)]
 fn read_yo<R: BufRead>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result<LayerStackWeights> {
+    read_yo_net(reader, Source::Assumed(routing)).map(|net| net.weights)
+}
+
+fn read_yo_net<R: BufRead>(reader: &mut R, source: Source) -> io::Result<YoNet> {
     expect_u32(reader, YO_VERSION, "version")?;
     expect_u32(reader, YO_TOP_HASH, "top-level hash")?;
 
@@ -185,26 +297,33 @@ fn read_yo<R: BufRead>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result<
             format!("architecture string is not UTF-8: {error}"),
         )
     })?;
-    let detected = parse_yo_arch(arch)?;
-    check_routing(detected.layout, routing)?;
+    let composite = match source {
+        Source::Assumed(_) => None,
+        Source::Composite(mode) => Some(mode),
+    };
+    let detected = parse_yo_arch_with(arch, composite)?;
+    if let Source::Assumed(routing) = source {
+        check_routing(detected.layout, routing)?;
+    }
 
     expect_u32(reader, YO_FT_HASH, "feature-transformer hash")?;
     consume_optional_leb128_prefix(reader)?;
 
-    read_yo_tensors(
-        reader,
-        detected.feature_set.spec(),
-        detected.ft_out,
-        detected.l1_out,
-        detected.l2_out,
-        detected.num_buckets,
-    )
+    read_yo_tensors(reader, &detected, composite)
+}
+
+/// [`parse_yo_arch_with`] を legacy の routing 主張 (構造名の token は none / `K3K3` /
+/// `PROGRESS<N>` の 3 種) で呼ぶ。
+#[cfg(test)]
+fn parse_yo_arch(arch: &str) -> io::Result<DetectedArch> {
+    parse_yo_arch_with(arch, None)
 }
 
 /// YaneuraOu `GetArchitectureString()` (`ModelType=SFNNWithoutPsqt;Features=<name>(Friend)
 /// [<in>-><ft>x2],Network=<struct>{LayerStack=<n>}`) から feature set と次元を検出する。
 /// PSQT 付き (`SFNNWithoutPsqt` でない) や未知 feature は変換不可として reject。
-fn parse_yo_arch(arch: &str) -> io::Result<DetectedArch> {
+/// `composite` が `Some` のときは構造名の bucket token がそれと一致することを要求する。
+fn parse_yo_arch_with(arch: &str, composite: Option<BucketMode>) -> io::Result<DetectedArch> {
     if arch.split(',').any(|token| token == "Head=DenseConcat") || arch.contains("DenseConcat[") {
         return invalid_data("DenseConcat is not supported by YaneuraOu SFNN");
     }
@@ -266,14 +385,25 @@ fn parse_yo_arch(arch: &str) -> io::Result<DetectedArch> {
             ))
         })
         .and_then(parse_usize)?;
-    let (l1_out, l2_out, layout) = parse_network_dims(network, feature, ft_out)?;
+    let (l1_out, l2_out, suffix) = parse_network_dims(network, feature, ft_out)?;
+    let layout = match composite {
+        None => legacy_layout(network, &suffix)?,
+        Some(mode) => composite_layout(network, &suffix, mode)?,
+    };
 
     // 外部ファイル由来の arch 由来次元を、壊れた値 (0 次元 / 巨大値 → overflow・過大
     // allocation) の前に弾く健全性ガード (net_to_yo と対称)。LayerStack 数は構造名の
     // token が示す数と一致しなければ自己矛盾として reject する。
-    if ft_out == 0 || ft_out > MAX_FT_OUT || ft_out % 32 != 0 {
+    // ft-by-ft の Features は評価 net 本体の FT 幅 (nominal) を示し、ファイルの FT は
+    // router の `R` 列を足した物理幅で、SIMD の整列条件はその物理幅に掛かる。
+    let physical_ft_out = ft_out + ft_by_ft_columns(composite);
+    if ft_out == 0
+        || ft_out > MAX_FT_OUT
+        || physical_ft_out > MAX_FT_OUT
+        || !physical_ft_out.is_multiple_of(32)
+    {
         return invalid_data(format!(
-            "unsupported FT output dimension {ft_out} (expected a positive multiple of 32 up to {MAX_FT_OUT})"
+            "unsupported FT output dimension {physical_ft_out} (expected a positive multiple of 32 up to {MAX_FT_OUT})"
         ));
     }
     if l2_out == 0 || l2_out > MAX_HIDDEN_DIM {
@@ -304,9 +434,60 @@ fn parse_yo_arch(arch: &str) -> io::Result<DetectedArch> {
     })
 }
 
-/// Network 構造名から L1/L2 出力次元と layer stack token を復元する。既定 `SFNN-1536`(-V2) は
-/// `HalfKA_hm2`/1536 専用で 16/32・K3K3、それ以外は生成器同形の
-/// `SFNN_<GEN_KEY>_<ft>_<h1>_<h2>[_K3K3 | _PROGRESS<N>]` から `l1_out = h1 + 1`, `l2_out = h2` を取る。
+/// `routerft<R>ft<R>` の評価ファイルが nominal の FT 幅に足して持つ列数 `R`。
+fn ft_by_ft_columns(composite: Option<BucketMode>) -> usize {
+    match composite.and_then(|mode| mode.router) {
+        Some(RouterSubMode::FtByFt { r }) => r as usize,
+        _ => 0,
+    }
+}
+
+/// 構造名の bucket token (`suffix`、小文字) を legacy の 3 種 (none / `k3k3` / `progress<N>`)
+/// として解釈する。
+fn legacy_layout(network: &str, suffix: &str) -> io::Result<LayerStackLayout> {
+    match suffix {
+        "" => Ok(LayerStackLayout::Single),
+        "k3k3" => Ok(LayerStackLayout::King3x3),
+        token if token.starts_with("progress") && !token.contains('_') => {
+            let buckets = parse_usize(&token["progress".len()..])?;
+            if buckets == 0 {
+                return invalid_data(format!(
+                    "Network `{network}` has a zero progress bucket count"
+                ));
+            }
+            Ok(LayerStackLayout::Progress(buckets))
+        }
+        _ => invalid_data(format!(
+            "unsupported Network structure `{network}` (supported layer stack tokens are none, k3k3, or a single progress<N>; pass --bucket-mode for composite tokens)"
+        )),
+    }
+}
+
+/// 構造名の bucket token (`suffix`、小文字) が `--bucket-mode` と同じ合成 bucket を表すことを
+/// 確認する。
+fn composite_layout(network: &str, suffix: &str, mode: BucketMode) -> io::Result<LayerStackLayout> {
+    let named = if suffix.is_empty() {
+        BucketMode::NONE
+    } else {
+        BucketMode::parse(suffix).map_err(|error| {
+            invalid_data_err(format!(
+                "Network `{network}` has an unsupported bucket token `{suffix}`: {error}"
+            ))
+        })?
+    };
+    if named.canonical_token() != mode.canonical_token() {
+        return invalid_data(format!(
+            "Network `{network}` has bucket token `{}`, which disagrees with --bucket-mode `{}`",
+            named.canonical_token(),
+            mode.canonical_token()
+        ));
+    }
+    Ok(LayerStackLayout::Composite(mode))
+}
+
+/// Network 構造名から L1/L2 出力次元と bucket token (小文字、無ければ空) を復元する。既定
+/// `SFNN-1536`(-V2) は `HalfKA_hm2`/1536 専用で 16/32・`k3k3`、それ以外は生成器同形の
+/// `SFNN_<GEN_KEY>_<ft>_<h1>_<h2>[_<bucket token>...]` から `l1_out = h1 + 1`, `l2_out = h2` を取る。
 /// `nnue_arch_gen.py` は生成名を大文字化する (`arch.upper()`) ため、実 YaneuraOu net
 /// の構造名は大文字だが、大小どちらの綴りも受理する。
 /// `feature`/`ft_out` は Features トークンとの整合を照合するために受け取る。
@@ -314,7 +495,7 @@ fn parse_network_dims(
     network: &str,
     feature: &YoFeature,
     ft_out: usize,
-) -> io::Result<(usize, usize, LayerStackLayout)> {
+) -> io::Result<(usize, usize, String)> {
     // 生成名の casing は環境差があるため大文字に正規化して照合する
     // (数字・アンダースコアは大文字化の影響を受けない)。
     let net_upper = network.to_ascii_uppercase();
@@ -325,32 +506,14 @@ fn parse_network_dims(
                 feature.yo_name
             ));
         }
-        return Ok((16, 32, LayerStackLayout::King3x3));
+        return Ok((16, 32, "k3k3".to_string()));
     }
     let body = net_upper.strip_prefix("SFNN_").ok_or_else(|| {
         invalid_data_err(format!(
-            "unsupported Network structure `{network}` (expected SFNN-1536 or SFNN_<key>_<ft>_<h1>_<h2>[_k3k3|_progress<N>])"
+            "unsupported Network structure `{network}` (expected SFNN-1536 or SFNN_<key>_<ft>_<h1>_<h2>[_<bucket token>])"
         ))
     })?;
     let parts: Vec<&str> = body.split('_').collect();
-    let layout = match parts.get(4..) {
-        Some([]) => LayerStackLayout::Single,
-        Some(["K3K3"]) => LayerStackLayout::King3x3,
-        Some([token]) if token.starts_with("PROGRESS") => {
-            let buckets = parse_usize(&token["PROGRESS".len()..])?;
-            if buckets == 0 {
-                return invalid_data(format!(
-                    "Network `{network}` has a zero progress bucket count"
-                ));
-            }
-            LayerStackLayout::Progress(buckets)
-        }
-        _ => {
-            return invalid_data(format!(
-                "unsupported Network structure `{network}` (supported layer stack tokens are none, k3k3, or a single progress<N>)"
-            ));
-        }
-    };
     if parts.len() < 4 || parts[0] != feature.gen_key.to_ascii_uppercase() {
         return invalid_data(format!(
             "Network structure `{network}` does not match feature `{}`",
@@ -373,7 +536,8 @@ fn parse_network_dims(
             "Network `{network}` hidden dimensions out of range (h1={h1}, h2={h2}, max {MAX_HIDDEN_DIM})"
         ));
     }
-    Ok((h1 + 1, h2, layout))
+    let suffix = parts[4..].join("_").to_ascii_lowercase();
+    Ok((h1 + 1, h2, suffix))
 }
 
 fn between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -387,30 +551,66 @@ fn parse_usize(value: &str) -> io::Result<usize> {
         .map_err(|error| invalid_data_err(format!("expected integer, got `{value}`: {error}")))
 }
 
-/// FT hash 直後の tensor 本体 (FT bias/weight LEB128 + 各 bucket の fc hash + L1/L2/L3
-/// affine) を読み、逆量子化して [`LayerStackWeights`] に組む。次元は caller が arch
+/// FT hash 直後の tensor 本体 (FT bias/weight LEB128、`--bucket-mode` の progress / router
+/// block、各 bucket の fc hash + L1/L2/L3 affine) を読み、逆量子化する。次元は caller が arch
 /// 検出結果から渡す。
 fn read_yo_tensors<R: BufRead>(
     reader: &mut R,
-    feature_set: FeatureSetSpec,
-    ft_out: usize,
-    l1_out: usize,
-    l2_out: usize,
-    num_buckets: usize,
-) -> io::Result<LayerStackWeights> {
-    let ft_b_i16 = read_leb128_tensor_i16(reader, Some(ft_out))?;
-    let ft_w_i16 = read_leb128_tensor_i16(reader, Some(feature_set.ft_in() * ft_out))?;
+    detected: &DetectedArch,
+    composite: Option<BucketMode>,
+) -> io::Result<YoNet> {
+    let DetectedArch {
+        feature_set,
+        ft_out,
+        l1_out,
+        l2_out,
+        num_buckets,
+        ..
+    } = *detected;
+    let spec = feature_set.spec();
+    let ft_in = spec.ft_in();
+    let router_columns = ft_by_ft_columns(composite);
+    let physical_ft_out = ft_out + router_columns;
+    let ft_b_i16 = read_leb128_tensor_i16(reader, Some(physical_ft_out))?;
+    let ft_w_i16 = read_leb128_tensor_i16(reader, Some(ft_in * physical_ft_out))?;
     let qa = QA as f32;
+    let ft_b: Vec<f32> = ft_b_i16.into_iter().map(|v| v as f32 / qa).collect();
+    let ft_w: Vec<f32> = ft_w_i16.into_iter().map(|v| v as f32 / qa).collect();
 
-    let mut weights = LayerStackWeights::zeroed(feature_set, ft_out, l1_out, l2_out, num_buckets);
-    weights.ft_b = ft_b_i16
-        .into_iter()
-        .map(|value| value as f32 / qa)
-        .collect();
-    weights.ft_w = ft_w_i16
-        .into_iter()
-        .map(|value| value as f32 / qa)
-        .collect();
+    let mut weights = LayerStackWeights::zeroed(spec, ft_out, l1_out, l2_out, num_buckets);
+    let mut router_ft_by_ft = None;
+    if let Some(RouterSubMode::FtByFt { r }) = composite.and_then(|mode| mode.router) {
+        let layout = FtByFtLayout::new((r * r) as usize, ft_out).map_err(|error| {
+            invalid_data_err(format!("not a valid ft-by-ft configuration: {error}"))
+        })?;
+        let (normal_w, normal_b, router_w, router_b) =
+            split_ft_by_ft_columns(&ft_w, &ft_b, ft_in, &layout);
+        weights.ft_w = normal_w;
+        weights.ft_b = normal_b;
+        router_ft_by_ft = Some(
+            RouterFtByFtWeights::from_parts(
+                ft_in,
+                layout.r,
+                router_w.into_iter().map(f64::from).collect(),
+                router_b.into_iter().map(f64::from).collect(),
+            )
+            .map_err(invalid_data_err)?,
+        );
+    } else {
+        weights.ft_w = ft_w;
+        weights.ft_b = ft_b;
+    }
+
+    let mut progress = None;
+    let mut router = None;
+    if let Some(mode) = composite {
+        if mode.progress.is_some() {
+            progress = Some(read_progress_block(reader)?);
+        }
+        if let Some(RouterSubMode::Kpabs { n }) = mode.router {
+            router = Some(read_router_kpabs_block(reader, n as usize)?);
+        }
+    }
 
     let l2_in = (l1_out - 1) * 2;
     for bucket in 0..num_buckets {
@@ -434,7 +634,52 @@ fn read_yo_tensors<R: BufRead>(
         weights.l3_w[l3_w_start..l3_w_start + l2_out].copy_from_slice(&dense_weights);
     }
 
-    Ok(weights)
+    Ok(YoNet {
+        weights,
+        router,
+        router_ft_by_ft,
+        progress,
+    })
+}
+
+/// `progress<N>` の進行度 block (`Progress::Parameters`: Q16.16 の bias と
+/// `[SQ_NB][FE_END]` の重み) を読み、`progress.bin` と同じ並びの f64 に戻す。tatara の進行度
+/// model は bias 項を持たないので、非 0 の bias は表現できず reject する。
+fn read_progress_block<R: Read>(reader: &mut R) -> io::Result<Vec<f64>> {
+    let hash = read_u32(reader)?;
+    if hash != YO_PROGRESS_HASH {
+        return invalid_data(format!(
+            "progress block hash mismatch: expected {YO_PROGRESS_HASH:#010x}, got {hash:#010x} \
+             (a file without an embedded progress block is read with --assume-progresskpabs)"
+        ));
+    }
+    let bias = read_i32(reader)?;
+    if bias != 0 {
+        return invalid_data(format!(
+            "progress block has a non-zero bias ({bias} in Q16.16), which tatara's progress \
+             model cannot represent"
+        ));
+    }
+    read_q16_block(reader, SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS)
+}
+
+/// `routerkpabs<N>` の router block (`weights_q16_[SQ_NB][FE_END][n]`、bias 無し) を読む。
+fn read_router_kpabs_block<R: Read>(reader: &mut R, n: usize) -> io::Result<RouterKPAbsWeights> {
+    expect_u32(reader, YO_ROUTER_KPABS_HASH, "router block hash")?;
+    let w = read_q16_block(reader, SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS * n)?;
+    Ok(RouterKPAbsWeights {
+        num_buckets: n,
+        w,
+        bias: vec![0.0; n],
+    })
+}
+
+fn read_q16_block<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<f64>> {
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(f64::from(read_i32(reader)?) / Q16_SCALE);
+    }
+    Ok(out)
 }
 
 fn consume_optional_leb128_prefix<R: BufRead>(reader: &mut R) -> io::Result<()> {
@@ -1084,5 +1329,120 @@ mod tests {
 
         let error = read_yo(&mut Cursor::new(bytes), YaneuraOuRouting::KingRank9).unwrap_err();
         assert!(error.to_string().contains("K3K3"), "got: {error}");
+    }
+
+    fn mode(token: &str) -> BucketMode {
+        BucketMode::parse(token).unwrap()
+    }
+
+    fn read_composite(bytes: Vec<u8>, token: &str) -> io::Result<YoNet> {
+        let mut reader = Cursor::new(bytes);
+        let net = read_yo_net(&mut reader, Source::Composite(mode(token)))?;
+        reject_trailing_data(&mut reader)?;
+        Ok(net)
+    }
+
+    #[test]
+    fn kpabs_router_progress_and_shared_buckets_round_trip() {
+        let token = "progress2_routerkpabs4_wsb";
+        let buckets = mode(token).total_buckets() as usize;
+        assert_eq!(buckets, 10);
+        let w = distinct_weights(FeatureSet::HalfKaHmMerged, 32, 4, 8, buckets);
+        let mut router = RouterKPAbsWeights::zeroed(4);
+        for (i, v) in router.w.iter_mut().enumerate() {
+            *v = ((i % 13) as i32 - 6) as f64 / 64.0;
+        }
+        let mut bytes = Vec::new();
+        nnue_format::save_yaneuraou_with_bucket_mode(&mut bytes, &w, mode(token), Some(&router))
+            .unwrap();
+
+        let net = read_composite(bytes, token).unwrap();
+        assert_same_weights(&net.weights, &w);
+        let read = net.router.expect("router block");
+        assert_eq!(read.num_buckets, 4);
+        assert_eq!(read.w, router.w);
+        assert!(read.bias.iter().all(|&b| b == 0.0));
+        assert_eq!(
+            net.progress.expect("progress block").len(),
+            SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS
+        );
+        assert!(net.router_ft_by_ft.is_none());
+    }
+
+    #[test]
+    fn ft_by_ft_router_is_split_out_of_the_physical_ft() {
+        let token = "routerft2ft2_wsb";
+        let buckets = mode(token).total_buckets() as usize;
+        assert_eq!(buckets, 5);
+        let (ft_out, r) = (62_usize, 2_usize);
+        let layout = FtByFtLayout::new(r * r, ft_out).unwrap();
+        let mut w = distinct_weights(FeatureSet::HalfKaHmMerged, ft_out, 4, 8, buckets);
+        let ft_in = w.feature_set.ft_in();
+        for (i, v) in w.ft_b.iter_mut().enumerate() {
+            *v = ((i % 7) as i16 - 3) as f32 / QA as f32;
+        }
+        let router_w: Vec<f32> = (0..ft_in * r)
+            .map(|i| ((i % 9) as i16 - 4) as f32 / QA as f32)
+            .collect();
+        let router_b: Vec<f32> = vec![3.0 / QA as f32, -2.0 / QA as f32];
+        let mut bytes = Vec::new();
+        nnue_format::save_yaneuraou_combined(
+            &mut bytes,
+            &w,
+            mode(token),
+            &layout,
+            &router_w,
+            &router_b,
+        )
+        .unwrap();
+
+        let net = read_composite(bytes, token).unwrap();
+        assert_same_weights(&net.weights, &w);
+        assert_eq!(net.weights.ft_b, w.ft_b);
+        let read = net.router_ft_by_ft.expect("ft-by-ft router");
+        assert_eq!((read.ft_in(), read.r()), (ft_in, r));
+        let (read_w, read_b) = read.to_f32();
+        assert_eq!(read_w, router_w);
+        assert_eq!(read_b, router_b);
+        assert!(net.router.is_none());
+    }
+
+    #[test]
+    fn plain_composite_tokens_read_without_router_blocks() {
+        let token = "hand4_k3k3";
+        let buckets = mode(token).total_buckets() as usize;
+        let w = distinct_weights(FeatureSet::HalfKaHmMerged, 32, 4, 8, buckets);
+        let mut bytes = Vec::new();
+        nnue_format::save_yaneuraou_with_bucket_mode(&mut bytes, &w, mode(token), None).unwrap();
+        let net = read_composite(bytes, token).unwrap();
+        assert_same_weights(&net.weights, &w);
+        assert!(net.router.is_none() && net.progress.is_none());
+    }
+
+    #[test]
+    fn composite_token_must_match_the_network_name() {
+        let w = distinct_weights(FeatureSet::HalfKaHmMerged, 32, 4, 8, 4);
+        let mut bytes = Vec::new();
+        nnue_format::save_yaneuraou_with_bucket_mode(&mut bytes, &w, mode("hand4"), None).unwrap();
+        let error = read_composite(bytes, "hand16").err().unwrap();
+        assert!(error.to_string().contains("disagrees"), "got: {error}");
+    }
+
+    #[test]
+    fn progress_token_requires_the_embedded_block() {
+        // `--assume-progresskpabs` 向けの書き出しには progress block が無い。
+        let w = distinct_weights(FeatureSet::HalfKaHmMerged, 32, 4, 8, 4);
+        let mut bytes = Vec::new();
+        nnue_format::save_yaneuraou_with_routing(&mut bytes, &w, YaneuraOuRouting::ProgressKpAbs)
+            .unwrap();
+        let error = read_composite(bytes, "progress4").err().unwrap();
+        assert!(error.to_string().contains("progress block"), "got: {error}");
+    }
+
+    #[test]
+    fn legacy_routing_rejects_composite_network_names() {
+        let arch = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->32x2],Network=SFNN_HALFKAHM2_32_3_8_PROGRESS2_ROUTERKPABS4{LayerStack=8}";
+        let error = parse_yo_arch(arch).unwrap_err();
+        assert!(error.to_string().contains("--bucket-mode"), "got: {error}");
     }
 }

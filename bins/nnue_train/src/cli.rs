@@ -2187,11 +2187,12 @@ pub(crate) struct LayerstackArgs {
     #[arg(long, default_value_t = 1)]
     pub(crate) top_k_min: usize,
 
-    /// `router` only: resume the router's weights + Adam optimizer state
-    /// from a `{net_id}-{sb}.router.ckpt` sidecar file written by a previous
-    /// `router` run (independent of `--resume`, which only restores the
-    /// main eval net). Omit to start the router from a fresh random
-    /// initialization even when `--resume` is also given.
+    /// `router` only: start the router from the weights in a `{net_id}-{sb}.router.ckpt`
+    /// (`routerkpabs<N>`) or `{net_id}-{sb}.router-ftbyft.ckpt` (`routerft<R>ft<R>`) sidecar
+    /// written by a previous run or by `net_from_yo`. Only the weights are read; the router's
+    /// optimizer state starts fresh. Independent of `--resume`, which only restores the main eval
+    /// net. With `--init-from` this is optional: the sidecar next to the `.bin` with the same stem
+    /// is used when it exists. Otherwise the router starts from a random initialization.
     #[arg(long)]
     pub(crate) router_resume: Option<PathBuf>,
 

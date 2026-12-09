@@ -14,6 +14,7 @@
 //! - `layerstack_weights`: LayerStack quantised binary
 //!   (HalfKA_hm + 9-bucket LayerStack) の save / load
 //! - `simple_weights`: Simple 4 層 (bucket 無し) quantised binary の save / load
+//! - `sidecar`: 量子化 `.bin` に付随する router 重み / progress 係数ファイルの置き場所の規則
 //! - `yaneuraou`: YaneuraOu SFNNWithoutPsqt evaluation file の save
 
 pub mod arch_kind;
@@ -21,6 +22,7 @@ pub mod dense_concat;
 pub mod halfka_psqt;
 pub mod header;
 pub mod layerstack_weights;
+pub mod sidecar;
 pub mod simple_weights;
 pub mod yaneuraou;
 

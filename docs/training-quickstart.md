@@ -169,6 +169,12 @@ i8x2 warm start.
 If you also pass `--freeze-ft`, the source piece weights must already
 satisfy the export range and parity.
 
+With a router bucket mode (`routerkpabs<N>` / `routerft<R>ft<R>`), `--init-from` also starts the
+router from the `.router.ckpt` / `.router-ftbyft.ckpt` file next to the `.bin` (same stem), or from
+`--router-resume` when given; only the weights are read and the router's optimizer state is reset.
+Without either, the router starts from a random initialization and a warning is printed. A
+YaneuraOu net is converted with `net_from_yo --bucket-mode`, which writes these sidecars.
+
 ## Key options
 
 `nnue-train`'s CLI defaults are small, for smoke testing. The ones you mainly

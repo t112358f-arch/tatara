@@ -134,6 +134,37 @@ tatara の評価・学習ツールは保存された bucket 数 (9) で進行度
 で保存数より少ない bucket 数を指定でき、`LS_BUCKET_MODE=progresskpabsq16` で整数の進行度
 計算を選べる。
 
+## 合成 bucket (`--bucket-mode`)
+
+hand / king / progress / router / `wsb` を組み合わせた net は、学習時の `--bucket-mode` token
+を `net_to_yo --bucket-mode <token>` にそのまま渡して変換する (`--assume-*` とは排他)。
+LayerStack 数は token の総 bucket 数 (`wsb` の共有 bucket を含む) で、入力 `.bin` と一致
+しなければエラーになる。Network 名には token の正規形が入る。
+
+量子化 `.bin` は LayerStack の重みしか持たないため、token の成分ごとに補助ファイルが要る。
+学習が `{net_id}-{sb}.bin` と同時に書く sidecar を、変換時は `--input` と同じ stem のものから
+自動で探す。flag で明示すればそちらが優先される。
+
+| token の成分 | flag | 自動で探す sidecar |
+|---|---|---|
+| `progress<N>` | `--progress` | `<input>.progress.bin` |
+| `routerkpabs<N>` | `--router` | `<input>.router.ckpt` |
+| `routerft<R>ft<R>` | `--router-ft-by-ft` | `<input>.router-ftbyft.ckpt` |
+
+- `progress<N>` の係数は出力へ埋め込まれる。学習に使った `progress.bin` を渡すこと
+  (指定が無いと係数 0 の進行度になるため、sidecar も見つからなければエラーにする)。
+- `routerft<R>ft<R>` の router 重みは評価 net の Feature Transformer へ列方向に結合され、
+  出力の物理 FT 幅は `ft_out + R` になる。router の候補数は token の `R * R` で、LayerStack
+  総数 (`progress4_routerft2ft2_wsb` なら 20) とは独立。物理 FT 幅は 32 の倍数が必要。
+- spec bucket、Threat、PSQT、EffectBucket は YaneuraOu に受け皿が無く、変換できない。
+
+```bash
+cargo run --release -p net-to-yo -- \
+  --input /path/to/net-100.bin \
+  --output /path/to/eval/nn.bin \
+  --bucket-mode progress8_routerkpabs16_wsb
+```
+
 ## 対応する feature set と次元
 
 tatara の 5 feature set はいずれも YaneuraOu SFNN feature と同一の

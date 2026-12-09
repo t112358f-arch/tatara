@@ -51,8 +51,19 @@ impl SaveQuantisedExport for nnue_format::LayerStackWeights {
                     // のまま) と router 重みを、保存するこの瞬間にだけ列方向
                     // に結合する (spec.md 16節、`docs/decisions/router-ft-by-ft.md`)。
                     let ft_out = self.ft_b.len();
+                    // router の候補数は token の `R * R`。LayerStack 総数 (`self.num_buckets`)
+                    // は hand / king / progress / wsb の成分も含むので、そこからは導かない。
+                    let Some(shogi_features::bucket_mode::RouterSubMode::FtByFt { r }) =
+                        bucket_mode.router
+                    else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "ft-by-ft router weights are loaded but --bucket-mode has no \
+                             routerft<R>ft<R> component",
+                        ));
+                    };
                     let layout =
-                        shogi_features::router_ftbyft::FtByFtLayout::new(self.num_buckets, ft_out)
+                        shogi_features::router_ftbyft::FtByFtLayout::new((r * r) as usize, ft_out)
                             .map_err(|e| {
                                 std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
                             })?;

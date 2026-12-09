@@ -503,6 +503,35 @@ pub(crate) fn validate_bucket_mode(
     }
 }
 
+/// router の初期重みを読むファイル。`--router-resume` の明示指定を優先し、無ければ
+/// `--init-from` の `.bin` と同じ stem の sidecar (`sidecar_of(.bin)`) が存在するときそれを使う。
+/// `--init-ft-only` は FT だけを取り込むので sidecar は探さない。
+fn router_initial_weights_path(
+    cli: &Cli,
+    router_resume: Option<&std::path::Path>,
+    sidecar_of: fn(&std::path::Path) -> PathBuf,
+) -> Option<PathBuf> {
+    if let Some(path) = router_resume {
+        return Some(path.to_path_buf());
+    }
+    let init = cli.init_from.as_deref().filter(|_| !cli.init_ft_only)?;
+    Some(sidecar_of(init)).filter(|path| path.is_file())
+}
+
+/// `--init-from` で事前学習済みの net から始めるのに router が乱数初期化になるときの警告。
+/// 事前学習済みの LayerStack は router の割り当てを前提に学習されているため、乱数の router
+/// では割り当てが合わない。
+fn warn_router_random_init_with_init_from(cli: &Cli) {
+    if cli.init_from.is_some() && !cli.init_ft_only {
+        eprintln!(
+            "[train] warning: --init-from has no router weights to start from (pass \
+             --router-resume, or keep the `.router.ckpt` / `.router-ftbyft.ckpt` sidecar next to \
+             the .bin); the router starts from a random initialization, which does not match the \
+             loaded LayerStacks"
+        );
+    }
+}
+
 /// `--bucket-mode` が `routerft<R>ft<R>` のとき [`crate::router_ftbyft::FtByFtLayout`] を検証・
 /// 構築して返す (`--ft-out` が奇数ならわかりやすいエラーで reject)。router 成分が無い、または
 /// `routerkpabs<N>` なら `Ok(None)` (既存パスは本 module に一切依存しない)。実装の選択は
@@ -1114,21 +1143,41 @@ pub(crate) fn run_training(
                 let layout = ft_by_ft_layout
                     .expect("validate_router_arch already computed the layout for ft-by-ft");
                 let ft_in = feature_set.ft_in();
-                match &layerstack.router_resume {
+                match router_initial_weights_path(
+                    cli,
+                    layerstack.router_resume.as_deref(),
+                    nnue_format::sidecar::router_ft_by_ft_sidecar_path,
+                ) {
                     Some(p) => {
                         println!(
-                            "[train] resuming ft-by-ft router weights + Adam state: {}",
+                            "[train] starting ft-by-ft router from weights in {}",
                             p.display()
                         );
-                        return Err(format!(
-                            "--router-resume is not yet implemented for --bucket-mode \
-                             routerft<R>ft<R> (path given: {}); omit --router-resume to start \
-                             from a random init",
-                            p.display()
-                        )
-                        .into());
+                        let weights = std::fs::File::open(&p)
+                            .and_then(|mut f| {
+                                shogi_features::router_ftbyft::RouterFtByFtWeights::read_from(
+                                    &mut f,
+                                )
+                            })
+                            .map_err(|e| -> Box<dyn std::error::Error> {
+                                format!("failed to load router weights {}: {e}", p.display()).into()
+                            })?;
+                        if weights.ft_in() != ft_in || weights.r() != layout.r {
+                            return Err(format!(
+                                "router weights {} have (ft_in={}, R={}) but --bucket-mode needs \
+                                 (ft_in={ft_in}, R={})",
+                                p.display(),
+                                weights.ft_in(),
+                                weights.r(),
+                                layout.r
+                            )
+                            .into());
+                        }
+                        shogi_features::router_ftbyft::RouterFtByFt::init_with_weights(weights)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     }
                     None => {
+                        warn_router_random_init_with_init_from(cli);
                         println!(
                             "[train] router (ft-by-ft): random init, (ft_in={ft_in}, R={}) weight \
                              matrix over the SAME sparse input as the eval net's FT",
@@ -1181,31 +1230,34 @@ pub(crate) fn run_training(
             }
             shogi_features::bucket_mode::RouterSubMode::Kpabs { n } => {
                 let router_n_value = n as usize;
-                match &layerstack.router_resume {
+                match router_initial_weights_path(
+                    cli,
+                    layerstack.router_resume.as_deref(),
+                    nnue_format::sidecar::router_sidecar_path,
+                ) {
                     Some(p) => {
-                        println!(
-                            "[train] resuming router weights + Adam state: {}",
-                            p.display()
-                        );
-                        shogi_features::router_kpabs::RouterKPAbs::load_full(p).map_err(
-                            |e| -> Box<dyn std::error::Error> {
-                                format!("failed to load --router-resume {}: {e}", p.display())
-                                    .into()
-                            },
-                        )?;
-                        let loaded_buckets =
-                            shogi_features::router_kpabs::RouterKPAbs::num_buckets()
-                                .expect("router weights were just loaded via load_full");
-                        if loaded_buckets != router_n_value {
+                        println!("[train] starting router from weights in {}", p.display());
+                        let weights = std::fs::File::open(&p)
+                            .and_then(|mut f| {
+                                shogi_features::router_kpabs::RouterKPAbsWeights::read_from(&mut f)
+                            })
+                            .map_err(|e| -> Box<dyn std::error::Error> {
+                                format!("failed to load router weights {}: {e}", p.display()).into()
+                            })?;
+                        if weights.num_buckets != router_n_value {
                             return Err(format!(
-                                "--router-resume {} has {loaded_buckets} buckets but \
+                                "router weights {} have {} buckets but \
                                  --bucket-mode ...routerkpabs{router_n_value} was given",
-                                p.display()
+                                p.display(),
+                                weights.num_buckets
                             )
                             .into());
                         }
+                        shogi_features::router_kpabs::RouterKPAbs::init_with_weights(weights)
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     }
                     None => {
+                        warn_router_random_init_with_init_from(cli);
                         println!(
                             "[train] router: random init (progress8kpabs-shaped linear model x{})",
                             router_n_value
@@ -3825,6 +3877,47 @@ mod tests {
         argv.extend_from_slice(extra);
         argv.push("layerstack");
         Cli::try_parse_from(argv).expect("cli parse")
+    }
+
+    #[test]
+    fn router_weights_come_from_the_explicit_path_then_the_init_from_sidecar() {
+        use nnue_format::sidecar::router_sidecar_path;
+
+        let dir = std::env::temp_dir().join(format!("router-init-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("net-5.bin");
+        let sidecar = dir.join("net-5.router.ckpt");
+        let _ = std::fs::remove_file(&sidecar);
+        let bin_arg = bin.to_str().unwrap();
+
+        // 学習を新規に始めるときは router の出所は無い。
+        assert_eq!(
+            router_initial_weights_path(&parse(&[]), None, router_sidecar_path),
+            None
+        );
+        // sidecar が無ければ無し、あればそれを使う。
+        let init = parse(&["--init-from", bin_arg]);
+        assert_eq!(
+            router_initial_weights_path(&init, None, router_sidecar_path),
+            None
+        );
+        std::fs::write(&sidecar, b"").unwrap();
+        assert_eq!(
+            router_initial_weights_path(&init, None, router_sidecar_path),
+            Some(sidecar.clone())
+        );
+        // 明示指定が sidecar に優先する。
+        let explicit = PathBuf::from("/explicit/router.ckpt");
+        assert_eq!(
+            router_initial_weights_path(&init, Some(&explicit), router_sidecar_path),
+            Some(explicit)
+        );
+        // FT だけ取り込む run は sidecar を探さない。
+        let ft_only = parse(&["--init-from", bin_arg, "--init-ft-only"]);
+        assert_eq!(
+            router_initial_weights_path(&ft_only, None, router_sidecar_path),
+            None
+        );
     }
 
     #[test]
