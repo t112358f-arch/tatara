@@ -821,11 +821,6 @@ pub(crate) fn run_training(
     let (teacher_shuffle_buffer_mib, teacher_shuffle) = resolve_teacher_shuffle(cli);
 
     let head = layerstack_head.ok_or("a LayerStack head is required")?;
-    if head == nnue_format::LayerStackHead::DenseConcat
-        && cli.output_format == OutputFormatArg::Yaneuraou
-    {
-        return Err("DenseConcat cannot be converted to YaneuraOu SFNN".into());
-    }
     // Threat profile の解決。`off` は base と bit-identical (None)。
     let threat_profile = match layerstack.threat_profile.as_str() {
         "off" => None,
@@ -960,6 +955,15 @@ pub(crate) fn run_training(
         .into());
     }
     let ft_by_ft_layout = validate_router_arch(bucket_mode, layerstack.ft_out)?;
+    if cli.output_format == OutputFormatArg::Yaneuraou
+        && head == nnue_format::LayerStackHead::DenseConcat
+        && ft_by_ft_layout.is_some()
+    {
+        return Err(
+            "--output-format yaneuraou cannot combine --layerstack-head dense-concat with routerft<R>ft<R>"
+                .into(),
+        );
+    }
     if cli.output_format == OutputFormatArg::Yaneuraou
         && threat_profile.is_some()
         && ft_by_ft_layout.is_some()

@@ -3,17 +3,19 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{ArgGroup, Parser};
-use nnue_format::layerstack_weights::{QA, QB, pad32, read_leb128_tensor_i16};
+use nnue_format::layerstack_weights::{
+    QA, QB, feature_spec_from_arch, pad32, read_leb128_tensor_i16,
+};
 use nnue_format::sidecar::{
     progress_sidecar_path, router_ft_by_ft_sidecar_path, router_sidecar_path,
 };
 use nnue_format::yaneuraou::{YO_PROGRESS_HASH, YO_ROUTER_KPABS_HASH};
-use nnue_format::{LayerStackWeights, YaneuraOuRouting};
-use shogi_features::FeatureSet;
+use nnue_format::{LayerStackHead, LayerStackWeights, YaneuraOuRouting};
 use shogi_features::bucket_mode::{BucketMode, RouterSubMode};
 use shogi_features::progress_kpabs::SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS;
 use shogi_features::router_ftbyft::{FtByFtLayout, RouterFtByFtWeights, split_ft_by_ft_columns};
 use shogi_features::router_kpabs::RouterKPAbsWeights;
+use shogi_features::{FeatureSet, FeatureSetSpec};
 
 /// YaneuraOu SFNNwoPSQT ビルドが評価ファイルに埋め込む 4 つのハッシュ。SFNNwoPSQT
 /// では feature set / 次元に依らず固定定数。version 以外は YaneuraOu 側で warning
@@ -99,7 +101,13 @@ impl LayerStackLayout {
 /// YaneuraOu arch 文字列から読み取った変換対象アーキ。
 #[derive(Debug, Clone, Copy)]
 struct DetectedArch {
+    /// 検出した feature set (変換本体は `spec` を使う。テストで参照する)。
+    #[allow(dead_code)]
     feature_set: FeatureSet,
+    /// feature set に Threat (profile と幅) を反映した spec。
+    spec: FeatureSetSpec,
+    /// dense head (`Head=DenseConcat` token が無ければ SplitSkip)。
+    head: LayerStackHead,
     ft_out: usize,
     l1_out: usize,
     l2_out: usize,
@@ -283,7 +291,8 @@ fn read_yo<R: BufRead>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result<
 
 fn read_yo_net<R: BufRead>(reader: &mut R, source: Source) -> io::Result<YoNet> {
     expect_u32(reader, YO_VERSION, "version")?;
-    expect_u32(reader, YO_TOP_HASH, "top-level hash")?;
+    // top hash は head ごとに違う (DenseConcat は SplitSkip の値と XOR) ので、arch を読んでから照合する。
+    let top_hash = read_u32(reader)?;
 
     let arch_len = read_u32(reader)? as usize;
     if arch_len == 0 || arch_len > 16_384 {
@@ -302,6 +311,13 @@ fn read_yo_net<R: BufRead>(reader: &mut R, source: Source) -> io::Result<YoNet> 
         Source::Composite(mode) => Some(mode),
     };
     let detected = parse_yo_arch_with(arch, composite)?;
+    let expected_top_hash = detected.head.hash(YO_TOP_HASH);
+    if top_hash != expected_top_hash {
+        return invalid_data(format!(
+            "top-level hash mismatch: expected {expected_top_hash:#010x} for the {:?} head, got {top_hash:#010x}",
+            detected.head
+        ));
+    }
     if let Source::Assumed(routing) = source {
         check_routing(detected.layout, routing)?;
     }
@@ -324,9 +340,6 @@ fn parse_yo_arch(arch: &str) -> io::Result<DetectedArch> {
 /// PSQT 付き (`SFNNWithoutPsqt` でない) や未知 feature は変換不可として reject。
 /// `composite` が `Some` のときは構造名の bucket token がそれと一致することを要求する。
 fn parse_yo_arch_with(arch: &str, composite: Option<BucketMode>) -> io::Result<DetectedArch> {
-    if arch.split(',').any(|token| token == "Head=DenseConcat") || arch.contains("DenseConcat[") {
-        return invalid_data("DenseConcat is not supported by YaneuraOu SFNN");
-    }
     if !arch.starts_with("ModelType=SFNNWithoutPsqt;") {
         return invalid_data(format!(
             "unsupported YaneuraOu architecture (expected ModelType=SFNNWithoutPsqt): `{arch}`"
@@ -385,7 +398,10 @@ fn parse_yo_arch_with(arch: &str, composite: Option<BucketMode>) -> io::Result<D
             ))
         })
         .and_then(parse_usize)?;
-    let (l1_out, l2_out, suffix) = parse_network_dims(network, feature, ft_out)?;
+    let head = LayerStackHead::from_arch(arch)?;
+    let (l1_out, l2_out, suffix) = parse_network_dims(network, feature, ft_out, head)?;
+    // Threat (profile / 幅) は `Threat=` / `ThreatProfile=` / `ThreatWidth=` token から復元する。
+    let spec = feature_spec_from_arch(feature.feature_set, arch, ft_out)?;
     let layout = match composite {
         None => legacy_layout(network, &suffix)?,
         Some(mode) => composite_layout(network, &suffix, mode)?,
@@ -411,11 +427,21 @@ fn parse_yo_arch_with(arch: &str, composite: Option<BucketMode>) -> io::Result<D
             "unsupported L2 output dimension {l2_out} (expected 1..={MAX_HIDDEN_DIM})"
         ));
     }
-    let l2_in = (l1_out - 1) * 2;
+    head.validate_dimensions(l1_out, l2_out)?;
+    let l2_in = head.l2_inputs(l1_out);
     if l2_in == 0 || l2_in > MAX_HIDDEN_DIM {
         return invalid_data(format!(
             "unsupported L1 output dimension {l1_out} (L2 input {l2_in} must be 1..={MAX_HIDDEN_DIM})"
         ));
+    }
+    // 評価 net 本体の FT に別の router 列を足す ft-by-ft は、Threat / DenseConcat とは併用できない
+    // (net_to_yo / tatara の YaneuraOu 出力と対称)。
+    if ft_by_ft_columns(composite) != 0
+        && (spec.threat_profile().is_some() || head == LayerStackHead::DenseConcat)
+    {
+        return invalid_data(
+            "routerft<R>ft<R> cannot be combined with Threat or the DenseConcat head",
+        );
     }
     if num_buckets != layout.stack_count() {
         return invalid_data(format!(
@@ -426,6 +452,8 @@ fn parse_yo_arch_with(arch: &str, composite: Option<BucketMode>) -> io::Result<D
 
     Ok(DetectedArch {
         feature_set: feature.feature_set,
+        spec,
+        head,
         ft_out,
         l1_out,
         l2_out,
@@ -495,11 +523,17 @@ fn parse_network_dims(
     network: &str,
     feature: &YoFeature,
     ft_out: usize,
+    head: LayerStackHead,
 ) -> io::Result<(usize, usize, String)> {
     // 生成名の casing は環境差があるため大文字に正規化して照合する
     // (数字・アンダースコアは大文字化の影響を受けない)。
     let net_upper = network.to_ascii_uppercase();
     if net_upper == "SFNN-1536" || net_upper == "SFNN-1536-V2" {
+        if head != LayerStackHead::SplitSkip {
+            return invalid_data(format!(
+                "Network `{network}` is the SplitSkip baseline but the architecture has Head=DenseConcat"
+            ));
+        }
         if feature.feature_set != FeatureSet::HalfKaHmMerged || ft_out != 1536 {
             return invalid_data(format!(
                 "Network `{network}` is HalfKA_hm2/1536 only, but Features declares {}(ft_out={ft_out})",
@@ -537,7 +571,12 @@ fn parse_network_dims(
         ));
     }
     let suffix = parts[4..].join("_").to_ascii_lowercase();
-    Ok((h1 + 1, h2, suffix))
+    // SplitSkip の H1 は近道専用の 1 出力を除いた値。DenseConcat は fc_0 の出力数そのもの。
+    let l1_out = match head {
+        LayerStackHead::SplitSkip => h1 + 1,
+        LayerStackHead::DenseConcat => h1,
+    };
+    Ok((l1_out, h2, suffix))
 }
 
 fn between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -560,15 +599,16 @@ fn read_yo_tensors<R: BufRead>(
     composite: Option<BucketMode>,
 ) -> io::Result<YoNet> {
     let DetectedArch {
-        feature_set,
+        spec,
+        head,
         ft_out,
         l1_out,
         l2_out,
         num_buckets,
         ..
     } = *detected;
-    let spec = feature_set.spec();
-    let ft_in = spec.ft_in();
+    // FT の i16 部分は base 特徴量だけ。Threat 行は直後に別 block (raw i8) として続く。
+    let ft_in = spec.base_ft_in();
     let router_columns = ft_by_ft_columns(composite);
     let physical_ft_out = ft_out + router_columns;
     let ft_b_i16 = read_leb128_tensor_i16(reader, Some(physical_ft_out))?;
@@ -577,7 +617,8 @@ fn read_yo_tensors<R: BufRead>(
     let ft_b: Vec<f32> = ft_b_i16.into_iter().map(|v| v as f32 / qa).collect();
     let ft_w: Vec<f32> = ft_w_i16.into_iter().map(|v| v as f32 / qa).collect();
 
-    let mut weights = LayerStackWeights::zeroed(spec, ft_out, l1_out, l2_out, num_buckets);
+    let mut weights =
+        LayerStackWeights::zeroed_with_head(spec, ft_out, l1_out, l2_out, num_buckets, head);
     let mut router_ft_by_ft = None;
     if let Some(RouterSubMode::FtByFt { r }) = composite.and_then(|mode| mode.router) {
         let layout = FtByFtLayout::new((r * r) as usize, ft_out).map_err(|error| {
@@ -599,6 +640,7 @@ fn read_yo_tensors<R: BufRead>(
     } else {
         weights.ft_w = ft_w;
         weights.ft_b = ft_b;
+        read_threat_block(reader, &spec, ft_out, &mut weights.ft_w)?;
     }
 
     let mut progress = None;
@@ -612,9 +654,10 @@ fn read_yo_tensors<R: BufRead>(
         }
     }
 
-    let l2_in = (l1_out - 1) * 2;
+    let l2_in = head.l2_inputs(l1_out);
+    let l3_in = head.output_inputs(l1_out, l2_out);
     for bucket in 0..num_buckets {
-        expect_u32(reader, YO_NETWORK_HASH, "LayerStack hash")?;
+        expect_u32(reader, head.hash(YO_NETWORK_HASH), "LayerStack hash")?;
 
         let (biases, dense_weights) = read_affine(reader, ft_out, l1_out)?;
         let l1_b_start = bucket * l1_out;
@@ -628,10 +671,10 @@ fn read_yo_tensors<R: BufRead>(
         let l2_w_start = bucket * l2_out * l2_in;
         weights.l2_w[l2_w_start..l2_w_start + dense_weights.len()].copy_from_slice(&dense_weights);
 
-        let (biases, dense_weights) = read_affine(reader, l2_out, 1)?;
+        let (biases, dense_weights) = read_affine(reader, l3_in, 1)?;
         weights.l3_b[bucket] = biases[0];
-        let l3_w_start = bucket * l2_out;
-        weights.l3_w[l3_w_start..l3_w_start + l2_out].copy_from_slice(&dense_weights);
+        let l3_w_start = bucket * l3_in;
+        weights.l3_w[l3_w_start..l3_w_start + l3_in].copy_from_slice(&dense_weights);
     }
 
     Ok(YoNet {
@@ -640,6 +683,29 @@ fn read_yo_tensors<R: BufRead>(
         router_ft_by_ft,
         progress,
     })
+}
+
+/// Threat block (Threat の無い net では何も読まない) を読み、`ft_w` の base 行の後ろに連結する。
+/// profile id が 0 でなければ先頭に u32 LE の id があり、続く i8 重みは `[threat index][幅]` の
+/// row-major (部分幅なら幅は arch の `ThreatWidth=`)。base FT と同じ `QA` で割る。
+fn read_threat_block<R: Read>(
+    reader: &mut R,
+    spec: &FeatureSetSpec,
+    ft_out: usize,
+    ft_w: &mut Vec<f32>,
+) -> io::Result<()> {
+    let Some(profile) = spec.threat_profile() else {
+        return Ok(());
+    };
+    if profile.profile_id() != 0 {
+        expect_u32(reader, profile.profile_id(), "Threat profile id")?;
+    }
+    let len = spec.threat_dims() * spec.threat_width(ft_out);
+    let mut bytes = vec![0_u8; len];
+    reader.read_exact(&mut bytes)?;
+    let qa = QA as f32;
+    ft_w.extend(bytes.into_iter().map(|byte| byte as i8 as f32 / qa));
+    Ok(())
 }
 
 /// `progress<N>` の進行度 block (`Progress::Parameters`: Q16.16 の bias と
@@ -985,6 +1051,116 @@ mod tests {
                 .unwrap();
             assert_eq!(direct, via, "{fs:?} save_quantised byte-identity");
         }
+    }
+
+    /// 量子化の格子に乗る値 (往復で変化しない) で重みを埋める。
+    fn grid_weights(
+        spec: FeatureSetSpec,
+        ft_out: usize,
+        l1_out: usize,
+        l2_out: usize,
+        head: LayerStackHead,
+    ) -> LayerStackWeights {
+        let mut weights = LayerStackWeights::zeroed_with_head(
+            spec,
+            ft_out,
+            l1_out,
+            l2_out,
+            KINGRANK9_BUCKETS,
+            head,
+        );
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut fill = |values: &mut [f32], radius: i64, scale: f32| {
+            for value in values {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *value = ((state % (2 * radius as u64 + 1)) as i64 - radius) as f32 / scale;
+            }
+        };
+        let base = spec.base_ft_in() * ft_out;
+        fill(&mut weights.ft_w[..base], 14, 127.0);
+        fill(&mut weights.ft_w[base..], 20, 127.0);
+        fill(&mut weights.ft_b, 60, 127.0);
+        fill(&mut weights.l1_w, 14, 64.0);
+        fill(&mut weights.l1_b, 2000, 8128.0);
+        fill(&mut weights.l2_w, 30, 64.0);
+        fill(&mut weights.l2_b, 2000, 8128.0);
+        fill(&mut weights.l3_w, 60, 64.0);
+        fill(&mut weights.l3_b, 2000, 8128.0);
+        weights
+    }
+
+    fn threat_spec(width: Option<usize>) -> FeatureSetSpec {
+        let mut spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(shogi_features::ThreatProfile::ALL[1]);
+        if let Some(width) = width {
+            spec = spec.with_threat_width(width);
+        }
+        spec
+    }
+
+    #[test]
+    fn reads_threat_and_dense_concat_files_written_by_the_tatara_yaneuraou_export() {
+        let cases = [
+            (
+                FeatureSet::HalfKaHmMerged.spec(),
+                LayerStackHead::DenseConcat,
+                16,
+                64,
+            ),
+            (threat_spec(None), LayerStackHead::SplitSkip, 16, 32),
+            (threat_spec(Some(34)), LayerStackHead::SplitSkip, 16, 32),
+            (threat_spec(Some(34)), LayerStackHead::DenseConcat, 16, 32),
+            (threat_spec(Some(32)), LayerStackHead::DenseConcat, 32, 32),
+        ];
+        for (spec, head, l1_out, l2_out) in cases {
+            let weights = grid_weights(spec, 64, l1_out, l2_out, head);
+            let mut yo = Vec::new();
+            nnue_format::save_yaneuraou(&mut yo, &weights).unwrap();
+
+            let mut reader = Cursor::new(yo);
+            let parsed = read_yo(&mut reader, YaneuraOuRouting::KingRank9).expect("read_yo");
+            reject_trailing_data(&mut reader).expect("no trailing data");
+            assert_eq!(parsed.head, head);
+            assert_eq!(parsed.feature_set, weights.feature_set);
+
+            let scale = Some(nnue_format::layerstack_weights::FV_SCALE);
+            let mut direct = Vec::new();
+            weights.save_quantised(&mut direct, scale).unwrap();
+            let mut via = Vec::new();
+            parsed.save_quantised(&mut via, scale).unwrap();
+            assert_eq!(direct, via, "{spec:?} {head:?}");
+        }
+    }
+
+    #[test]
+    fn head_and_threat_tokens_must_agree_with_the_hashes_and_the_network_name() {
+        let weights = grid_weights(
+            threat_spec(Some(34)),
+            64,
+            16,
+            32,
+            LayerStackHead::DenseConcat,
+        );
+        let mut yo = Vec::new();
+        nnue_format::save_yaneuraou(&mut yo, &weights).unwrap();
+
+        // top hash を SplitSkip の値に戻すと reject する。
+        let mut split_hash = yo.clone();
+        split_hash[4..8].copy_from_slice(&YO_TOP_HASH.to_le_bytes());
+        let error = read_yo(&mut Cursor::new(split_hash), YaneuraOuRouting::KingRank9).unwrap_err();
+        assert!(error.to_string().contains("top-level hash"), "got: {error}");
+
+        // 幅が FT 幅を超える token は reject する。
+        let at = yo
+            .windows(14)
+            .position(|window| window == b"ThreatWidth=34")
+            .expect("ThreatWidth token");
+        yo[at + 12..at + 14].copy_from_slice(b"66");
+        let error = read_yo(&mut Cursor::new(yo), YaneuraOuRouting::KingRank9).unwrap_err();
+        assert!(error.to_string().contains("ThreatWidth"), "got: {error}");
     }
 
     #[test]

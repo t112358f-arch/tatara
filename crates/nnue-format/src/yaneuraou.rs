@@ -7,10 +7,10 @@ use shogi_features::ThreatProfile;
 use shogi_features::bucket_mode::BucketMode;
 use shogi_features::router_kpabs::RouterKPAbsWeights;
 
-use crate::LayerStackWeights;
 use crate::layerstack_weights::{
     QA, QB, clamp_i8_symmetric, warn_if_i8_saturates, write_leb128_tensor_i16,
 };
+use crate::{LayerStackHead, LayerStackWeights};
 
 const YO_VERSION: u32 = 0x7af3_2f16;
 const YO_TOP_HASH: u32 = 0x3c20_3b32;
@@ -284,10 +284,11 @@ fn write_network_file<W: Write>(
     let ft_out = arch.ft_out;
     let l1_out = arch.l1_out;
     let l2_out = arch.l2_out;
-    let l2_in = (l1_out - 1) * 2;
+    let l2_in = arch.head.l2_inputs(l1_out);
+    let l3_in = arch.head.output_inputs(l1_out, l2_out);
 
     write_u32(writer, YO_VERSION)?;
-    write_u32(writer, YO_TOP_HASH)?;
+    write_u32(writer, arch.head.hash(YO_TOP_HASH))?;
     let arch_string = arch_string(&arch, layout);
     write_u32(
         writer,
@@ -315,7 +316,7 @@ fn write_network_file<W: Write>(
     }
 
     for bucket in 0..arch.num_buckets {
-        write_u32(writer, YO_NETWORK_HASH)?;
+        write_u32(writer, arch.head.hash(YO_NETWORK_HASH))?;
 
         // factorizer 共有項は通常 export 前に L1 へ fold 済み。未 fold の weights を
         // caller が渡した場合にも同じ推論 weight になるよう加算する。
@@ -339,8 +340,8 @@ fn write_network_file<W: Write>(
         write_affine(
             writer,
             std::iter::once(weights.l3_b[bucket]),
-            (0..l2_out).map(|input| weights.l3_w[bucket * l2_out + input]),
-            l2_out,
+            (0..l3_in).map(|input| weights.l3_w[bucket * l3_in + input]),
+            l3_in,
             1,
         )?;
     }
@@ -409,6 +410,11 @@ pub fn save_yaneuraou_combined<W: Write>(
     }
     if weights.psqt_w.is_some() {
         return invalid_input("PSQT models are not representable in YaneuraOu SFNN");
+    }
+    if weights.head == LayerStackHead::DenseConcat {
+        return invalid_input(
+            "DenseConcat is not supported together with routerft<R>ft<R> in YaneuraOu export",
+        );
     }
     if weights.feature_set.threat_profile().is_some() {
         // FT 列を router 列と物理結合する形式では Threat の列配置が定義されていない。
@@ -485,6 +491,8 @@ pub fn save_yaneuraou_combined<W: Write>(
         &Architecture {
             feature_set,
             threat: None,
+            threat_width: ft_out_nominal,
+            head: LayerStackHead::SplitSkip,
             ft_out: ft_out_nominal,
             l1_out,
             l2_out,
@@ -508,6 +516,8 @@ pub fn save_yaneuraou_combined<W: Write>(
     let arch = Architecture {
         feature_set,
         threat: None,
+        threat_width: ft_out_nominal,
+        head: LayerStackHead::SplitSkip,
         ft_out: ft_out_nominal,
         l1_out,
         l2_out,
@@ -572,6 +582,11 @@ struct Architecture {
     /// Threat 特徴量 (`--threat-profile`)。`None` なら Threat 無し。
     /// `feature_set` は Threat を含まない base feature set (YaneuraOu の RawFeatures に対応)。
     threat: Option<ThreatProfile>,
+    /// Threat 行の列数。全幅なら `ft_out` と同じ。
+    threat_width: usize,
+    /// dense head。DenseConcat は arch 文字列の `Head=DenseConcat` と
+    /// SplitSkip の hash との XOR で区別する (tatara `.bin` と同じ規則)。
+    head: LayerStackHead,
     ft_out: usize,
     l1_out: usize,
     l2_out: usize,
@@ -579,9 +594,6 @@ struct Architecture {
 }
 
 fn architecture(weights: &LayerStackWeights) -> io::Result<Architecture> {
-    if weights.head == crate::LayerStackHead::DenseConcat {
-        return invalid_input("DenseConcat cannot be converted to YaneuraOu SFNN");
-    }
     if weights.bucket_spec.is_some() {
         return invalid_input("spec bucket routing is not representable in YaneuraOu SFNN");
     }
@@ -591,10 +603,15 @@ fn architecture(weights: &LayerStackWeights) -> io::Result<Architecture> {
     let feature_set = FeatureSet::ALL
         .into_iter()
         .find(|feature_set| {
-            let spec = match threat {
-                Some(profile) => feature_set.spec().with_threat_profile(profile),
-                None => feature_set.spec(),
-            };
+            let mut spec = feature_set.spec();
+            if let Some(profile) = threat {
+                spec = spec.with_threat_profile(profile);
+                // 部分幅の指定は feature の対応関係に影響しないので、weights 側に揃えて比較する。
+                let width = weights.feature_set.threat_width(usize::MAX);
+                if width != usize::MAX {
+                    spec = spec.with_threat_width(width);
+                }
+            }
             spec == weights.feature_set
         })
         .ok_or_else(|| invalid_input_err("feature set is not representable in YaneuraOu SFNN"))?;
@@ -608,6 +625,8 @@ fn architecture(weights: &LayerStackWeights) -> io::Result<Architecture> {
     Ok(Architecture {
         feature_set,
         threat,
+        threat_width: weights.feature_set.threat_width(ft_out),
+        head: weights.head,
         ft_out,
         l1_out,
         l2_out,
@@ -626,7 +645,12 @@ fn arch_string(arch: &Architecture, layout: Layout) -> String {
         .find(|feature| feature.feature_set == arch.feature_set)
         .expect("every FeatureSet has a YaneuraOu mapping");
     let input_size = arch.feature_set.spec().ft_in();
-    let h1 = arch.l1_out - 1;
+    // SplitSkip の構造名の H1 は近道専用の 1 出力を除いた値。DenseConcat は L1 の全出力を
+    // 活性化するので L1 そのもの。
+    let h1 = match arch.head {
+        LayerStackHead::SplitSkip => arch.l1_out - 1,
+        LayerStackHead::DenseConcat => arch.l1_out,
+    };
     // 旧来の配布net (kingrank9 / k3k3 単体、halfkahm2 1536-15-32) は
     // "SFNN-1536" という特別短縮名を使う互換性維持。
     let (kingrank9_only, layer_stack_token) = match layout {
@@ -646,7 +670,8 @@ fn arch_string(arch: &Architecture, layout: Layout) -> String {
             (false, format!("progress{}", arch.num_buckets))
         }
     };
-    let network = if arch.num_buckets == YANEURAOU_LAYER_STACKS
+    let network = if arch.head == LayerStackHead::SplitSkip
+        && arch.num_buckets == YANEURAOU_LAYER_STACKS
         && kingrank9_only
         && arch.feature_set == FeatureSet::HalfKaHmMerged
         && arch.ft_out == 1536
@@ -680,8 +705,18 @@ fn arch_string(arch: &Architecture, layout: Layout) -> String {
             }
         }
     };
+    // 部分幅の Threat だけ `ThreatWidth=<列数>` を付ける (tatara `.bin` と同じ token)。
+    let width_token = if arch.threat.is_some() && arch.threat_width != arch.ft_out {
+        format!(",ThreatWidth={}", arch.threat_width)
+    } else {
+        String::new()
+    };
+    let head_token = match arch.head {
+        LayerStackHead::SplitSkip => "",
+        LayerStackHead::DenseConcat => ",Head=DenseConcat",
+    };
     format!(
-        "ModelType=SFNNWithoutPsqt;Features={}(Friend)[{input_size}->{}x2]{threat_token},Network={network}{{LayerStack={}}}",
+        "ModelType=SFNNWithoutPsqt;Features={}(Friend)[{input_size}->{}x2]{threat_token}{width_token}{head_token},Network={network}{{LayerStack={}}}",
         feature.yo_name, arch.ft_out, arch.num_buckets
     )
 }
@@ -740,13 +775,26 @@ fn validate_weights(
             arch.l2_out
         ));
     }
-    let l2_in = (arch.l1_out - 1) * 2;
-    // ft_w は base 行に Threat 行を連結したもの (`weights.feature_set.ft_in()` と一致するはず)。
-    let ft_in_with_threat = arch.feature_set.spec().base_ft_in()
-        + arch.threat.map_or(0, shogi_features::threat_dimensions_of);
+    arch.head.validate_dimensions(arch.l1_out, arch.l2_out)?;
+    let l2_in = arch.head.l2_inputs(arch.l1_out);
+    let l3_in = arch.head.output_inputs(arch.l1_out, arch.l2_out);
+    if arch.threat.is_some()
+        && (arch.threat_width == 0
+            || !arch.threat_width.is_multiple_of(2)
+            || arch.threat_width > arch.ft_out)
+    {
+        return invalid_input(format!(
+            "unsupported Threat width {} (expected a positive even number up to {})",
+            arch.threat_width, arch.ft_out
+        ));
+    }
+    // ft_w は base 行 (`ft_out` 列) に Threat 行 (`threat_width` 列) を連結したもの。
+    let base_ft_w_len = arch.feature_set.spec().base_ft_in() * arch.ft_out;
+    let threat_w_len =
+        arch.threat.map_or(0, shogi_features::threat_dimensions_of) * arch.threat_width;
     let lengths = [
         ("ft_b", weights.ft_b.len(), arch.ft_out),
-        ("ft_w", weights.ft_w.len(), ft_in_with_threat * arch.ft_out),
+        ("ft_w", weights.ft_w.len(), base_ft_w_len + threat_w_len),
         ("l1_b", weights.l1_b.len(), arch.num_buckets * arch.l1_out),
         (
             "l1_w",
@@ -766,7 +814,7 @@ fn validate_weights(
             weights.l2_w.len(),
             arch.num_buckets * arch.l2_out * l2_in,
         ),
-        ("l3_w", weights.l3_w.len(), arch.num_buckets * arch.l2_out),
+        ("l3_w", weights.l3_w.len(), arch.num_buckets * l3_in),
     ];
     for (name, actual, expected) in lengths {
         if actual != expected {
@@ -1325,5 +1373,86 @@ mod bucket_mode_tests {
         let last = SQ_NB * FE_END * n - n;
         assert_eq!(read(&folded, last + 1), quantize_q16(0.25));
         assert_eq!(read(&plain, last + 1), 0);
+    }
+
+    fn king_rank9_arch(weights: &LayerStackWeights, routing: YaneuraOuRouting) -> String {
+        arch_string(&architecture(weights).unwrap(), Layout::Routing(routing))
+    }
+
+    fn threat_spec(width: Option<usize>) -> shogi_features::FeatureSetSpec {
+        let mut spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::ALL[0]);
+        if let Some(width) = width {
+            spec = spec.with_threat_width(width);
+        }
+        spec
+    }
+
+    #[test]
+    fn partial_threat_width_is_named_and_shrinks_only_the_threat_block() {
+        let ft_out = 128;
+        let full = LayerStackWeights::zeroed(threat_spec(None), ft_out, 16, 32, 9);
+        let partial = LayerStackWeights::zeroed(threat_spec(Some(64)), ft_out, 16, 32, 9);
+        let arch = |w: &LayerStackWeights| king_rank9_arch(w, YaneuraOuRouting::KingRank9);
+        assert!(!arch(&full).contains("ThreatWidth"));
+        assert!(arch(&partial).contains(",Threat=216720,ThreatWidth=64,Network="));
+
+        let mut full_bytes = Vec::new();
+        let mut partial_bytes = Vec::new();
+        save_yaneuraou(&mut full_bytes, &full).unwrap();
+        save_yaneuraou(&mut partial_bytes, &partial).unwrap();
+        // arch 文字列の差 (`,ThreatWidth=64`) を除くと、Threat 行の幅の差だけ小さい。
+        let token = ",ThreatWidth=64".len();
+        assert_eq!(
+            full_bytes.len() + token - partial_bytes.len(),
+            216_720 * (ft_out - 64)
+        );
+    }
+
+    #[test]
+    fn dense_concat_export_uses_head_token_hashes_and_widened_layers() {
+        let (l1, l2) = (16, 32);
+        let split = LayerStackWeights::zeroed(FeatureSet::HalfKaHmMerged.spec(), 128, l1, l2, 9);
+        let dense = LayerStackWeights::zeroed_with_head(
+            FeatureSet::HalfKaHmMerged.spec(),
+            128,
+            l1,
+            l2,
+            9,
+            LayerStackHead::DenseConcat,
+        );
+        let arch = king_rank9_arch(&dense, YaneuraOuRouting::KingRank9);
+        // 構造名の H1 は L1 そのもの (SplitSkip は L1 - 1)。
+        assert!(
+            arch.contains(",Head=DenseConcat,Network=SFNN_HALFKAHM2_128_16_32_K3K3{LayerStack=9}"),
+            "{arch}"
+        );
+
+        let mut bytes = Vec::new();
+        save_yaneuraou(&mut bytes, &dense).unwrap();
+        assert_eq!(&bytes[4..8], &(YO_TOP_HASH ^ 0x4443_4E43).to_le_bytes());
+        assert_eq!(
+            LayerStackHead::DenseConcat.hash(YO_TOP_HASH),
+            YO_TOP_HASH ^ 0x4443_4E43
+        );
+        let net_hash = (YO_NETWORK_HASH ^ 0x4443_4E43).to_le_bytes();
+        assert_eq!(bytes.windows(4).filter(|w| *w == net_hash).count(), 9);
+
+        // fc_1 の入力は 2*L1、fc_2 の入力は 2*L1 + 2*L2 (どちらも 32 の倍数に padding)。
+        let pad32 = |n: usize| n.div_ceil(32) * 32;
+        let layers = |l1_out: usize, l2_in: usize, l3_in: usize| {
+            4 * (l1_out + l2 + 1) + pad32(128) * l1_out + pad32(l2_in) * l2 + pad32(l3_in)
+        };
+        let mut split_bytes = Vec::new();
+        save_yaneuraou(&mut split_bytes, &split).unwrap();
+        let per_split = layers(l1, (l1 - 1) * 2, l2);
+        let per_dense = layers(l1, l1 * 2, l1 * 2 + l2 * 2);
+        assert_eq!(
+            bytes.len() as i64 - split_bytes.len() as i64,
+            9 * (per_dense as i64 - per_split as i64)
+                + (arch.len() as i64
+                    - king_rank9_arch(&split, YaneuraOuRouting::KingRank9).len() as i64)
+        );
     }
 }

@@ -159,7 +159,8 @@ arch 文字列は FT の両視点を `FT*2` と表記する。直列化する `f
 `[fc_1 の二乗側, fc_1 の線形側]` をつないで入力する。`fc_2` の出力に
 `fc_0[L1-2] - fc_0[L1-1]` を加えた値に SplitSkip と同じ評価値のスケールを適用する。
 FT、PSQT、Threat、EffectBucket、bucket 選択の規則も SplitSkip と共通。
-YaneuraOu SFNN への変換はエラーになる。
+`net_to_yo` / `net_from_yo` でこの形式を YaneuraOu 形式へ(または逆向きに)変換できる。YaneuraOu 形式は
+学習時の `--output-format yaneuraou` でも出力する ([net-to-yaneuraou.md](net-to-yaneuraou.md))。
 
 ## Simple の例
 

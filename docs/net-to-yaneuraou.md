@@ -74,10 +74,33 @@ YaneuraOu 側は、アーキテクチャ名に `threat` (profile 0) または `t
 (例: `threat4`) を付けたエディションでビルドする。
 例: `YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_halfkahm2_1536_15_32_progress8_threat4`。
 nn.bin の `Threat=` / `ThreatProfile=` とビルドの profile が食い違うと、読み込み時に
-エラーになる。幅は全幅 (Threat 重みの列数 = `ft_out`) のみ対応。
+エラーになる。
 
-> `net_to_yo` / `net_from_yo` による後変換はまだ Threat 非対応。Threat 付き net を
-> YaneuraOu 形式にするには、学習時に `--output-format yaneuraou` を指定する。
+#### 部分幅の Threat (`--threat-width T`)
+
+Threat 重みの列数が `T` になり、arch 文字列の Threat token の後ろに `,ThreatWidth=T` が付く
+(全幅では付かない)。列の対応と並びは tatara `.bin` と同じ
+([partial-threat-width.md](partial-threat-width.md))。YaneuraOu はエディション名の Threat
+token に `w<T>` を付ける (`threatw512`、`threat4w512`)。
+
+### DenseConcat の YaneuraOu 出力
+
+`--layerstack-head dense-concat` も `--output-format yaneuraou` で出力できる。SplitSkip との違い:
+
+- arch 文字列の `Network=` の直前に `Head=DenseConcat,` が入る。
+- top hash と各 bucket の network hash は SplitSkip の値と `0x44434E43` の XOR。
+- 構造名の H1 は `--l1` の値そのもの (SplitSkip は `--l1` - 1)。
+- `fc_1` の重みの入力幅は `2*L1`、`fc_2` は `2*L1 + 2*L2`。
+
+YaneuraOu はエディション名に `denseconcat` を付ける。例 (`--ft-out 2304 --l1 16 --l2 64
+--threat-profile full-symdedup --threat-width 512`、`progress8`):
+`YANEURAOU_ENGINE_SFNN_halfkahm2_2304_16_64_progress8_denseconcat_threat4w512`。
+`routerft<R>ft<R>` との併用はできない。
+
+`net_to_yo` / `net_from_yo` による後変換も、Threat (部分幅を含む) と DenseConcat に対応する。
+`.bin` の arch 文字列の `Threat=` / `ThreatProfile=` / `ThreatWidth=` / `Head=DenseConcat` を
+読み取り、学習時の `--output-format yaneuraou` と byte 一致する出力を書く
+(`net_from_yo` は逆向き)。`routerft<R>ft<R>` との併用は変換できない。
 
 ## `net_from_yo` — YaneuraOu → tatara
 
@@ -156,7 +179,8 @@ LayerStack 数は token の総 bucket 数 (`wsb` の共有 bucket を含む) で
 - `routerft<R>ft<R>` の router 重みは評価 net の Feature Transformer へ列方向に結合され、
   出力の物理 FT 幅は `ft_out + R` になる。router の候補数は token の `R * R` で、LayerStack
   総数 (`progress4_routerft2ft2_wsb` なら 20) とは独立。物理 FT 幅は 32 の倍数が必要。
-- spec bucket、Threat、PSQT、EffectBucket は YaneuraOu に受け皿が無く、変換できない。
+- spec bucket、PSQT、EffectBucket は YaneuraOu に受け皿が無く、変換できない。Threat (部分幅を含む)
+  と DenseConcat は `.bin` の arch 文字列から復元して変換する (`routerft<R>ft<R>` との併用は不可)。
 
 ```bash
 cargo run --release -p net-to-yo -- \
@@ -187,7 +211,8 @@ YaneuraOu の既定 `SFNN-1536` 構造名を出力し、それ以外は生成器
 
 YaneuraOu SFNN に受け皿が無いため、次を含む `.bin` は明示的にエラーにする。
 
-- PSQT / Threat / EffectBucket block を持つ net (`arch_str` に該当トークンがある)
+- PSQT / EffectBucket block を持つ net (`arch_str` に該当トークンがある)
+- `routerft<R>ft<R>` と Threat または DenseConcat の併用
 - routing と合わない bucket 数 (`--assume-kingrank9` は 9、`--assume-progresskpabs` は 1〜9)
 
 前提として、YaneuraOu 側は `DISTINGUISH_GOLDS` 無効 (既定) で build する。有効

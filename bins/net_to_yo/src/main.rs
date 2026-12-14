@@ -3,7 +3,9 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
-use nnue_format::layerstack_weights::{LEGACY_NNUE_VERSION_BUCKETS9, NNUE_VERSION};
+use nnue_format::layerstack_weights::{
+    LEGACY_NNUE_VERSION_BUCKETS9, NNUE_VERSION, feature_spec_from_arch,
+};
 use nnue_format::sidecar::{
     progress_sidecar_path, router_ft_by_ft_sidecar_path, router_sidecar_path,
 };
@@ -11,11 +13,11 @@ use nnue_format::{
     LayerStackWeights, YANEURAOU_LAYER_STACKS, YaneuraOuRouting, save_yaneuraou_combined,
     save_yaneuraou_with_bucket_mode, save_yaneuraou_with_routing,
 };
-use shogi_features::FeatureSet;
 use shogi_features::bucket_mode::{BucketMode, RouterSubMode};
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 use shogi_features::router_ftbyft::{FtByFtLayout, RouterFtByFtWeights};
 use shogi_features::router_kpabs::RouterKPAbsWeights;
+use shogi_features::{FeatureSet, FeatureSetSpec};
 
 /// 変換対象の SFNN 次元上限。実在アーキは十分収まり、壊れた arch 文字列 (0 次元 /
 /// 巨大値) が overflow や過大 allocation を起こす前に弾くための健全性ガード。
@@ -26,6 +28,8 @@ const MAX_HIDDEN_DIM: usize = 4096;
 #[derive(Debug)]
 struct DetectedArch {
     feature_set: FeatureSet,
+    /// feature set に Threat (profile と幅) を反映した spec。
+    spec: FeatureSetSpec,
     ft_out: usize,
     l1_out: usize,
     l2_out: usize,
@@ -98,28 +102,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let routing =
                 routing_from_assertions(args.assume_kingrank9, args.assume_progresskpabs)?;
 
-            let detect_input = File::open(&args.input)?;
-            let arch = detect_arch(&mut BufReader::new(detect_input), routing)?;
-
-            let input = File::open(&args.input)?;
-            let mut reader = BufReader::new(input);
-            let weights = LayerStackWeights::load_quantised(
-                &mut reader,
-                arch.feature_set.spec(),
-                arch.ft_out,
-                arch.l1_out,
-                arch.l2_out,
-                arch.num_buckets,
-            )?;
-            reject_trailing_data(&mut reader)?;
-
-            let output = File::create(&args.output)?;
-            let mut writer = BufWriter::new(output);
-            save_yaneuraou_with_routing(&mut writer, &weights, routing)?;
+            let mut reader = BufReader::new(File::open(&args.input)?);
+            let mut writer = BufWriter::new(File::create(&args.output)?);
+            convert_with_routing(&mut reader, &mut writer, routing)?;
             writer.flush()?;
             Ok(())
         }
     }
+}
+
+/// 量子化 `.bin` (`input`) を `--assume-kingrank9` / `--assume-progresskpabs` の YaneuraOu
+/// 評価ファイルとして `writer` へ書く。Threat (部分幅を含む) と DenseConcat は `.bin` の
+/// arch 文字列から復元し、YaneuraOu 側の同じ token で書き出す。
+fn convert_with_routing<I: Read + Seek, W: Write>(
+    input: &mut I,
+    writer: &mut W,
+    routing: YaneuraOuRouting,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let arch = detect_arch(input, routing)?;
+    input.seek(SeekFrom::Start(0))?;
+    let weights = LayerStackWeights::load_quantised(
+        input,
+        arch.spec,
+        arch.ft_out,
+        arch.l1_out,
+        arch.l2_out,
+        arch.num_buckets,
+    )?;
+    reject_trailing_data(input)?;
+    save_yaneuraou_with_routing(writer, &weights, routing)?;
+    Ok(())
 }
 
 /// 合成 bucket token (`--bucket-mode`) 指定の変換。router 成分は token の種類に対応する
@@ -325,7 +337,7 @@ fn convert_composite<I: Read + Seek, W: Write>(
     input.seek(SeekFrom::Start(0))?;
     let weights = LayerStackWeights::load_quantised(
         input,
-        arch.feature_set.spec(),
+        arch.spec,
         arch.ft_out,
         arch.l1_out,
         arch.l2_out,
@@ -357,7 +369,7 @@ fn routing_from_assertions(
 }
 
 /// `.bin` header (version + network_hash + arch_str + num_buckets) を読み、変換
-/// 可能な SFNN アーキかを判定する。PSQT / threat / effect bucket / routing と合わない
+/// 可能な SFNN アーキかを判定する。PSQT / effect bucket / routing と合わない
 /// bucket 数 / 未知 feature は YaneuraOu SFNN に受け皿が無いため明示的に reject する。
 fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result<DetectedArch> {
     detect_arch_with(
@@ -430,14 +442,8 @@ fn detect_arch_with<R: Read>(
 /// `Features=<name>(Friend)[<in>-><ft>x2],...,Network=AffineTransform[1<-<l2_out>](...
 /// SqrClippedReLU[<l2_in>](AffineTransform[<l1_out>-<ft*2>]...`。
 fn parse_arch_str(arch_str: &str) -> io::Result<DetectedArch> {
-    if nnue_format::LayerStackHead::from_arch(arch_str)? == nnue_format::LayerStackHead::DenseConcat
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "DenseConcat cannot be converted to YaneuraOu SFNN",
-        ));
-    }
-    for unsupported in ["PSQT=", "Threat=", "EffectBucket=", "ls_bucket="] {
+    let head = nnue_format::LayerStackHead::from_arch(arch_str)?;
+    for unsupported in ["PSQT=", "EffectBucket=", "ls_bucket="] {
         if arch_str.contains(unsupported) {
             let token = unsupported.trim_end_matches('=');
             return invalid_input(format!(
@@ -463,14 +469,15 @@ fn parse_arch_str(arch_str: &str) -> io::Result<DetectedArch> {
         ));
     }
 
-    let l2_out = between(arch_str, "AffineTransform[1<-", "]")
+    // Threat (profile / 幅) は arch 文字列の token から復元する。Threat の無い net は
+    // feature set そのままの spec になる。
+    let spec = feature_spec_from_arch(feature_set, arch_str, ft_out)?;
+
+    // 出力 affine の入力次元。SplitSkip では L2 出力 (= 出力層の入力) を表し、DenseConcat では
+    // `2*L1 + 2*L2` の連結幅を表す。
+    let output_in = between(arch_str, "AffineTransform[1<-", "]")
         .ok_or_else(|| invalid_input_err("arch string has no output affine token".to_string()))
         .and_then(parse_usize)?;
-    if l2_out == 0 || l2_out > MAX_HIDDEN_DIM {
-        return invalid_input(format!(
-            "unsupported L2 output dimension {l2_out} (expected 1..={MAX_HIDDEN_DIM})"
-        ));
-    }
 
     let l2_in = between(arch_str, "SqrClippedReLU[", "]")
         .ok_or_else(|| invalid_input_err("arch string has no SqrClippedReLU token".to_string()))
@@ -480,12 +487,31 @@ fn parse_arch_str(arch_str: &str) -> io::Result<DetectedArch> {
             "unsupported L2 input dimension {l2_in} (expected a positive even value up to {MAX_HIDDEN_DIM})"
         ));
     }
-    // L1 出力のうち skip 1 dim を除いた `l1_out - 1` を 2 乗連結して L2 入力にする
-    // ため、`l2_in = (l1_out - 1) * 2`。
-    let l1_out = l2_in / 2 + 1;
+    // SplitSkip: L1 出力のうち skip 1 dim を除いた `l1_out - 1` を 2 乗連結して L2 入力にする
+    // ため `l2_in = (l1_out - 1) * 2`。DenseConcat: L1 出力をすべて活性化するので
+    // `l2_in = l1_out * 2`、出力層の入力は `2*L1 + 2*L2`。
+    let (l1_out, l2_out) = match head {
+        nnue_format::LayerStackHead::SplitSkip => (l2_in / 2 + 1, output_in),
+        nnue_format::LayerStackHead::DenseConcat => {
+            let l1_out = l2_in / 2;
+            if output_in <= l2_in || (output_in - l2_in) % 2 != 0 {
+                return invalid_input(format!(
+                    "unsupported DenseConcat output input dimension {output_in} (L2 input is {l2_in})"
+                ));
+            }
+            (l1_out, (output_in - l2_in) / 2)
+        }
+    };
+    if l2_out == 0 || l2_out > MAX_HIDDEN_DIM {
+        return invalid_input(format!(
+            "unsupported L2 output dimension {l2_out} (expected 1..={MAX_HIDDEN_DIM})"
+        ));
+    }
+    head.validate_dimensions(l1_out, l2_out)?;
 
     Ok(DetectedArch {
         feature_set,
+        spec,
         ft_out,
         l1_out,
         l2_out,
@@ -542,6 +568,7 @@ mod tests {
     ) -> DetectedArch {
         DetectedArch {
             feature_set,
+            spec: feature_set.spec(),
             ft_out,
             l1_out,
             l2_out,
@@ -584,21 +611,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_arch_str_rejects_psqt_threat_effect() {
-        use nnue_format::layerstack_weights::{EffectBucketArch, ThreatArch};
+    fn parse_arch_str_rejects_psqt_effect() {
+        use nnue_format::layerstack_weights::EffectBucketArch;
 
         let name = FeatureSet::HalfKaHmMerged.spec().arch_feature_name();
         let cases = [
             ("PSQT", Some(9), None, None),
-            (
-                "Threat",
-                None,
-                Some(ThreatArch {
-                    dims: 128,
-                    profile_id: 0,
-                }),
-                None,
-            ),
             (
                 "EffectBucket",
                 None,
@@ -703,6 +721,113 @@ mod tests {
         assert_eq!(arch.ft_out, 1536);
         assert_eq!(arch.l1_out, 16);
         assert_eq!(arch.l2_out, 32);
+    }
+
+    /// 量子化の格子に乗る値 (読み込み → 再量子化で変化しない) で重みを埋める。
+    fn grid_weights(
+        spec: FeatureSetSpec,
+        ft_out: usize,
+        l1_out: usize,
+        l2_out: usize,
+        buckets: usize,
+        head: nnue_format::LayerStackHead,
+    ) -> LayerStackWeights {
+        let mut weights =
+            LayerStackWeights::zeroed_with_head(spec, ft_out, l1_out, l2_out, buckets, head);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut fill = |values: &mut [f32], radius: i64, scale: f32| {
+            for value in values {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *value = ((state % (2 * radius as u64 + 1)) as i64 - radius) as f32 / scale;
+            }
+        };
+        let base = spec.base_ft_in() * ft_out;
+        fill(&mut weights.ft_w[..base], 14, 127.0);
+        fill(&mut weights.ft_w[base..], 20, 127.0);
+        fill(&mut weights.ft_b, 60, 127.0);
+        fill(&mut weights.l1_w, 14, 64.0);
+        fill(&mut weights.l1_b, 2000, 8128.0);
+        fill(&mut weights.l2_w, 30, 64.0);
+        fill(&mut weights.l2_b, 2000, 8128.0);
+        fill(&mut weights.l3_w, 60, 64.0);
+        fill(&mut weights.l3_b, 2000, 8128.0);
+        weights
+    }
+
+    fn threat_spec(width: Option<usize>) -> FeatureSetSpec {
+        let mut spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(shogi_features::ThreatProfile::ALL[1]);
+        if let Some(width) = width {
+            spec = spec.with_threat_width(width);
+        }
+        spec
+    }
+
+    #[test]
+    fn converts_threat_and_dense_concat_like_the_direct_yaneuraou_export() {
+        use nnue_format::{LayerStackHead, save_yaneuraou};
+
+        let cases = [
+            (
+                FeatureSet::HalfKaHmMerged.spec(),
+                LayerStackHead::DenseConcat,
+                16,
+                64,
+            ),
+            (threat_spec(None), LayerStackHead::SplitSkip, 16, 32),
+            (threat_spec(Some(34)), LayerStackHead::SplitSkip, 16, 32),
+            (threat_spec(Some(34)), LayerStackHead::DenseConcat, 16, 32),
+            (threat_spec(Some(32)), LayerStackHead::DenseConcat, 32, 32),
+        ];
+        for (spec, head, l1_out, l2_out) in cases {
+            let weights = grid_weights(spec, 64, l1_out, l2_out, YANEURAOU_LAYER_STACKS, head);
+            let mut bin = Vec::new();
+            weights.save_quantised(&mut bin, Some(28)).unwrap();
+
+            let arch = detect_arch(&mut std::io::Cursor::new(&bin), YaneuraOuRouting::KingRank9)
+                .expect("detect");
+            assert_eq!(arch.spec, spec);
+            assert_eq!((arch.l1_out, arch.l2_out), (l1_out, l2_out));
+
+            let mut converted = Vec::new();
+            convert_with_routing(
+                &mut std::io::Cursor::new(&bin),
+                &mut converted,
+                YaneuraOuRouting::KingRank9,
+            )
+            .expect("convert");
+            let mut direct = Vec::new();
+            save_yaneuraou(&mut direct, &weights).unwrap();
+            assert_eq!(converted, direct, "{spec:?} {head:?}");
+        }
+    }
+
+    #[test]
+    fn threat_arch_mismatch_is_rejected() {
+        use nnue_format::LayerStackHead;
+
+        let weights = grid_weights(
+            threat_spec(Some(34)),
+            64,
+            16,
+            32,
+            YANEURAOU_LAYER_STACKS,
+            LayerStackHead::SplitSkip,
+        );
+        let mut bin = Vec::new();
+        weights.save_quantised(&mut bin, Some(28)).unwrap();
+        // 幅が FT 幅を超える arch は読み込めない (arch 文字列の長さは変えない)。
+        let at = bin
+            .windows(14)
+            .position(|window| window == b"ThreatWidth=34")
+            .expect("ThreatWidth token");
+        bin[at + 12..at + 14].copy_from_slice(b"66");
+        let error =
+            detect_arch(&mut std::io::Cursor::new(bin), YaneuraOuRouting::KingRank9).unwrap_err();
+        assert!(error.to_string().contains("ThreatWidth"), "got: {error}");
     }
 
     #[test]

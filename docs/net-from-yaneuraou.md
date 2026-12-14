@@ -63,10 +63,18 @@ FT 出力・隠れ層次元は arch 文字列から検出する。`Features=<nam
 `SFNN_<key>_<ft>_<h1>_<h2>[_k3k3 | _progress<N>]` から `l1_out = h1 + 1`, `l2_out = h2`)。
 LayerStack 数は末尾 token から決まり、`_k3k3` は 9、`_progress<N>` は N、token なしは 1。
 
+## Threat と DenseConcat
+
+arch 文字列の `Threat=` / `ThreatProfile=` / `ThreatWidth=` (部分幅) と `Head=DenseConcat` を読み取り、
+FT 直後の Threat block (`i8`, `[threat index][幅]`) を `.bin` の Threat 重みへ復元する。
+DenseConcat は top hash と各 LayerStack の hash が SplitSkip の値と `0x44434E43` の XOR であることを
+要求し、Network 名の H1 を `fc_0` の出力数 (tatara の `--l1`) として読む。
+`routerft<R>ft<R>` と Threat / DenseConcat の併用は変換できない。
+
 ## 変換できない入力
 
 - version / top-level / feature-transformer / 各 LayerStack ハッシュのいずれかが
-  YaneuraOu SFNNwoPSQT の固定値と一致しない (SFNN 以外・破損ファイル)
+  YaneuraOu SFNNwoPSQT の固定値 (DenseConcat は XOR 後の値) と一致しない (SFNN 以外・破損ファイル)
 - `ModelType=SFNNWithoutPsqt` でない (PSQT 付き) / 未知 feature
 - `LayerStack=<n>` が Network 名の末尾 token の示す数と食い違う、`_k3k3_progress<N>` の
   ような複合 token、hand / 玉位置 9x9 等の他の token
